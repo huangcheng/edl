@@ -3,6 +3,11 @@
 Guidance for AI coding agents working on **edl**, a multi-protocol
 downloader in Erlang/OTP.
 
+**Privacy first:** never expose personal, private or machine-specific
+information — including absolute paths, device details, credentials,
+infrastructure or private content — in code, docs, commits, chat, tool
+output or artifacts. See [Privacy is a hard constraint](#privacy-is-a-hard-constraint).
+
 ## What this project is
 
 edl is a headless downloader daemon with one HTTP API (REST + SSE) for
@@ -124,20 +129,66 @@ be complete git checkouts at the pinned versions if used.
   abstractions.
 - Keep diffs focused: no unrelated formatting, refactors or drive-by changes.
 
-## Privacy and repository hygiene
+## Privacy is a hard constraint
 
-Never commit personal or machine-local data:
+Never expose personal, private or machine-specific information anywhere:
+not in code, comments, documentation, commit messages, branch names, PR or
+issue text, chat replies, tool output, artifacts, screenshots, logs, CI
+output, or uploaded files. This applies to the user, their devices, their
+accounts, their network and their other projects.
 
-- names, emails, local filesystem paths, hostnames, tokens, credentials;
-- private design specs, agent transcripts, OCR/review reports, crash dumps;
-- local agent/editor state such as `.claude/`, `.codebuddy/`, personal skill
-  directories, or local `skills-lock.json` churn;
-- build outputs (`_build/`, `_checkouts/`), logs and temporary files.
+### Never include
+
+- **Identity and contact data:** real or preferred names, email addresses,
+  usernames/handles, photos, phone numbers, home addresses, employer or
+  school, government IDs, payment details, health information.
+- **Absolute paths and filesystem layout:** drive letters, home directories,
+  temp directories, cloud-sync paths, project checkout locations, local
+  usernames embedded in paths, or any `C:\...`, `/home/...`, `/Users/...`
+  string. Use repo-relative paths or placeholders such as `/path/to/...`.
+- **Machine and device details:** hostname, OS name/build/version, device
+  model, serial numbers, CPU/GPU/RAM, MAC addresses, IP addresses, Wi-Fi
+  SSID/BSSID, IMEI/Android ID, BIOS/hardware UUIDs, screen resolution,
+  battery, timezone/locale/geolocation, installed software versions tied to
+  the machine, local usernames.
+- **Credentials and authentication material:** passwords, API keys, bearer
+  and refresh tokens, cookies, OAuth codes, private keys, certificates,
+  SSH agent contents, `.erlang.cookie`, 2FA secrets, session IDs, WebAuthn
+  data, connection strings with embedded credentials.
+- **Private infrastructure:** self-hosted domains and URLs, internal
+  hostnames/IPs, ports tied to a specific machine, reverse-proxy, VPN or
+  overlay-network names, network topology, firewall rules, cloud project
+  IDs, package-registry URLs containing credentials.
+- **Private content:** personal notes and specs, chat or agent transcripts,
+  OCR/review reports, memory files, prompts, screenshots, logs, crash dumps,
+  databases, browser profiles, emails, messages, documents, EXIF or document
+  metadata.
+- **Local agent/editor state:** `.claude/`, `.codebuddy/`, personal skill
+  directories, local `skills-lock.json` churn, memory directories, session
+  histories, editor-specific toolchains.
+- **Build artifacts:** `_build/`, `_checkouts/`, crash dumps, logs, release
+  archives that embed absolute paths or machine information.
+
+### How to handle it
+
+- Redact or summarize tool output before quoting it. Never paste raw output
+  that contains personal data.
+- Refer to devices generically ("the device", "the local machine") — never
+  name a personal device or its specifications.
+- Use placeholders (`<user>`, `<host>`, `<repo>`, `/path/to/...`) instead of
+  real values in examples and documentation.
+- Never commit machine-specific configuration; keep it local and gitignored.
+- Never upload local files, screenshots or documents to third-party services
+  without explicit approval.
+- If personal data appears necessary for a task, ask first and use the
+  minimum; credentials and secrets are never included.
+- Before every commit, push, PR or issue, run `git status` and
+  `git diff --cached` and scan for absolute paths, hostnames, emails,
+  usernames, tokens and machine details. Stop and redact if anything is
+  found.
 
 The repository intentionally tracks a small set of public project skills
-under `.agents/skills`; do not add personal skills there. Before every
-commit, run `git status` and `git diff --cached`, and stage only intended
-project files.
+under `.agents/skills`; do not add personal skills there.
 
 ## Current status and next work
 
