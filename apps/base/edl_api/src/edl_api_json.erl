@@ -1,0 +1,35 @@
+%% JSON shaping for the REST API (atom-keyed engine maps -> binary-keyed JSON).
+-module(edl_api_json).
+
+-export([download/1, error/1, reply/4]).
+
+download(#{} = D) ->
+    #{
+        <<"id">> => maps:get(id, D),
+        <<"protocol">> => atom_to_binary(maps:get(protocol, D, bittorrent)),
+        <<"name">> => maps:get(name, D),
+        <<"info_hash">> => maps:get(info_hash, D),
+        <<"state">> => atom_to_binary(maps:get(state, D)),
+        <<"progress">> => maps:get(progress, D),
+        <<"pieces">> => maps:get(pieces, D),
+        <<"have">> => maps:get(have, D),
+        <<"downloaded">> => maps:get(downloaded, D),
+        <<"uploaded">> => maps:get(uploaded, D),
+        <<"left">> => maps:get(left, D),
+        <<"total_size">> => maps:get(total_size, D),
+        <<"peers">> => maps:get(peers, D)
+    };
+download(_) ->
+    #{}.
+
+error(Reason) when is_binary(Reason) ->
+    #{<<"error">> => Reason};
+error(Reason) ->
+    #{<<"error">> => iolist_to_binary(io_lib:format("~0p", [Reason]))}.
+
+%% Reply from a REST content callback: sends the response and stops.
+reply(Req, State, Status, Body) ->
+    Req2 = cowboy_req:reply(Status,
+                            #{<<"content-type">> => <<"application/json">>},
+                            json:encode(Body), Req),
+    {stop, Req2, State}.

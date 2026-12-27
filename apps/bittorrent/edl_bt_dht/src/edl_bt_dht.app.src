@@ -1,0 +1,9 @@
+{application, edl_bt_dht, [
+    {description, "BitTorrent DHT (BEP-5, BEP-42) - placeholder until milestone M7"},
+    {vsn, "0.2.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []},
+    {links, []}
+]}.

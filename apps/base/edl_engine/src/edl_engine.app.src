@@ -1,0 +1,10 @@
+{application, edl_engine, [
+    {description, "edl engine: download session, registry and supervision"},
+    {vsn, "0.2.0"},
+    {registered, [edl_engine_session]},
+    {mod, {edl_engine_app, []}},
+    {applications, [kernel, stdlib, crypto, edl_core, edl_bt_core, edl_bt]},
+    {env, []},
+    {modules, []},
+    {links, []}
+]}.

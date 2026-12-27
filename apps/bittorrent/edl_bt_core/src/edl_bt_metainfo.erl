@@ -1,0 +1,206 @@
+%% .torrent metainfo parsing (BitTorrent v1, BEP-3).
+%%
+%% The parsed metainfo is a map:
+%%   #{info_hash  => binary(),          %% 20-byte SHA-1 of the raw `info` dict
+%%     name       => binary(),
+%%     piece_length => pos_integer(),
+%%     total_size => non_neg_integer(),
+%%     piece_count => non_neg_integer(),
+%%     hashes     => [binary()],        %% 20-byte SHA-1 per piece, in order
+%%     files      => [{[binary()], non_neg_integer(), non_neg_integer()}],
+%%                  %% {path components relative to `name`, file length,
+%%                  %%  absolute offset}; single-file torrents use []
+%%     announce   => binary() | undefined,
+%%     announce_list => [binary()],     %% flattened tiers
+%%     private    => boolean()}
+%%
+%% `info_hash` is computed over the exact byte span of the `info` dict in
+%% the source file, never over a re-encoded copy (BEP-3).
+-module(edl_bt_metainfo).
+
+-export([parse/1, piece_size/2, announce_urls/1, info_hash_hex/1]).
+
+-spec parse(binary()) -> {ok, map()} | {error, term()}.
+parse(Bin) when is_binary(Bin) ->
+    case top_dict(Bin) of
+        {ok, Top, {InfoStart, InfoEnd}} ->
+            InfoBin = binary:part(Bin, InfoStart, InfoEnd - InfoStart),
+            build(crypto:hash(sha, InfoBin), Top);
+        {ok, _Top, undefined} ->
+            {error, {missing_key, <<"info">>}};
+        {error, _Reason} = Err ->
+            Err
+    end.
+
+-spec piece_size(map(), non_neg_integer()) -> pos_integer().
+piece_size(MI, Index) ->
+    edl_bt_piece:size_at(maps:get(piece_length, MI), maps:get(total_size, MI), Index).
+
+-spec announce_urls(map()) -> [binary()].
+announce_urls(MI) ->
+    case maps:get(announce_list, MI) of
+        [] -> case maps:get(announce, MI) of undefined -> []; U -> [U] end;
+        List -> List
+    end.
+
+-spec info_hash_hex(map()) -> binary().
+info_hash_hex(MI) ->
+    edl_hex:encode(maps:get(info_hash, MI)).
+
+%%-----------------------------------------------------------------------------
+%% Internal
+%%-----------------------------------------------------------------------------
+
+top_dict(Bin) ->
+    case byte_size(Bin) > 0 andalso binary:at(Bin, 0) =:= $d of
+        true -> top_dict(Bin, 1, #{}, undefined);
+        false -> {error, not_a_dict}
+    end.
+
+top_dict(Bin, Pos, Map, InfoSpan) ->
+    case Pos < byte_size(Bin) of
+        false ->
+            {error, {unexpected_end, Pos}};
+        true ->
+            case binary:at(Bin, Pos) of
+                $e ->
+                    {ok, Map, InfoSpan};
+                _ ->
+                    case edl_bt_bencode:decode_at(Bin, Pos) of
+                        {ok, Key, P1} when is_binary(Key) ->
+                            case edl_bt_bencode:decode_at(Bin, P1) of
+                                {ok, Val, P2} ->
+                                    Span = case Key of
+                                        <<"info">> -> {P1, P2};
+                                        _ -> InfoSpan
+                                    end,
+                                    top_dict(Bin, P2, maps:put(Key, Val, Map), Span);
+                                {error, _Reason} = Err ->
+                                    Err
+                            end;
+                        {ok, _Key, _P1} ->
+                            {error, {non_string_key, Pos}};
+                        {error, _Reason} = Err ->
+                            Err
+                    end
+            end
+    end.
+
+build(InfoHash, Top) ->
+    Info = maps:get(<<"info">>, Top, #{}),
+    case maps:find(<<"meta version">>, Info) of
+        {ok, V} ->
+            %% BitTorrent v2 / hybrid metafiles (BEP-52) are a later milestone.
+            {error, {unsupported_meta_version, V}};
+        error ->
+            build_v1(InfoHash, Info, Top)
+    end.
+
+build_v1(InfoHash, Info, Top) ->
+    PieceLength = maps:get(<<"piece length">>, Info, 0),
+    Pieces = maps:get(<<"pieces">>, Info, <<>>),
+    Name = maps:get(<<"name">>, Info, <<>>),
+    case valid_header(PieceLength, Pieces, Name) of
+        ok -> build_files(InfoHash, Info, Top, PieceLength, Pieces, Name);
+        {error, _Reason} = Err -> Err
+    end.
+
+valid_header(PL, Pieces, Name)
+    when is_integer(PL), PL > 0, is_binary(Pieces), is_binary(Name), Name =/= <<>> ->
+    case byte_size(Pieces) rem 20 =:= 0 of
+        true -> ok;
+        false -> {error, {bad_pieces_length, byte_size(Pieces)}}
+    end;
+valid_header(PL, Pieces, Name) ->
+    {error, {invalid_info, {piece_length, PL}, {pieces, Pieces}, {name, Name}}}.
+
+build_files(InfoHash, Info, Top, PL, Pieces, Name) ->
+    case files_from_info(Info, Name) of
+        {ok, Files, Total} ->
+            PieceCount = edl_bt_piece:count(Total, PL),
+            case PieceCount * 20 =:= byte_size(Pieces) of
+                true ->
+                    Hashes = [binary:part(Pieces, I * 20, 20) || I <- lists:seq(0, PieceCount - 1)],
+                    {ok, #{
+                        info_hash => InfoHash,
+                        name => Name,
+                        piece_length => PL,
+                        total_size => Total,
+                        piece_count => PieceCount,
+                        hashes => Hashes,
+                        files => Files,
+                        announce => maps:get(<<"announce">>, Top, undefined),
+                        announce_list => announce_list(Top),
+                        private => maps:get(<<"private">>, Info, 0) =:= 1
+                    }};
+                false ->
+                    {error, {piece_count_mismatch, PieceCount, byte_size(Pieces)}}
+            end;
+        {error, _Reason} = Err ->
+            Err
+    end.
+
+files_from_info(Info, Name) ->
+    case maps:find(<<"length">>, Info) of
+        {ok, Len} when is_integer(Len), Len >= 0 ->
+            case valid_component(Name) of
+                true -> {ok, [{[], Len, 0}], Len};
+                false -> {error, {invalid_name, Name}}
+            end;
+        _ ->
+            multi_files(Info)
+    end.
+
+multi_files(Info) ->
+    case maps:get(<<"files">>, Info, undefined) of
+        undefined ->
+            {error, {missing_key, <<"length">>}};
+        FileList when is_list(FileList) ->
+            multi_files(FileList, 0, [], 0);
+        Other ->
+            {error, {invalid_files, Other}}
+    end.
+
+multi_files([], _Offset, Acc, Total) ->
+    {ok, lists:reverse(Acc), Total};
+multi_files([F | Rest], Offset, Acc, Total) ->
+    case maps:get(<<"length">>, F, undefined) of
+        Len when is_integer(Len), Len >= 0 ->
+            case maps:get(<<"path">>, F, undefined) of
+                Path when is_list(Path), Path =/= [] ->
+                    case all_valid_components(Path) of
+                        true ->
+                            multi_files(Rest, Offset + Len, [{Path, Len, Offset} | Acc], Total + Len);
+                        false ->
+                            {error, {invalid_path, Path}}
+                    end;
+                Other ->
+                    {error, {invalid_path, Other}}
+            end;
+        Other ->
+            {error, {invalid_file_length, Other}}
+    end.
+
+all_valid_components(Path) ->
+    lists:all(fun valid_component/1, Path).
+
+%% Reject path traversal and separators: components must be plain names.
+valid_component(C) when is_binary(C), byte_size(C) > 0 ->
+    (not lists:member(C, [<<".">>, <<"..">>]))
+        andalso (not contains_any(C, [$/, $\\, 0]));
+valid_component(_) ->
+    false.
+
+contains_any(Bin, Chars) ->
+    lists:any(fun(C) -> binary:match(Bin, <<C>>) =/= nomatch end, Chars).
+
+announce_list(Top) ->
+    case maps:get(<<"announce-list">>, Top, undefined) of
+        Tiers when is_list(Tiers) ->
+            [Url || Tier <- Tiers, is_list(Tier), Url <- Tier, is_binary(Url)];
+        _ ->
+            case maps:get(<<"announce">>, Top, undefined) of
+                undefined -> [];
+                Url -> [Url]
+            end
+    end.

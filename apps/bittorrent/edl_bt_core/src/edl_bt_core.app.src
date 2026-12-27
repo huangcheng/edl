@@ -1,0 +1,9 @@
+{application, edl_bt_core, [
+    {description, "BitTorrent v1 core: bencode, metainfo, wire protocol, tracker codecs"},
+    {vsn, "0.2.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto, edl_core]},
+    {env, []},
+    {modules, []},
+    {links, []}
+]}.

@@ -1,0 +1,57 @@
+-module(edl_bt_wire_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+handshake_test() ->
+    InfoHash = binary:copy(<<1>>, 20),
+    PeerId = binary:copy(<<2>>, 20),
+    Hs = edl_bt_wire:encode_handshake(<<0:64>>, InfoHash, PeerId),
+    ?assertEqual(68, byte_size(Hs)),
+    Expected = <<19, "BitTorrent protocol", 0:64,
+                 (binary:copy(<<1>>, 20))/binary, (binary:copy(<<2>>, 20))/binary>>,
+    ?assertEqual(Expected, Hs),
+    ?assertMatch({ok, #{reserved := <<0:64>>, info_hash := InfoHash, peer_id := PeerId}, <<>>},
+                 edl_bt_wire:decode_handshake(Hs)),
+    ?assertEqual({error, invalid_handshake},
+                 edl_bt_wire:decode_handshake(binary:copy(<<0>>, 68))),
+    ok.
+
+message_encoding_test() ->
+    ?assertEqual(<<0:32>>, edl_bt_wire:encode(keep_alive)),
+    ?assertEqual(<<1:32, 0:8>>, edl_bt_wire:encode(choke)),
+    ?assertEqual(<<1:32, 1:8>>, edl_bt_wire:encode(unchoke)),
+    ?assertEqual(<<1:32, 2:8>>, edl_bt_wire:encode(interested)),
+    ?assertEqual(<<1:32, 3:8>>, edl_bt_wire:encode(not_interested)),
+    ?assertEqual(<<5:32, 4:8, 7:32>>, edl_bt_wire:encode({have, 7})),
+    ?assertEqual(<<13:32, 6:8, 1:32, 2:32, 3:32>>, edl_bt_wire:encode({request, 1, 2, 3})),
+    ?assertEqual(<<13:32, 8:8, 1:32, 2:32, 3:32>>, edl_bt_wire:encode({cancel, 1, 2, 3})),
+    ?assertEqual(<<13:32, 7:8, 5:32, 6:32, "abcd">>, edl_bt_wire:encode({piece, 5, 6, <<"abcd">>})),
+    ?assertEqual(<<2:32, 5:8, 16#E0>>, edl_bt_wire:encode({bitfield, <<16#E0>>})),
+    ok.
+
+message_decoding_test() ->
+    {ok, {request, 1, 2, 3}, <<>>} =
+        edl_bt_wire:take(<<13:32, 6:8, 1:32, 2:32, 3:32>>),
+    {ok, {piece, 5, 6, <<"abcd">>}, <<>>} =
+        edl_bt_wire:take(<<13:32, 7:8, 5:32, 6:32, "abcd">>),
+    {ok, {bitfield, <<16#E0>>}, <<>>} = edl_bt_wire:take(<<2:32, 5:8, 16#E0>>),
+    {ok, {cancel, 9, 8, 7}, <<>>} = edl_bt_wire:take(<<13:32, 8:8, 9:32, 8:32, 7:32>>),
+    {ok, {have, 42}, <<>>} = edl_bt_wire:take(<<5:32, 4:8, 42:32>>),
+    ok.
+
+take_streaming_test() ->
+    ?assertEqual({ok, keep_alive, <<>>}, edl_bt_wire:take(<<0:32>>)),
+    Buf = <<(edl_bt_wire:encode({have, 1}))/binary, (edl_bt_wire:encode(choke))/binary>>,
+    {ok, {have, 1}, Rest} = edl_bt_wire:take(Buf),
+    ?assertEqual({ok, choke, <<>>}, edl_bt_wire:take(Rest)),
+    %% incomplete frames wait for more bytes
+    ?assertEqual(more, edl_bt_wire:take(<<5:32, 4:8>>)),
+    ?assertEqual(more, edl_bt_wire:take(<<0:8>>)),
+    ?assertEqual(more, edl_bt_wire:take(<<>>)),
+    ok.
+
+take_protocol_violations_test() ->
+    ?assertMatch({error, {unknown_message, 99}}, edl_bt_wire:take(<<2:32, 99:8, 0:8>>)),
+    ?assertMatch({error, {frame_too_large, _}}, edl_bt_wire:take(<<(16#7FFFFFFF):32>>)),
+    %% bitfield with empty payload is invalid
+    ?assertMatch({error, {unknown_message, _}}, edl_bt_wire:take(<<1:32, 5:8>>)),
+    ok.

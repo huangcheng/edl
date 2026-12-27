@@ -1,0 +1,9 @@
+{application, edl_core, [
+    {description, "edl shared core: hex helpers, event bus"},
+    {vsn, "0.2.0"},
+    {registered, [edl_events]},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []},
+    {links, []}
+]}.

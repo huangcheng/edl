@@ -1,0 +1,148 @@
+%% Bencode (de)serialization per BEP-3.
+%%
+%% Representation:
+%%   integer()                  <-> i<n>e
+%%   binary()                   <-> <len>:<bytes>          (bencode "string")
+%%   list()                     <-> l...e
+%%   #{binary() => term()}      <-> d...e                 (keys must be binaries)
+%%
+%% Decoding is strict where the spec is strict (no leading zeros in
+%% integers, no negative zero, no non-string dictionary keys) and lenient
+%% where real-world .torrent files are (leading zeros in string lengths).
+%% Encoding always emits dictionaries with lexicographically sorted keys,
+%% which is the canonical form used for info_hash computation.
+-module(edl_bt_bencode).
+
+-export([decode/1, decode_at/2, encode/1, encode_bin/1]).
+
+-type bencode_term() :: integer() | binary() | [bencode_term()] | #{binary() => bencode_term()}.
+-export_type([bencode_term/0]).
+
+%% Decode one value from the start of Bin; returns the remaining bytes.
+-spec decode(binary()) -> {ok, bencode_term(), binary()} | {error, term()}.
+decode(Bin) when is_binary(Bin) ->
+    case value(Bin, 0) of
+        {ok, Term, EndPos} -> {ok, Term, rest(Bin, EndPos)};
+        {error, _Reason} = Err -> Err
+    end.
+
+%% Decode one value located at Pos inside Bin; returns the position just
+%% past the value. Used to locate the raw byte span of the `info` dict,
+%% whose SHA-1 is the info_hash (BEP-3).
+-spec decode_at(binary(), non_neg_integer()) ->
+    {ok, bencode_term(), non_neg_integer()} | {error, term()}.
+decode_at(Bin, Pos) when is_binary(Bin), is_integer(Pos), Pos >= 0, Pos =< byte_size(Bin) ->
+    value(Bin, Pos).
+
+-spec encode(bencode_term()) -> iolist().
+encode(T) when is_integer(T) -> [$i, integer_to_list(T), $e];
+encode(T) when is_binary(T) -> [integer_to_list(byte_size(T)), $:, T];
+encode(T) when is_list(T) -> [$l, [encode(E) || E <- T], $e];
+encode(T) when is_map(T) ->
+    [$d, [[encode(K), encode(V)] || {K, V} <- lists:sort(maps:to_list(T))], $e];
+encode(T) -> erlang:error({not_bencodeable, T}).
+
+-spec encode_bin(bencode_term()) -> binary().
+encode_bin(T) -> iolist_to_binary(encode(T)).
+
+%%-----------------------------------------------------------------------------
+%% Parser (returns {ok, Term, EndPos})
+%%-----------------------------------------------------------------------------
+
+value(Bin, Pos) when Pos >= byte_size(Bin) ->
+    {error, {unexpected_end, Pos}};
+value(Bin, Pos) ->
+    case binary:at(Bin, Pos) of
+        $i -> parse_int(Bin, Pos + 1, pos, []);
+        $l -> parse_list(Bin, Pos + 1, []);
+        $d -> parse_dict(Bin, Pos + 1, #{});
+        C when C >= $0, C =< $9 -> parse_string(Bin, Pos, 0);
+        _ -> {error, {bad_value, Pos}}
+    end.
+
+parse_int(Bin, Pos, Sign, RevDigits) ->
+    case Pos < byte_size(Bin) of
+        false ->
+            {error, {unexpected_end, Pos}};
+        true ->
+            case binary:at(Bin, Pos) of
+                $e -> int_value(Sign, RevDigits, Pos + 1);
+                $- when Sign =:= pos, RevDigits =:= [] ->
+                    parse_int(Bin, Pos + 1, neg, []);
+                C when C >= $0, C =< $9 ->
+                    parse_int(Bin, Pos + 1, Sign, [C | RevDigits]);
+                _ ->
+                    {error, {bad_integer, Pos}}
+            end
+    end.
+
+int_value(_Sign, [], Pos) ->
+    {error, {empty_integer, Pos}};
+int_value(neg, [$0], Pos) ->
+    {error, {negative_zero, Pos}};
+int_value(Sign, RevDigits, Pos) ->
+    case lists:reverse(RevDigits) of
+        [$0 | [_ | _]] -> {error, {leading_zero, Pos}};
+        Digits ->
+            I = lists:foldl(fun(C, Acc) -> Acc * 10 + (C - $0) end, 0, Digits),
+            {ok, case Sign of neg -> -I; pos -> I end, Pos}
+    end.
+
+parse_string(Bin, Pos, Len) ->
+    case Pos < byte_size(Bin) of
+        false ->
+            {error, {unexpected_end, Pos}};
+        true ->
+            case binary:at(Bin, Pos) of
+                $: ->
+                    DataPos = Pos + 1,
+                    case byte_size(Bin) - DataPos >= Len of
+                        true -> {ok, binary:part(Bin, DataPos, Len), DataPos + Len};
+                        false -> {error, {string_overflow, Pos}}
+                    end;
+                C when C >= $0, C =< $9 ->
+                    parse_string(Bin, Pos + 1, Len * 10 + (C - $0));
+                _ ->
+                    {error, {bad_string, Pos}}
+            end
+    end.
+
+parse_list(Bin, Pos, Acc) ->
+    case Pos < byte_size(Bin) of
+        false ->
+            {error, {unexpected_end, Pos}};
+        true ->
+            case binary:at(Bin, Pos) of
+                $e -> {ok, lists:reverse(Acc), Pos + 1};
+                _ ->
+                    case value(Bin, Pos) of
+                        {ok, Term, Pos1} -> parse_list(Bin, Pos1, [Term | Acc]);
+                        {error, _Reason} = Err -> Err
+                    end
+            end
+    end.
+
+parse_dict(Bin, Pos, Map) ->
+    case Pos < byte_size(Bin) of
+        false ->
+            {error, {unexpected_end, Pos}};
+        true ->
+            case binary:at(Bin, Pos) of
+                $e -> {ok, Map, Pos + 1};
+                _ ->
+                    case value(Bin, Pos) of
+                        {ok, Key, Pos1} when is_binary(Key) ->
+                            case value(Bin, Pos1) of
+                                {ok, Val, Pos2} ->
+                                    parse_dict(Bin, Pos2, maps:put(Key, Val, Map));
+                                {error, _Reason} = Err -> Err
+                            end;
+                        {ok, _Key, _Pos1} ->
+                            {error, {non_string_key, Pos}};
+                        {error, _Reason} = Err ->
+                            Err
+                    end
+            end
+    end.
+
+rest(Bin, Pos) -> binary:part(Bin, Pos, byte_size(Bin) - Pos).

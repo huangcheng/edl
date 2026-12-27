@@ -1,0 +1,36 @@
+%% Shared helpers for engine tests.
+-module(edl_bt_test_lib).
+-include_lib("kernel/include/file.hrl").
+-export([mk_tmp_dir/0, rm_rf/1, make_torrent/2]).
+
+%% Fresh binary path in the system temp dir.
+mk_tmp_dir() ->
+    Base = unicode:characters_to_binary(os:getenv("TEMP", "/tmp")),
+    Name = <<"edl_test_", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    Dir = filename:join(Base, Name),
+    ok = file:make_dir(Dir),
+    Dir.
+
+rm_rf(Path) ->
+    case file:read_file_info(Path) of
+        {ok, #file_info{type = directory}} ->
+            {ok, Entries} = file:list_dir(Path),
+            lists:foreach(fun(E) -> rm_rf(filename:join(Path, E)) end, Entries),
+            _ = try file:del_dir(Path) catch _:_ -> ok end,
+            ok;
+        _ ->
+            _ = try file:delete(Path) catch _:_ -> ok end,
+            ok
+    end.
+
+%% Build a valid single-file .torrent for the given payload.
+make_torrent(PieceLength, Data) ->
+    Count = edl_bt_piece:count(byte_size(Data), PieceLength),
+    Hashes = << <<(crypto:hash(sha,
+            binary:part(Data, I * PieceLength,
+                        edl_bt_piece:size_at(PieceLength, byte_size(Data), I))))/binary>>
+            || I <- lists:seq(0, Count - 1) >>,
+    Info = #{<<"name">> => <<"test.bin">>, <<"piece length">> => PieceLength,
+             <<"pieces">> => Hashes, <<"length">> => byte_size(Data)},
+    edl_bt_bencode:encode_bin(#{<<"announce">> => <<"http://127.0.0.1:1/announce">>,
+                             <<"info">> => Info}).

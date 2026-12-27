@@ -1,0 +1,9 @@
+{application, edl_http, [
+    {description, "HTTP/HTTPS protocol handler - placeholder until milestone M6"},
+    {vsn, "0.2.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []},
+    {links, []}
+]}.

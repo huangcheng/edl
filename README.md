@@ -1,0 +1,211 @@
+# edl
+
+**edl** is a multi-protocol downloader in Erlang/OTP: BitTorrent (`.torrent`
+and magnet), ed2k, HTTP/HTTPS and FTP — one daemon, one API.
+
+The protocols are all "distribution native" — swarms, segmented transfers,
+unreliable peers — and so is Erlang: one lightweight process per transfer /
+peer / connection, with supervision and fault isolation for free. A crashing
+peer never takes down a download; a crashing download never takes down the
+daemon.
+
+Headless by design: it runs as a daemon/service and exposes an HTTP API
+(REST + Server-Sent Events) so any web GUI — à la
+[rclone-web](https://github.com/rclone/rclone-web) — can be built on top.
+
+**Status: walking skeleton, BitTorrent v1 core working end to end**
+(announce → connect → handshake → request → verify → write → seed, with
+resume-from-disk). ed2k / HTTP / FTP are scaffolded as protocol handlers and
+land in upcoming milestones (see [Roadmap](#roadmap)).
+
+## Architecture
+
+rebar3 umbrella; apps grouped by protocol family (`apps/<group>/<app>`,
+discovered via `project_app_dirs`):
+
+```
+apps/
+├── base/          protocol-agnostic infrastructure
+│   ├── edl_core/      hex helpers, event bus (shared basics)
+│   ├── edl_engine/    download session, registry, supervision
+│   ├── edl_api/       Cowboy REST + SSE (stdlib `json`; only dep: cowboy)
+│   └── edl_daemon/    top-level release application
+├── bittorrent/    BitTorrent protocol family
+│   ├── edl_bt_core/   pure spec layer: bencode (BEP-3), metainfo v1, magnet,
+│   │                  wire codec, piece math, HTTP+UDP tracker codecs
+│   ├── edl_bt/        behavior: torrent + peer processes, announcer, storage
+│   └── edl_bt_dht/    BEP-5 Kademlia + BEP-42 (placeholder, M7)
+├── http/          edl_http/   HTTP/HTTPS handler (placeholder, M6)
+├── ftp/           edl_ftp/    FTP handler (placeholder, M6)
+└── ed2k/          edl_ed2k/   eDonkey2000 handler (placeholder, M8)
+```
+
+Process model:
+
+```
+edl_engine_sup
+├── edl_events            pubsub feeding the API's SSE stream
+├── edl_engine_session    download registry, engine config, peer id
+└── edl_engine_torrent_sup
+    └── edl_bt_torrent (×N)  announce loop · piece state · request scheduling
+        └── edl_bt_peer (×M)  socket owner, wire codec; monitored, unlinked
+```
+
+Fault tolerance: transfers are `temporary` children (a crashing one is
+removed, never restart-looped); peers are unlinked and monitored; the
+session survives both.
+
+## Requirements
+
+- Erlang/OTP 27+ (developed on OTP 29; uses the stdlib `json` module)
+- rebar3
+
+## Build & test
+
+```sh
+rebar3 compile
+rebar3 eunit        # 37 tests, incl. a real end-to-end BitTorrent download
+rebar3 xref
+```
+
+Golden test vectors per BEP (bencode, handshake bytes, message frames,
+bitfields, tracker/UDP packets) plus an integration test that downloads a
+torrent over loopback TCP from an in-test seeder, verifies every piece, and
+re-adds it to prove resume-from-disk.
+
+## Run
+
+```sh
+rebar3 shell
+1> application:ensure_all_started(edl_daemon).
+
+# release
+rebar3 release
+_build/default/rel/edl/bin/edl console   # foreground
+_build/default/rel/edl/bin/edl start     # daemon (erlsrv on Windows)
+```
+
+A systemd unit for Linux lives in `packaging/systemd/`.
+
+## Configuration
+
+`apps/base/edl_daemon/config/sys.config`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `edl_engine.download_dir` | `"./downloads"` | default download directory |
+| `edl_engine.listen_port` | `6881` | port advertised to BitTorrent trackers |
+| `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
+| `edl_api.ip` | `{127,0,0,1}` | API bind address |
+| `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
+
+> ⚠️ The API has **no authentication yet** — keep it on loopback or behind
+> a trusted reverse proxy until M4 lands.
+
+## HTTP API
+
+Protocol-neutral: everything is a *download*; the `protocol` field says
+which handler owns it.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/health` | liveness probe |
+| GET | `/api/downloads` | list all downloads with status |
+| POST | `/api/downloads` | add a download (JSON below, or raw `.torrent` body) |
+| GET | `/api/downloads/:id` | one download's status |
+| DELETE | `/api/downloads/:id` | remove download (files are kept) |
+| POST | `/api/downloads/:id/pause` | pause |
+| POST | `/api/downloads/:id/resume` | resume |
+| GET | `/api/events` | Server-Sent Events stream |
+
+Add a BitTorrent download:
+
+```sh
+# JSON: base64 .torrent
+curl -X POST http://127.0.0.1:37878/api/downloads \
+     -H 'Content-Type: application/json' \
+     -d '{"torrent": "<base64>", "dir": "/path/to/downloads"}'
+
+# or the raw .torrent file
+curl -X POST http://127.0.0.1:37878/api/downloads \
+     -H 'Content-Type: application/x-bittorrent' \
+     --data-binary @file.torrent
+```
+
+`{"url": "..."}` for HTTP/FTP/ed2k links arrives with those handlers.
+Optional `"peers": [["1.2.3.4", 6881]]` seeds explicit BitTorrent peers.
+`id` is the lowercase hex info_hash (BT) — other protocols will define
+their own stable ids.
+
+Events (SSE) — why SSE instead of WebSocket or WebRTC: the push traffic is
+strictly server→client; commands are plain REST request/response, so a
+bidirectional channel buys nothing. `EventSource` gives free auto-reconnect,
+and you can debug it with `curl -N`:
+
+```sh
+curl -N http://127.0.0.1:37878/api/events
+# data: {"type":"state_changed","id":"...","state":"downloading",...}
+# data: {"type":"piece_completed","id":"...","piece":7}
+# data: {"type":"download_completed","id":"...","info_hash":"..."}
+```
+
+## Protocol / BEP coverage
+
+| Area | Status |
+|---|---|
+| BEP-3 core protocol (metainfo, tracker, peer wire) | ✅ |
+| BEP-23 compact tracker peer lists | ✅ |
+| BEP-15 UDP tracker protocol | ✅ |
+| BEP-20 peer ID conventions (`-ED0001-…`) | ✅ |
+| Magnet URI parsing (v1 xt) | ✅ parse only (needs BEP-9 to download) |
+| BEP-5 / BEP-42 DHT + security | ⬜ M7 |
+| BEP-10 extension protocol · BEP-9 ut_metadata · BEP-11 PEX | ⬜ M7 |
+| BEP-6 fast extension · BEP-52 BitTorrent v2 | ⬜ M9 |
+| HTTP/HTTPS downloads | ⬜ M6 |
+| FTP downloads | ⬜ M6 |
+| ed2k (server + Kad) | ⬜ M8 |
+
+Spec-alignment strategy: golden test vectors per BEP (byte-exact codecs)
+plus an in-test seeder for wire-level interop; interop runs against real
+clients (e.g. transmission-daemon) are planned for CI.
+
+## Current limitations (honest list)
+
+- **No incoming connections**: the daemon does not listen for peers yet, so
+  seeding only works for peers we connect to. (M3)
+- **No upload choking algorithm**: everyone is unchoked (no rate limits).
+- **Piece selection is first-fit**, not rarest-first; no endgame mode.
+- **Add is synchronous**: hash-checking a huge torrent blocks the add call.
+- **Resume re-hashes files** at startup (no fast-resume state file yet).
+- **No API authentication**, no HTTPS, no CORS (loopback only).
+- **Windows service**: `bin/edl install` uses erlsrv; untested.
+
+## Roadmap
+
+1. ✅ **M1-2 walking skeleton** — BT v1 codecs, trackers, peer wire,
+   download/verify/store/resume, REST+SSE, release.
+2. **M3 BitTorrent hardening** — incoming peer listener, choke algorithm,
+   rarest-first + endgame, upload serving.
+3. **M4 API maturity** — auth tokens, OpenAPI 3.1, CORS, bandwidth and
+   file-selection endpoints.
+4. **M5 daemon packaging** — systemd, Windows service, logging, remote
+   attach docs.
+5. **M6 HTTP/HTTPS + FTP** — ranged GET with resume, segmented downloads,
+   FTP via inets; `{"url": ...}` API.
+6. **M7 DHT + magnet** — BEP-5/42 DHT, BEP-10 extension protocol,
+   BEP-9 ut_metadata, BEP-11 PEX; magnet-only downloads.
+7. **M8 ed2k** — server + Kad connectivity, source exchange, chunk hashes.
+8. **M9 BitTorrent extras** — BEP-6 fast extension, BEP-52 v2 metafiles.
+9. **M10 optional** — uTP, MSE/PE encryption, web seeds.
+
+## Development notes
+
+- Protocol spec layers (`edl_bt_core`) stay pure — no I/O, no clocks — so
+  every codec is golden-vector testable; side effects live in behavior apps
+  (`edl_bt`).
+- `info_hash` is computed over the **exact byte span** of the `info` dict in
+  the source `.torrent` (never a re-encode), per BEP-3.
+- Path components from metainfo are sanitized (no `..`, separators, or
+  NUL) before touching the filesystem.
+- Dependencies: only `cowboy` (pulls `ranch`/`cowlib`). JSON uses the
+  OTP 27+ stdlib `json` module.

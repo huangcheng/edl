@@ -1,0 +1,9 @@
+{application, edl_bt, [
+    {description, "BitTorrent behavior: torrents, peers, tracker announces, storage"},
+    {vsn, "0.2.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto, inets, ssl, edl_core, edl_bt_core]},
+    {env, []},
+    {modules, []},
+    {links, []}
+]}.
