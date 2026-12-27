@@ -243,7 +243,8 @@ clients (e.g. transmission-daemon) are planned for CI.
 - **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
   layers are not implemented yet (M8).
 - **BEP-52 BitTorrent v2 / hybrid is not implemented** (M9).
-- **FTP resume restarts the transfer**; HTTP/HTTPS resume is stateful.
+- **FTP REST resume is implemented but not yet covered by an integration
+  test**; HTTP/HTTPS resume is stateful.
 - **Add returns immediately**: resume hash-checking runs in the background
   (`state: "checking"` until it finishes).
 - **Resume re-hashes files** at startup (no fast-resume state file yet).
