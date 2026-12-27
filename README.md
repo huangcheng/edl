@@ -122,6 +122,7 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | Key | Default | Meaning |
 |---|---|---|
 | `edl_engine.download_dir` | `"./downloads"` | default download directory |
+| `edl_engine.remember_last_dir` | `true` | remember an explicit per-download `dir` as the next default |
 | `edl_engine.listen_port` | `6881` | BT listen port (0 = ephemeral; actual port is advertised) |
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
 | `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
@@ -133,6 +134,26 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_api.max_body` | `20000000` | maximum request body bytes; larger uploads get 413 |
 | `edl_api.auth_token` | unset | when set, all `/api/*` routes except `/api/health` require `Authorization: Bearer <token>`; SSE also accepts `?token=` |
 | `edl_api.cors_origins` | `[]` | allowed browser origins (exact match, or `"*"`); empty = no CORS headers |
+| `edl_daemon.log_dir` | `"./log"` | rotating log directory |
+| `edl_daemon.log_level` | `info` | logger level |
+
+Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
+`EDL_LISTEN_PORT`, `EDL_MAX_PEERS_PER_TORRENT`, `EDL_UPLOAD_SLOTS`,
+`EDL_ALLOWED_DIRS`, `EDL_MAX_DOWNLOAD_RATE`, `EDL_MAX_UPLOAD_RATE`,
+`EDL_REMEMBER_LAST_DIR`, `EDL_API_IP`, `EDL_API_PORT`, `EDL_API_TOKEN`,
+`EDL_API_CORS_ORIGINS`, `EDL_API_MAX_BODY`, `EDL_LOG_DIR`, `EDL_LOG_LEVEL`.
+See [docs/operations.md](docs/operations.md) for service installation and
+remote-console usage.
+
+### Download folders
+
+Every download accepts an optional `dir` (`POST /api/downloads` JSON or the
+engine `dir` option), so a client can let the user choose a folder for each
+task. When `dir` is omitted, the current `download_dir` is used. If
+`edl_engine.remember_last_dir` is `true` (the default), an explicitly chosen
+folder becomes the new default for the next task; set it to `false` to keep
+using the configured default. `GET`/`PATCH /api/config` reads and updates
+`download_dir` and `remember_last_dir` at runtime.
 
 > ⚠️ The API has **no authentication yet** — keep it on loopback or behind
 > a trusted reverse proxy until M4 lands.
@@ -216,7 +237,8 @@ clients (e.g. transmission-daemon) are planned for CI.
   (`state: "checking"` until it finishes).
 - **Resume re-hashes files** at startup (no fast-resume state file yet).
 - **No API authentication**, no HTTPS, no CORS (loopback only).
-- **Windows service**: `bin/edl install` uses erlsrv; untested.
+- **Windows service**: scripts are provided in `packaging/windows/`; verify
+  on a real Windows host before deployment.
 
 ## Roadmap
 
@@ -229,8 +251,8 @@ Detailed stage plans, specs and acceptance criteria:
    rarest-first + endgame, async upload serving, concurrency fixes.
 3. ✅ **M4 API maturity** — bearer auth, OpenAPI 3.1, CORS, bandwidth and
    file-selection endpoints.
-4. **M5 daemon packaging** — systemd, Windows service, logging, env config,
-   remote attach docs.
+4. ✅ **M5 daemon packaging** — systemd, Windows service scripts, logging,
+   env config, remote attach docs.
 5. **M6 HTTP/HTTPS + FTP** — ranged GET with resume, segmented downloads,
    passive FTP with REST resume; `{"url": ...}` API.
 6. **M7 DHT + magnet** — BEP-5/42 DHT, BEP-10 extension protocol,

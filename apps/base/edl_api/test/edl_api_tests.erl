@@ -27,8 +27,49 @@ api_test_() ->
           {"error responses", {timeout, 30, fun() -> errors(Port) end}},
           {"cross-origin mutation is rejected", {timeout, 30, fun() -> csrf(Port) end}},
           {"auth, CORS, OpenAPI, files, config, limits",
-           {timeout, 30, fun() -> api_features(Port) end}}]
+           {timeout, 30, fun() -> api_features(Port) end}},
+          {"download folder choice and remembered default",
+           {timeout, 30, fun() -> folder_behavior(Port) end}}]
      end}.
+
+folder_behavior(Port) ->
+    Base = edl_bt_test_lib:mk_tmp_dir(),
+    try
+        Chosen = filename:join(Base, <<"chosen">>),
+        ok = file:make_dir(Chosen),
+        {200, #{<<"remember_last_dir">> := true}} = get(Port, "/api/config"),
+        {200, #{<<"download_dir">> := Chosen}} =
+            patch(Port, "/api/config",
+                  #{<<"download_dir">> => Chosen, <<"remember_last_dir">> => true}),
+        Torrent = torrent(),
+        Body = json:encode(#{<<"torrent">> => base64:encode(Torrent),
+                             <<"dir">> => Chosen}),
+        {201, #{<<"id">> := Id}} =
+            post(Port, "/api/downloads", "application/json", Body, []),
+        %% An explicit dir is remembered as the next default.
+        {200, #{<<"download_dir">> := Chosen}} = get(Port, "/api/config"),
+        {201, #{<<"id">> := Id2}} =
+            post(Port, "/api/downloads", "application/x-bittorrent", torrent(), []),
+        {200, #{<<"dir">> := Chosen}} =
+            get(Port, "/api/downloads/" ++ binary_to_list(Id2)),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id2)),
+
+        %% Disabling remember keeps the configured default.
+        Other = filename:join(Base, <<"other">>),
+        ok = file:make_dir(Other),
+        {200, _} = patch(Port, "/api/config",
+                         #{<<"download_dir">> => Chosen,
+                           <<"remember_last_dir">> => false}),
+        Body2 = json:encode(#{<<"torrent">> => base64:encode(torrent()),
+                              <<"dir">> => Other}),
+        {201, #{<<"id">> := Id3}} =
+            post(Port, "/api/downloads", "application/json", Body2, []),
+        {200, #{<<"download_dir">> := Chosen}} = get(Port, "/api/config"),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id3))
+    after
+        edl_bt_test_lib:rm_rf(Base)
+    end.
 
 api_features(Port) ->
     %% OpenAPI document is served and covers the new routes.

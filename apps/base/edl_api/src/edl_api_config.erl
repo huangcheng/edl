@@ -1,4 +1,4 @@
-%% GET/PATCH /api/config -- global bandwidth limits (KiB/s; 0 = unlimited).
+%% GET/PATCH /api/config -- download folder behavior and global limits.
 -module(edl_api_config).
 -export([init/2]).
 -export([allowed_methods/2, content_types_provided/2,
@@ -17,18 +17,21 @@ content_types_accepted(Req, State) ->
     {[{{<<"application">>, <<"json">>, '*'}, from_json}], Req, State}.
 
 to_json(Req, State) ->
-    {json:encode(config_map()), Req, State}.
+    case edl_engine:get_config() of
+        #{} = Config ->
+            {json:encode(config_json(Config)), Req, State};
+        {error, Reason} ->
+            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason))
+    end.
 
 from_json(Req0, State) ->
     case read_body(Req0, 20_000_000) of
         {ok, Body, Req} ->
             case decode_json(Body) of
                 {ok, Map} when is_map(Map) ->
-                    case limits(Map) of
-                        {ok, Down, Up} ->
-                            application:set_env(edl_engine, max_download_rate, Down),
-                            application:set_env(edl_engine, max_upload_rate, Up),
-                            edl_api_json:reply(Req, State, 200, config_map());
+                    case edl_engine:set_config(changes(Map)) of
+                        #{} = Config ->
+                            edl_api_json:reply(Req, State, 200, config_json(Config));
                         {error, Reason} ->
                             edl_api_json:reply(Req, State, 400, edl_api_json:error(Reason))
                     end;
@@ -39,19 +42,22 @@ from_json(Req0, State) ->
             edl_api_json:reply(Req0, State, 413, edl_api_json:error(<<"request body too large">>))
     end.
 
-config_map() ->
+config_json(Config) ->
     #{
-        <<"max_download_rate">> => application:get_env(edl_engine, max_download_rate, 0),
-        <<"max_upload_rate">> => application:get_env(edl_engine, max_upload_rate, 0)
+        <<"download_dir">> => maps:get(download_dir, Config, <<>>),
+        <<"remember_last_dir">> => maps:get(remember_last_dir, Config, true),
+        <<"max_download_rate">> => maps:get(max_download_rate, Config, 0),
+        <<"max_upload_rate">> => maps:get(max_upload_rate, Config, 0)
     }.
 
-limits(Map) ->
-    Down = maps:get(<<"max_download_rate">>, Map, 0),
-    Up = maps:get(<<"max_upload_rate">>, Map, 0),
-    case is_integer(Down) andalso Down >= 0 andalso is_integer(Up) andalso Up >= 0 of
-        true -> {ok, Down, Up};
-        false -> {error, invalid_rate}
-    end.
+changes(Map) ->
+    maps:fold(
+      fun(<<"download_dir">>, V, Acc) -> maps:put(download_dir, V, Acc);
+         (<<"remember_last_dir">>, V, Acc) -> maps:put(remember_last_dir, V, Acc);
+         (<<"max_download_rate">>, V, Acc) -> maps:put(max_download_rate, V, Acc);
+         (<<"max_upload_rate">>, V, Acc) -> maps:put(max_upload_rate, V, Acc);
+         (_K, _V, Acc) -> Acc
+      end, #{}, Map).
 
 read_body(Req0, Max) ->
     case cowboy_req:read_body(Req0, #{length => Max, period => 1000}) of

@@ -6,21 +6,23 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-# Adjust to the installed release location.
+User=edl
+Group=edl
+EnvironmentFile=-/etc/edl/edl.env
+Environment=EDL_DOWNLOAD_DIR=/var/lib/edl/downloads
+Environment=EDL_LOG_DIR=/var/log/edl
 ExecStart=/opt/edl/bin/edl foreground
+WorkingDirectory=/var/lib/edl
 Restart=on-failure
 RestartSec=5
+LimitNOFILE=65536
 
 # Hardening
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-# Downloads need a writable directory; override with a drop-in:
-#   systemctl edit edl
-#   [Service]
-#   ReadWritePaths=/srv/downloads
-ReadWritePaths=/var/lib/edl
+ReadWritePaths=/var/lib/edl /var/log/edl
 
 [Install]
 WantedBy=multi-user.target

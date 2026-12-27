@@ -17,6 +17,7 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 init([]) ->
+    ok = edl_config:apply(),
     PeerId = edl_bt_peer_id:generate(),
     Config = #{
         download_dir => ensure_bin(application:get_env(edl_engine, download_dir, <<"./downloads">>)),
@@ -25,6 +26,7 @@ init([]) ->
         upload_slots => application:get_env(edl_engine, upload_slots, 4),
         max_download_rate => application:get_env(edl_engine, max_download_rate, 0),
         max_upload_rate => application:get_env(edl_engine, max_upload_rate, 0),
+        remember_last_dir => application:get_env(edl_engine, remember_last_dir, true),
         allowed_dirs => allowed_dirs(application:get_env(edl_engine, allowed_dirs, []))
     },
     ok = ensure_table(),
@@ -48,7 +50,17 @@ handle_call({add, TorrentBin, Opts}, _From, #{peer_id := PeerId, config := Confi
                                     Ref = erlang:monitor(process, Pid),
                                     ets:insert(?TABLE, {Id, Pid, bittorrent, InfoHash}),
                                     Torrents2 = maps:put(Id, {Pid, Ref}, maps:get(torrents, S)),
-                                    {reply, {ok, Id}, S#{torrents := Torrents2}};
+                                    S1 = S#{torrents := Torrents2},
+                                    S2 = case maps:is_key(dir, Opts) andalso
+                                                 maps:get(remember_last_dir, Config) of
+                                        true ->
+                                            Config2 = maps:put(download_dir, Dir, Config),
+                                            application:set_env(edl_engine, download_dir, Dir),
+                                            S1#{config := Config2};
+                                        false ->
+                                            S1
+                                    end,
+                                    {reply, {ok, Id}, S2};
                                 {error, {already_started, _Pid}} ->
                                     {reply, {error, already_exists}, S};
                                 {error, Reason} ->
@@ -98,6 +110,13 @@ handle_call({remove, Id}, _From, #{torrents := Torrents} = S) ->
                 [] ->
                     {reply, {error, not_found}, S}
             end
+    end;
+handle_call({get_config}, _From, S) ->
+    {reply, config_public(S), S};
+handle_call({set_config, Changes}, _From, S) when is_map(Changes) ->
+    case update_config(Changes, S) of
+        {ok, S1} -> {reply, config_public(S1), S1};
+        {error, _Reason} = Err -> {reply, Err, S}
     end;
 handle_call(_Other, _From, S) ->
     {reply, {error, bad_request}, S}.
@@ -153,6 +172,42 @@ validate_dir(Opts, Config) ->
             case dir_allowed(Abs, Config) of
                 true -> {ok, unicode:characters_to_binary(Abs)};
                 false -> {error, {dir_not_allowed, Dir}}
+            end;
+        error ->
+            {error, {invalid_dir, Dir0}}
+    end.
+
+config_public(#{config := Config}) ->
+    #{
+        download_dir => maps:get(download_dir, Config),
+        remember_last_dir => maps:get(remember_last_dir, Config),
+        max_download_rate => maps:get(max_download_rate, Config),
+        max_upload_rate => maps:get(max_upload_rate, Config)
+    }.
+
+update_config(Changes, #{config := Config} = S) ->
+    Dir0 = maps:get(download_dir, Changes, maps:get(download_dir, Config)),
+    Remember0 = maps:get(remember_last_dir, Changes, maps:get(remember_last_dir, Config)),
+    Down = maps:get(max_download_rate, Changes, maps:get(max_download_rate, Config)),
+    Up = maps:get(max_upload_rate, Changes, maps:get(max_upload_rate, Config)),
+    case dir_to_binary(Dir0) of
+        {ok, Dir} ->
+            Abs = unicode:characters_to_binary(filename:absname(Dir)),
+            case dir_allowed(Abs, Config) andalso is_boolean(Remember0)
+                andalso is_integer(Down) andalso Down >= 0
+                andalso is_integer(Up) andalso Up >= 0 of
+                true ->
+                    Config2 = Config#{download_dir := Abs,
+                                      remember_last_dir := Remember0,
+                                      max_download_rate := Down,
+                                      max_upload_rate := Up},
+                    application:set_env(edl_engine, download_dir, Abs),
+                    application:set_env(edl_engine, remember_last_dir, Remember0),
+                    application:set_env(edl_engine, max_download_rate, Down),
+                    application:set_env(edl_engine, max_upload_rate, Up),
+                    {ok, S#{config := Config2}};
+                false ->
+                    {error, invalid_config}
             end;
         error ->
             {error, {invalid_dir, Dir0}}

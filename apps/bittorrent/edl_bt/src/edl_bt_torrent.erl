@@ -1070,15 +1070,17 @@ state_event(#state{id = Id, info_hash = IH, status = Status}) ->
         <<"state">> => atom_to_binary(Status)
     }.
 
-status_map(#state{id = Id, metainfo = MI, status = Status, verified = Verified,
-                  piece_count = Count, downloaded = D, uploaded = U, left = Left,
-                  peers = Peers, announce_error = AnnounceError, interval = Interval}) ->
+status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
+                  verified = Verified, piece_count = Count, downloaded = D,
+                  uploaded = U, left = Left, peers = Peers,
+                  announce_error = AnnounceError, interval = Interval}) ->
     #{
         id => Id,
         protocol => bittorrent,
         name => maps:get(name, MI),
         info_hash => edl_hex:encode(maps:get(info_hash, MI)),
         state => Status,
+        dir => Dir,
         progress => case Count of 0 -> 1.0; _ -> Verified / Count end,
         pieces => Count,
         have => Verified,

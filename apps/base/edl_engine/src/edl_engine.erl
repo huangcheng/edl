@@ -2,7 +2,8 @@
 -module(edl_engine).
 
 -export([add/2, list/0, status/1, pause/1, resume/1, remove/1,
-         get_files/1, set_files/2, set_limits/2, subscribe/0, unsubscribe/0]).
+         get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1,
+         subscribe/0, unsubscribe/0]).
 
 %% Add a torrent from raw .torrent bytes.
 %% Opts: #{dir => Dir, seed_peers => [{Addr, Port}], announce => boolean()}
@@ -41,6 +42,12 @@ set_files(Id, Changes) ->
 
 set_limits(Id, Limits) ->
     call({set_limits, Id, Limits}).
+
+get_config() ->
+    call({get_config}).
+
+set_config(Changes) ->
+    call({set_config, Changes}).
 
 subscribe() ->
     edl_events:subscribe().

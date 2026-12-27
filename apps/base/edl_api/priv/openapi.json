@@ -93,6 +93,8 @@
       "Config": {
         "type": "object",
         "properties": {
+          "download_dir": {"type": "string"},
+          "remember_last_dir": {"type": "boolean"},
           "max_download_rate": {"type": "integer", "minimum": 0},
           "max_upload_rate": {"type": "integer", "minimum": 0}
         }
@@ -136,6 +138,7 @@
           "id": {"type": "string"},
           "protocol": {"type": "string"},
           "name": {"type": "string"},
+          "dir": {"type": "string"},
           "info_hash": {"type": "string"},
           "state": {"type": "string", "enum": ["checking", "downloading", "seeding", "paused", "completed", "metadata", "error"]},
           "progress": {"type": "number"},

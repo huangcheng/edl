@@ -13,6 +13,7 @@ stop() ->
     gen_server:stop(?MODULE).
 
 init([]) ->
+    ok = edl_config:apply(),
     Ip = application:get_env(edl_api, ip, {127, 0, 0, 1}),
     Port = application:get_env(edl_api, port, 37878),
     Dispatch = cowboy_router:compile([

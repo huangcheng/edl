@@ -33,5 +33,6 @@ execute(Req, Env) ->
     end.
 
 allowed(_Origin, Origins) when Origins =:= <<"*">> -> true;
-allowed(Origin, Origins) when is_list(Origins) -> lists:member(Origin, Origins);
+allowed(Origin, Origins) when is_list(Origins) ->
+    lists:member(<<"*">>, Origins) orelse lists:member(Origin, Origins);
 allowed(_Origin, _Origins) -> false.

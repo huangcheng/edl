@@ -259,7 +259,7 @@ documented, and exposes bandwidth limits and BitTorrent file selection.
 
 ---
 
-## M5 — Daemon packaging (⬜)
+## M5 — Daemon packaging (✅ done)
 
 **Goal:** install as a managed service on Linux and Windows with real
 logging, environment configuration and remote diagnostics.

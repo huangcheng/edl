@@ -1,0 +1,75 @@
+%% Environment-variable overrides applied once at daemon boot, before the
+%% engine and API applications start. Every variable maps to an existing
+%% application env key, so sys.config remains the source of defaults.
+-module(edl_config).
+
+-export([apply/0, configure_logging/0]).
+
+apply() ->
+    lists:foreach(fun apply_one/1, [
+        {edl_engine, download_dir, "EDL_DOWNLOAD_DIR", fun to_bin/1},
+        {edl_engine, listen_port, "EDL_LISTEN_PORT", fun to_int/1},
+        {edl_engine, max_peers_per_torrent, "EDL_MAX_PEERS_PER_TORRENT", fun to_int/1},
+        {edl_engine, upload_slots, "EDL_UPLOAD_SLOTS", fun to_int/1},
+        {edl_engine, allowed_dirs, "EDL_ALLOWED_DIRS", fun to_bin_list/1},
+        {edl_engine, max_download_rate, "EDL_MAX_DOWNLOAD_RATE", fun to_int/1},
+        {edl_engine, max_upload_rate, "EDL_MAX_UPLOAD_RATE", fun to_int/1},
+        {edl_engine, remember_last_dir, "EDL_REMEMBER_LAST_DIR", fun to_bool/1},
+        {edl_api, ip, "EDL_API_IP", fun to_ip/1},
+        {edl_api, port, "EDL_API_PORT", fun to_int/1},
+        {edl_api, auth_token, "EDL_API_TOKEN", fun to_bin/1},
+        {edl_api, cors_origins, "EDL_API_CORS_ORIGINS", fun to_bin_list/1},
+        {edl_api, max_body, "EDL_API_MAX_BODY", fun to_int/1},
+        {edl_daemon, log_dir, "EDL_LOG_DIR", fun to_bin/1},
+        {edl_daemon, log_level, "EDL_LOG_LEVEL", fun to_atom/1}
+    ]).
+
+apply_one({App, Key, EnvName, Convert}) ->
+    case os:getenv(EnvName) of
+        false ->
+            ok;
+        Value ->
+            try
+                application:set_env(App, Key, Convert(Value))
+            catch
+                _:_ ->
+                    logger:warning("edl: ignoring invalid ~s value", [EnvName])
+            end
+    end.
+
+configure_logging() ->
+    Dir = application:get_env(edl_daemon, log_dir, <<"./log">>),
+    Level = application:get_env(edl_daemon, log_level, info),
+    File = filename:join(Dir, <<"edl.log">>),
+    ok = filelib:ensure_dir(File),
+    logger:set_primary_config(level, Level),
+    case logger:get_handler_config(edl_file) of
+        {ok, _} ->
+            ok;
+        _ ->
+            logger:add_handler(edl_file, logger_disk_log_h,
+                               #{level => Level,
+                                 config => #{file => binary_to_list(File),
+                                             type => wrap,
+                                             max_no_bytes => 10 * 1024 * 1024,
+                                             max_no_files => 5}})
+    end.
+
+to_bin(V) -> unicode:characters_to_binary(V).
+
+to_int(V) -> binary_to_integer(unicode:characters_to_binary(V)).
+
+to_atom(V) -> binary_to_atom(unicode:characters_to_binary(V), utf8).
+
+to_bool("true") -> true;
+to_bool("1") -> true;
+to_bool("false") -> false;
+to_bool("0") -> false;
+to_bool(_) -> erlang:error(bad_boolean).
+
+to_ip(V) ->
+    {ok, Addr} = inet:parse_address(V),
+    Addr.
+
+to_bin_list(V) ->
+    [unicode:characters_to_binary(P) || P <- string:split(V, ",", all), P =/= ""].

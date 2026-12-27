@@ -8,6 +8,7 @@ download(#{} = D) ->
         <<"id">> => maps:get(id, D),
         <<"protocol">> => atom_to_binary(maps:get(protocol, D, bittorrent)),
         <<"name">> => maps:get(name, D),
+        <<"dir">> => maps:get(dir, D, <<>>),
         <<"info_hash">> => maps:get(info_hash, D),
         <<"state">> => atom_to_binary(maps:get(state, D)),
         <<"progress">> => maps:get(progress, D),

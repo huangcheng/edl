@@ -3,8 +3,8 @@
     {vsn, "0.2.0"},
     {registered, []},
     {mod, {edl_daemon_app, []}},
-    {applications, [kernel, stdlib, sasl, edl_engine, edl_api]},
-    {env, []},
+    {applications, [kernel, stdlib, sasl, edl_core, edl_engine, edl_api]},
+    {env, [{log_dir, "./log"}, {log_level, info}]},
     {modules, []},
     {links, []}
 ]}.
