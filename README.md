@@ -182,21 +182,25 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 ## Roadmap
 
+Detailed stage plans, specs and acceptance criteria:
+**[docs/ROADMAP.md](docs/ROADMAP.md)**.
+
 1. ✅ **M1-2 walking skeleton** — BT v1 codecs, trackers, peer wire,
    download/verify/store/resume, REST+SSE, release.
 2. **M3 BitTorrent hardening** — incoming peer listener, choke algorithm,
-   rarest-first + endgame, upload serving.
+   rarest-first + endgame, async upload serving, concurrency fixes.
 3. **M4 API maturity** — auth tokens, OpenAPI 3.1, CORS, bandwidth and
    file-selection endpoints.
-4. **M5 daemon packaging** — systemd, Windows service, logging, remote
-   attach docs.
+4. **M5 daemon packaging** — systemd, Windows service, logging, env config,
+   remote attach docs.
 5. **M6 HTTP/HTTPS + FTP** — ranged GET with resume, segmented downloads,
-   FTP via inets; `{"url": ...}` API.
+   passive FTP with REST resume; `{"url": ...}` API.
 6. **M7 DHT + magnet** — BEP-5/42 DHT, BEP-10 extension protocol,
    BEP-9 ut_metadata, BEP-11 PEX; magnet-only downloads.
-7. **M8 ed2k** — server + Kad connectivity, source exchange, chunk hashes.
-8. **M9 BitTorrent extras** — BEP-6 fast extension, BEP-52 v2 metafiles.
-9. **M10 optional** — uTP, MSE/PE encryption, web seeds.
+7. **M8 ed2k** — link/hash codecs, server + peer wire downloads, Kad,
+   source exchange, sharing.
+8. **M9 BitTorrent extras** — BEP-6 fast extension, BEP-52 v2/hybrid.
+9. **M10 optional** — uTP, MSE/PE encryption, web seeds, IPv6, ed2k extras.
 
 ## Development notes
 
