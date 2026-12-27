@@ -1,0 +1,37 @@
+%% CORS middleware. Disabled (no headers) when `edl_api.cors_origins` is
+%% empty. Exact origin matching; preflight requests are answered before
+%% authentication.
+-module(edl_api_cors).
+-behaviour(cowboy_middleware).
+
+-export([execute/2]).
+
+execute(Req, Env) ->
+    case cowboy_req:header(<<"origin">>, Req) of
+        undefined ->
+            {ok, Req, Env};
+        Origin ->
+            case allowed(Origin, application:get_env(edl_api, cors_origins, [])) of
+                true ->
+                    Req2 = cowboy_req:set_resp_header(
+                             <<"access-control-allow-origin">>, Origin, Req),
+                    Req3 = cowboy_req:set_resp_header(
+                             <<"access-control-allow-methods">>,
+                             <<"GET, POST, PATCH, DELETE, OPTIONS">>, Req2),
+                    Req4 = cowboy_req:set_resp_header(
+                             <<"access-control-allow-headers">>,
+                             <<"authorization, content-type, last-event-id">>, Req3),
+                    case cowboy_req:method(Req) of
+                        <<"OPTIONS">> ->
+                            {stop, cowboy_req:reply(204, #{}, Req4)};
+                        _ ->
+                            {ok, Req4, Env}
+                    end;
+                false ->
+                    {ok, Req, Env}
+            end
+    end.
+
+allowed(_Origin, Origins) when Origins =:= <<"*">> -> true;
+allowed(Origin, Origins) when is_list(Origins) -> lists:member(Origin, Origins);
+allowed(_Origin, _Origins) -> false.

@@ -63,6 +63,10 @@
     %% Pid => #{addr, ref, choking, interested, bitfield,
     %%           am_choking, am_interested, down, up, last_down, last_up}
     peers = #{} :: #{pid() => map()},
+    priorities = #{} :: #{non_neg_integer() => skip | low | normal | high},
+    limits = #{down => 0, up => 0} :: #{down => non_neg_integer(), up => non_neg_integer()},
+    down_limiter :: term(),
+    up_limiter :: term(),
     tried = #{} :: #{term() => integer()},
     status = checking :: checking | downloading | seeding | paused,
     seed_peers = [] :: [{term(), inet:port_number()}],
@@ -111,7 +115,9 @@ init([Id, MI, Dir, PeerId, AnnounceEnabled, SeedPeers, Config]) ->
             State = State0#state{
                 storage = Storage,
                 status = checking,
-                checking = true
+                checking = true,
+                down_limiter = edl_rate_limit:new(maps:get(max_download_rate, Config, 0) * 1024),
+                up_limiter = edl_rate_limit:new(maps:get(max_upload_rate, Config, 0) * 1024)
             },
             _ = publish_status(State),
             Parent = self(),
@@ -155,6 +161,32 @@ handle_call(peer_spec, _From, S) ->
         have => S#state.have,
         need_pieces => S#state.status =/= seeding
     }, S};
+handle_call(get_files, _From, S) ->
+    {reply, {ok, files_list(S)}, S};
+handle_call({set_files, Changes}, _From, S) when is_list(Changes) ->
+    case valid_file_changes(Changes) of
+        true ->
+            S1 = S#state{priorities = lists:foldl(fun({I, P}, Acc) ->
+                                                      maps:put(I, P, Acc)
+                                              end, S#state.priorities, Changes)},
+            {reply, {ok, files_list(S1)}, S1};
+        false ->
+            {reply, {error, invalid_file_changes}, S}
+    end;
+handle_call({set_limits, Limits}, _From, S) when is_map(Limits) ->
+    Down = maps:get(down, Limits, 0),
+    Up = maps:get(up, Limits, 0),
+    case is_integer(Down) andalso Down >= 0 andalso is_integer(Up) andalso Up >= 0 of
+        true ->
+            S1 = S#state{
+                limits = #{down => Down, up => Up},
+                down_limiter = edl_rate_limit:new(rate_bytes(Down, maps:get(max_download_rate, S#state.config, 0))),
+                up_limiter = edl_rate_limit:new(rate_bytes(Up, maps:get(max_upload_rate, S#state.config, 0)))
+            },
+            {reply, ok, S1};
+        false ->
+            {reply, {error, invalid_limits}, S}
+    end;
 handle_call(pause, _From, #state{status = paused} = S) ->
     {reply, ok, S};
 handle_call(pause, _From, S) ->
@@ -348,6 +380,28 @@ new_peer(Addr, Ref) ->
     #{addr => Addr, ref => Ref, choking => true, interested => false,
       bitfield => 0, am_choking => true, am_interested => false,
       down => 0, up => 0, last_down => 0, last_up => 0}.
+
+files_list(#state{metainfo = MI, priorities = Priorities}) ->
+    Files = maps:get(files, MI),
+    Name = maps:get(name, MI),
+    [{Index, case Path of [] -> [Name]; _ -> Path end, Len,
+      maps:get(Index, Priorities, normal)}
+     || {Index, {Path, Len, _Off}}
+            <- lists:zip(lists:seq(0, length(Files) - 1), Files)].
+
+valid_file_changes(Changes) ->
+    lists:all(fun({I, P}) when is_integer(I), I >= 0 ->
+                      lists:member(P, [skip, low, normal, high]);
+                 (_) -> false
+              end, Changes).
+
+piece_selected(#state{metainfo = MI, priorities = Priorities}, Index) ->
+    case edl_bt_metainfo:piece_files(MI, Index) of
+        [] -> true;
+        FileIndices ->
+            lists:any(fun(I) -> maps:get(I, Priorities, normal) =/= skip end,
+                      FileIndices)
+    end.
 
 update_interest(Pid, #state{peers = Peers, status = Status, have = Have,
                             piece_count = Count} = S) ->
@@ -785,12 +839,19 @@ need_work(Pid, #state{status = downloading} = S) ->
                 true ->
                     S;
                 false ->
-                    {Blocks, S1} = pick_blocks(Pid, ?MAX_OUTSTANDING - Outstanding, S),
-                    case Blocks of
-                        [] -> S1;
-                        _ ->
-                            edl_bt_peer:send(Pid, [{request, I, B, L} || {I, B, L} <- Blocks]),
-                            S1
+                    Bytes = ?BLOCK_SIZE * (?MAX_OUTSTANDING - Outstanding),
+                    {Allowed, S0} = allow_down(S, Bytes),
+                    case Allowed of
+                        false ->
+                            S0;
+                        true ->
+                            {Blocks, S1} = pick_blocks(Pid, ?MAX_OUTSTANDING - Outstanding, S0),
+                            case Blocks of
+                                [] -> S1;
+                                _ ->
+                                    edl_bt_peer:send(Pid, [{request, I, B, L} || {I, B, L} <- Blocks]),
+                                    S1
+                            end
                     end
             end;
         _ ->
@@ -815,7 +876,7 @@ pick_blocks(Pid, Want, #state{active = Active, peers = Peers} = S) ->
     {Taken1, Active1} =
         lists:foldl(
             fun({Index, {Blocks, Requested}}, {Taken, Acc}) when length(Taken) < Want ->
-                    case edl_bt_piece:get(PeerHave, Index) of
+                    case edl_bt_piece:get(PeerHave, Index) andalso piece_selected(S, Index) of
                         false ->
                             {Taken, Acc};
                         true ->
@@ -886,6 +947,7 @@ open_new_pieces(Pid, Want, Active, PeerHave, Now,
                   || Index <- lists:seq(0, Count - 1),
                      not edl_bt_piece:get(Have, Index),
                      edl_bt_piece:get(PeerHave, Index),
+                     piece_selected(S, Index),
                      not maps:is_key(Index, Active)],
     Sorted = lists:keysort(2, Candidates),
     lists:foldl(
@@ -947,17 +1009,34 @@ serve(Pid, Index, Begin, Length, #state{have = Have, piece_count = Count, status
         andalso maps:get(am_choking, maps:get(Pid, Peers)) =:= false,
     case Valid of
         true ->
-            Parent = self(),
-            Storage = S#state.storage,
-            {Worker, MonitorRef} = erlang:spawn_monitor(fun() ->
-                Result = edl_bt_storage:read_block(Storage, Index, Begin, Length),
-                Parent ! {serve_result, self(), Pid, Index, Begin, Length, Result}
-            end),
-            S#state{serve_inflight = Inflight + 1,
-                    serve_refs = maps:put(Worker, MonitorRef, S#state.serve_refs)};
+            {Allowed, S1} = allow_up(S, Length),
+            case Allowed of
+                false ->
+                    S1;
+                true ->
+                    Parent = self(),
+                    Storage = S1#state.storage,
+                    {Worker, MonitorRef} = erlang:spawn_monitor(fun() ->
+                        Result = edl_bt_storage:read_block(Storage, Index, Begin, Length),
+                        Parent ! {serve_result, self(), Pid, Index, Begin, Length, Result}
+                    end),
+                    S1#state{serve_inflight = Inflight + 1,
+                             serve_refs = maps:put(Worker, MonitorRef, S1#state.serve_refs)}
+            end;
         false ->
             S
     end.
+
+allow_down(S, Bytes) ->
+    {Allowed, Limiter} = edl_rate_limit:allow(S#state.down_limiter, Bytes, now_ms()),
+    {Allowed, S#state{down_limiter = Limiter}}.
+
+allow_up(S, Bytes) ->
+    {Allowed, Limiter} = edl_rate_limit:allow(S#state.up_limiter, Bytes, now_ms()),
+    {Allowed, S#state{up_limiter = Limiter}}.
+
+rate_bytes(0, Global) -> Global * 1024;
+rate_bytes(PerDownload, _Global) -> PerDownload * 1024.
 
 %%-----------------------------------------------------------------------------
 %% Status snapshots

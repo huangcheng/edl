@@ -23,7 +23,7 @@
 -module(edl_bt_metainfo).
 
 -export([parse/1, piece_size/2, announce_urls/1, info_hash_hex/1,
-         valid_component/1]).
+         valid_component/1, piece_files/2]).
 
 -spec parse(binary()) -> {ok, map()} | {error, term()}.
 parse(Bin) when is_binary(Bin) ->
@@ -42,6 +42,17 @@ parse(_) ->
 -spec piece_size(map(), non_neg_integer()) -> pos_integer().
 piece_size(MI, Index) ->
     edl_bt_piece:size_at(maps:get(piece_length, MI), maps:get(total_size, MI), Index).
+
+%% Zero-based indices of the files that overlap a piece.
+-spec piece_files(map(), non_neg_integer()) -> [non_neg_integer()].
+piece_files(MI, Index) ->
+    PL = maps:get(piece_length, MI),
+    Start = Index * PL,
+    End = Start + edl_bt_piece:size_at(PL, maps:get(total_size, MI), Index),
+    Files = maps:get(files, MI),
+    Indexed = lists:zip(lists:seq(0, length(Files) - 1), Files),
+    [Idx || {Idx, {_Path, Len, Off}} <- Indexed,
+            Off < End, Off + Len > Start].
 
 -spec announce_urls(map()) -> [binary()].
 announce_urls(MI) ->

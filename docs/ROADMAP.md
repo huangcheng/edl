@@ -169,7 +169,7 @@ PEX (M7), encryption (M10).
 
 ---
 
-## M4 — API maturity (⬜)
+## M4 — API maturity (✅ done)
 
 **Goal:** the HTTP API is safe to expose beyond a trusted loopback, fully
 documented, and exposes bandwidth limits and BitTorrent file selection.

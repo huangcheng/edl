@@ -23,6 +23,8 @@ init([]) ->
         listen_port => application:get_env(edl_engine, listen_port, 6881),
         max_peers => application:get_env(edl_engine, max_peers_per_torrent, 30),
         upload_slots => application:get_env(edl_engine, upload_slots, 4),
+        max_download_rate => application:get_env(edl_engine, max_download_rate, 0),
+        max_upload_rate => application:get_env(edl_engine, max_upload_rate, 0),
         allowed_dirs => allowed_dirs(application:get_env(edl_engine, allowed_dirs, []))
     },
     ok = ensure_table(),
@@ -70,6 +72,12 @@ handle_call({pause, Id}, _From, S) ->
     {reply, to_torrent(Id, pause), S};
 handle_call({resume, Id}, _From, S) ->
     {reply, to_torrent(Id, resume), S};
+handle_call({get_files, Id}, _From, S) ->
+    {reply, to_torrent(Id, get_files), S};
+handle_call({set_files, Id, Changes}, _From, S) ->
+    {reply, to_torrent(Id, {set_files, Changes}), S};
+handle_call({set_limits, Id, Limits}, _From, S) ->
+    {reply, to_torrent(Id, {set_limits, Limits}), S};
 handle_call({remove, Id}, _From, #{torrents := Torrents} = S) ->
     case maps:take(Id, Torrents) of
         {{_Pid, Ref}, Torrents2} ->

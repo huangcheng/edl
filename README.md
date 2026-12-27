@@ -126,9 +126,13 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
 | `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
 | `edl_engine.allowed_dirs` | `[]` | directories the API `dir` option may write to; empty = unrestricted |
+| `edl_engine.max_download_rate` | `0` | global download limit in KiB/s (0 = unlimited) |
+| `edl_engine.max_upload_rate` | `0` | global upload limit in KiB/s (0 = unlimited) |
 | `edl_api.ip` | `{127,0,0,1}` | API bind address |
 | `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
 | `edl_api.max_body` | `20000000` | maximum request body bytes; larger uploads get 413 |
+| `edl_api.auth_token` | unset | when set, all `/api/*` routes except `/api/health` require `Authorization: Bearer <token>`; SSE also accepts `?token=` |
+| `edl_api.cors_origins` | `[]` | allowed browser origins (exact match, or `"*"`); empty = no CORS headers |
 
 > ⚠️ The API has **no authentication yet** — keep it on loopback or behind
 > a trusted reverse proxy until M4 lands.
@@ -141,10 +145,13 @@ which handler owns it.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/health` | liveness probe |
+| GET | `/api/openapi.json` | OpenAPI 3.1 description |
+| GET/PATCH | `/api/config` | global bandwidth limits (KiB/s; 0 = unlimited) |
 | GET | `/api/downloads` | list all downloads with status |
 | POST | `/api/downloads` | add a download (JSON below, or raw `.torrent` body) |
-| GET | `/api/downloads/:id` | one download's status |
+| GET/PATCH | `/api/downloads/:id` | status / per-download bandwidth limits |
 | DELETE | `/api/downloads/:id` | remove download (files are kept) |
+| GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
 | POST | `/api/downloads/:id/pause` | pause |
 | POST | `/api/downloads/:id/resume` | resume |
 | GET | `/api/events` | Server-Sent Events stream |
@@ -220,7 +227,7 @@ Detailed stage plans, specs and acceptance criteria:
    download/verify/store/resume, REST+SSE, release.
 2. ✅ **M3 BitTorrent hardening** — inbound listener, choke/interest,
    rarest-first + endgame, async upload serving, concurrency fixes.
-3. **M4 API maturity** — auth tokens, OpenAPI 3.1, CORS, bandwidth and
+3. ✅ **M4 API maturity** — bearer auth, OpenAPI 3.1, CORS, bandwidth and
    file-selection endpoints.
 4. **M5 daemon packaging** — systemd, Windows service, logging, env config,
    remote attach docs.

@@ -18,15 +18,19 @@ init([]) ->
     Dispatch = cowboy_router:compile([
         {'_', [
             {"/api/health", edl_api_health, #{}},
+            {"/api/config", edl_api_config, #{}},
             {"/api/downloads", edl_api_downloads, #{}},
             {"/api/downloads/:id", edl_api_download, #{}},
+            {"/api/downloads/:id/files", edl_api_download_files, #{}},
             {"/api/downloads/:id/:action", edl_api_download_action, #{}},
-            {"/api/events", edl_api_events, #{}}
+            {"/api/events", edl_api_events, #{}},
+            {"/api/openapi.json", cowboy_static, {priv_file, edl_api, "openapi.json"}}
         ]}
     ]),
     {ok, _} = cowboy:start_clear(?MODULE, [{ip, Ip}, {port, Port}],
                                  #{env => #{dispatch => Dispatch},
-                                   middlewares => [cowboy_router, edl_api_default_ct,
+                                   middlewares => [cowboy_router, edl_api_cors,
+                                                   edl_api_auth, edl_api_default_ct,
                                                    cowboy_handler]}),
     ActualPort = case Port of
         0 -> ranch:get_port(?MODULE);

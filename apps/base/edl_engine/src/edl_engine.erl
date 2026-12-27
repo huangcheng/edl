@@ -1,7 +1,8 @@
 %% Public engine API (thin facade over edl_engine_session).
 -module(edl_engine).
 
--export([add/2, list/0, status/1, pause/1, resume/1, remove/1, subscribe/0, unsubscribe/0]).
+-export([add/2, list/0, status/1, pause/1, resume/1, remove/1,
+         get_files/1, set_files/2, set_limits/2, subscribe/0, unsubscribe/0]).
 
 %% Add a torrent from raw .torrent bytes.
 %% Opts: #{dir => Dir, seed_peers => [{Addr, Port}], announce => boolean()}
@@ -31,6 +32,15 @@ resume(Id) ->
 -spec remove(binary()) -> ok | {error, term()}.
 remove(Id) ->
     call({remove, Id}).
+
+get_files(Id) ->
+    call({get_files, Id}).
+
+set_files(Id, Changes) ->
+    call({set_files, Id, Changes}).
+
+set_limits(Id, Limits) ->
+    call({set_limits, Id, Limits}).
 
 subscribe() ->
     edl_events:subscribe().
