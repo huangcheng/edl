@@ -152,10 +152,8 @@ handshake_data(#{buf := Chunks} = S) ->
     end.
 
 post_handshake(Handshake, #{sock := Sock, spec := Spec, pending := Pending} = S) ->
-    #{piece_count := Count, have := Have, need_pieces := NeedPieces} = Spec,
-    Initial = [{bitfield, edl_bt_piece:bitfield(Have, Count)} || Have =/= 0]
-        ++ [unchoke]
-        ++ [interested || NeedPieces],
+    #{piece_count := Count, have := Have} = Spec,
+    Initial = [{bitfield, edl_bt_piece:bitfield(Have, Count)} || Have =/= 0],
     Outgoing = Initial ++ lists:reverse(Pending),
     case Outgoing of
         [] ->

@@ -22,6 +22,7 @@ init([]) ->
         download_dir => ensure_bin(application:get_env(edl_engine, download_dir, <<"./downloads">>)),
         listen_port => application:get_env(edl_engine, listen_port, 6881),
         max_peers => application:get_env(edl_engine, max_peers_per_torrent, 30),
+        upload_slots => application:get_env(edl_engine, upload_slots, 4),
         allowed_dirs => allowed_dirs(application:get_env(edl_engine, allowed_dirs, []))
     },
     ok = ensure_table(),

@@ -124,6 +124,7 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_engine.download_dir` | `"./downloads"` | default download directory |
 | `edl_engine.listen_port` | `6881` | BT listen port (0 = ephemeral; actual port is advertised) |
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
+| `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
 | `edl_engine.allowed_dirs` | `[]` | directories the API `dir` option may write to; empty = unrestricted |
 | `edl_api.ip` | `{127,0,0,1}` | API bind address |
 | `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
@@ -201,8 +202,9 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 ## Current limitations (honest list)
 
-- **No upload choking algorithm**: everyone is unchoked (no rate limits).
-- **Piece selection is first-fit**, not rarest-first; no endgame mode.
+- **No DHT / PEX / magnet metadata exchange yet** (M7); magnets need a
+  `.torrent` file or explicit seed peers.
+- **HTTP/HTTPS, FTP and ed2k are placeholders** (M6/M8).
 - **Add returns immediately**: resume hash-checking runs in the background
   (`state: "checking"` until it finishes).
 - **Resume re-hashes files** at startup (no fast-resume state file yet).
@@ -216,9 +218,8 @@ Detailed stage plans, specs and acceptance criteria:
 
 1. ✅ **M1-2 walking skeleton** — BT v1 codecs, trackers, peer wire,
    download/verify/store/resume, REST+SSE, release.
-2. **M3 BitTorrent hardening** — choke algorithm, rarest-first + endgame,
-   async upload serving, concurrency fixes (inbound listener and async
-   hash-checking have landed).
+2. ✅ **M3 BitTorrent hardening** — inbound listener, choke/interest,
+   rarest-first + endgame, async upload serving, concurrency fixes.
 3. **M4 API maturity** — auth tokens, OpenAPI 3.1, CORS, bandwidth and
    file-selection endpoints.
 4. **M5 daemon packaging** — systemd, Windows service, logging, env config,

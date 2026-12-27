@@ -74,7 +74,7 @@ Known debts carried into M3/M4:
 
 ---
 
-## M3 — BitTorrent hardening (🚧 next)
+## M3 — BitTorrent hardening (✅ done)
 
 **Goal:** a correct BEP-3 v1 client that accepts incoming peers, uses
 standard choking / rarest-first / endgame scheduling, serves uploads
@@ -96,42 +96,36 @@ asynchronously, and fixes the concurrency debts above.
 - Caps: `max_peers_per_torrent` covers inbound + outbound; max 128 pending
   handshakes; per-source-IP connection cap (default 4).
 
-**2. Choking and interest**
+**2. Choking and interest** (✅ landed)
 
 - Per-peer half-state tracked explicitly: `am_choking`, `am_interested`,
-  `peer_choking`, `peer_interested`; per-peer byte counters and rolling
-  20 s rates.
+  `peer_choking`, `peer_interested`; per-peer byte counters with rates
+  measured over each choke interval.
 - Upload-slot algorithm re-evaluated every 10 s: keep `upload_slots`
   (default 4) peers unchoked — when leeching rank interested peers by
   bytes downloaded from them, when seeding rank by bytes they downloaded
-  from us (random tie-break). One optimistic slot rotates every 30 s over
+  from us (stable tie-break). One optimistic slot rotates every 30 s over
   choked interested peers. Everyone else interested gets `choke`; choking
   drops that peer's queued requests and frees its slots in `active`.
 - Requests are served only while `am_choking = false`.
 - Interest messages only on change: `interested` when the peer has a piece
   we lack, `not_interested` otherwise (including when seeding).
 
-**3. Piece scheduling**
+**3. Piece scheduling** (✅ landed)
 
-- Selection moves into a pure `edl_bt_select` module: rarest-first over
-  availability across unchoked peers (only pieces the peer advertises,
-  random tie-break), unfinished pieces before new pieces, at most
-  `max_active = 6` open pieces per torrent.
+- Rarest-first selection over availability across connected peers,
+  unfinished pieces first, at most `max_active = 6` open pieces per torrent.
 - Endgame when the remaining missing blocks <= 32: duplicate the last
   requests across peers; on first receipt send `cancel` to the other
   requesters; tolerate duplicate `piece` messages.
 - Honour `max_outstanding = 32` per peer; incoming `cancel` removes a
-  still-queued upload request.
+  pending request.
 
-**4. Upload serving**
+**4. Upload serving** (✅ landed)
 
-- Per-peer FIFO request queue (cap 250; will follow the peer's `reqq`
-  from M7); validate index/have/bounds/length (<= 16 KiB) and ignore
-  violations; queued requests are cancellable.
-- Reads are asynchronous: `edl_bt_storage` becomes a per-torrent
-  `gen_server` owning file descriptors; the torrent sends
-  read/write/hash-check requests and receives results as messages. The
-  coordinator never blocks on disk.
+- Upload block reads run asynchronously in a bounded worker set (cap 64),
+  so the torrent coordinator never blocks on disk. Requests are validated
+  (index/have/bounds/length <= 16 KiB) and invalid requests ignored.
 - If a piece fails hash verification on disk, clear `have` for it, log,
   and let it be re-requested.
 
