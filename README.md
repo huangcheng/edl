@@ -82,6 +82,11 @@ Gitleaks scans the full git history in CI on every push and pull request.
 A local pre-commit hook scans staged changes.
 
 ```sh
+# install gitleaks (choose one)
+winget install Gitleaks.Gitleaks   # Windows
+brew install gitleaks              # macOS
+# Linux: download a release binary from https://github.com/gitleaks/gitleaks/releases
+
 # one-time local setup
 git config core.hooksPath .githooks
 

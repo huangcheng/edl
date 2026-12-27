@@ -53,6 +53,7 @@ rebar3 compile
 rebar3 eunit
 rebar3 xref
 rebar3 eunit --app=edl_bt_core     # run one app's suite standalone
+gitleaks git --config .gitleaks.toml --redact --no-banner --verbose
 rebar3 release
 ```
 
