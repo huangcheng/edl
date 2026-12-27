@@ -76,6 +76,23 @@ re-adds it to prove resume-from-disk.
 Agent-oriented build, architecture and safety rules live in
 [AGENTS.md](AGENTS.md).
 
+### Secret scanning
+
+Gitleaks scans the full git history in CI on every push and pull request.
+A local pre-commit hook scans staged changes.
+
+```sh
+# one-time local setup
+git config core.hooksPath .githooks
+
+# manual scan of the full history
+gitleaks git --config .gitleaks.toml --redact --no-banner --verbose
+```
+
+Use `.gitleaksignore` only for verified false positives, with an
+explanation; never disable a rule or add a broad allowlist to hide a real
+finding.
+
 ## Run
 
 ```sh

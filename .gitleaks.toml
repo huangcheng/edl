@@ -1,0 +1,16 @@
+title = "edl gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "edl global allowlist"
+paths = [
+  '''(^|/)\.git/''',
+  '''(^|/)_build/''',
+  '''(^|/)_checkouts/''',
+  '''(^|/)\.rebar3/''',
+  '''(^|/)gitleaks-report\..*$''',
+  '''\.(beam|ez|tar|zip|gz|png|jpg|jpeg|gif|pdf|docx|xlsx)$''',
+  '''(^|/)rebar\.lock$''',
+]

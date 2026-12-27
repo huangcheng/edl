@@ -6,3 +6,5 @@ erl_crash.dump
 .rebar3/
 *.log
 /downloads/
+gitleaks-report.*
+*.sarif

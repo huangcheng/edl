@@ -186,6 +186,12 @@ accounts, their network and their other projects.
   `git diff --cached` and scan for absolute paths, hostnames, emails,
   usernames, tokens and machine details. Stop and redact if anything is
   found.
+- Secret scanning is mandatory. CI runs gitleaks on the full history; locally
+  install the hook once with `git config core.hooksPath .githooks` and run
+  `gitleaks git --config .gitleaks.toml --redact --no-banner --verbose`
+  before committing. Never disable a rule or add a broad allowlist to hide a
+  real finding; use `.gitleaksignore` only for verified false positives with
+  an explanation.
 
 The repository intentionally tracks a small set of public project skills
 under `.agents/skills`; do not add personal skills there.
@@ -206,8 +212,10 @@ under `.agents/skills`; do not add personal skills there.
 A change is done when:
 
 1. `rebar3 compile`, `rebar3 eunit` and `rebar3 xref` pass.
-2. New behavior has tests, including failure paths where practical.
-3. README/config/roadmap docs are updated when behavior or configuration
+2. `gitleaks git --config .gitleaks.toml --redact --no-banner --verbose`
+   reports no leaks.
+3. New behavior has tests, including failure paths where practical.
+4. README/config/roadmap docs are updated when behavior or configuration
    changes.
-4. No private data or local agent state is included in the commit.
-5. The commit is pushed only when the user asks for it.
+5. No private data or local agent state is included in the commit.
+6. The commit is pushed only when the user asks for it.
