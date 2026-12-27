@@ -73,6 +73,9 @@ bitfields, tracker/UDP packets) plus an integration test that downloads a
 torrent over loopback TCP from an in-test seeder, verifies every piece, and
 re-adds it to prove resume-from-disk.
 
+Agent-oriented build, architecture and safety rules live in
+[AGENTS.md](AGENTS.md).
+
 ## Run
 
 ```sh
