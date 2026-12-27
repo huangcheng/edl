@@ -621,7 +621,7 @@ start_peer(Addr, #state{metainfo = MI, peer_id = PeerId, have = Have, status = S
         addr => Addr,
         info_hash => maps:get(info_hash, MI),
         peer_id => PeerId,
-        reserved => <<0:64>>,
+        reserved => <<0:40, 16#10:8, 0:8, 16#04:8>>,
         piece_count => maps:get(piece_count, MI),
         have => Have,
         need_pieces => Status =/= seeding
@@ -703,6 +703,21 @@ do_peer_msg(Pid, {have, Index}, #state{piece_count = Count} = S) when Index < Co
                      end,
                      S),
     need_work(Pid, update_interest(Pid, S1));
+do_peer_msg(Pid, have_all, #state{piece_count = Count} = S) ->
+    All = (1 bsl Count) - 1,
+    S1 = update_peer(Pid, #{bitfield => All}, S),
+    need_work(Pid, update_interest(Pid, S1));
+do_peer_msg(Pid, have_none, S) ->
+    S1 = update_peer(Pid, #{bitfield => 0}, S),
+    need_work(Pid, update_interest(Pid, S1));
+do_peer_msg(_Pid, {suggest, _Index}, S) ->
+    S;
+do_peer_msg(_Pid, {reject, _Index, _Begin, _Length}, S) ->
+    S;
+do_peer_msg(_Pid, {allowed_fast, _Index}, S) ->
+    S;
+do_peer_msg(_Pid, {extended, _ExtId, _Payload}, S) ->
+    S;
 do_peer_msg(Pid, {have, _Index}, S) ->
     %% Piece index out of range is a protocol violation.
     drop_peer(Pid, S);

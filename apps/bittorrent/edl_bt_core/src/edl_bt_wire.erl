@@ -47,6 +47,18 @@ encode({piece, Index, Begin, Data}) ->
     <<(byte_size(Data) + 9):32, 7:8, Index:32, Begin:32, Data/binary>>;
 encode({cancel, Index, Begin, Length}) ->
     <<13:32, 8:8, Index:32, Begin:32, Length:32>>;
+encode({suggest, Index}) ->
+    <<5:32, 13:8, Index:32>>;
+encode(have_all) ->
+    <<1:32, 14:8>>;
+encode(have_none) ->
+    <<1:32, 15:8>>;
+encode({reject, Index, Begin, Length}) ->
+    <<13:32, 16:8, Index:32, Begin:32, Length:32>>;
+encode({allowed_fast, Index}) ->
+    <<5:32, 17:8, Index:32>>;
+encode({extended, ExtId, Payload}) ->
+    <<(byte_size(Payload) + 2):32, 20:8, ExtId:8, Payload/binary>>;
 encode(Other) ->
     erlang:error({not_encodable, Other}).
 
@@ -72,7 +84,13 @@ take(<<Len:32, Body:Len/binary, Rest/binary>>) when Len >= 1 ->
         <<7:8, Index:32, Begin:32, Data/binary>> when byte_size(Data) >= 1 ->
             {ok, {piece, Index, Begin, Data}, Rest};
         <<8:8, Index:32, Begin:32, Length:32>> -> {ok, {cancel, Index, Begin, Length}, Rest};
-        <<Id:8, _/binary>> when Id >= 0, Id =< 8 ->
+        <<13:8, Index:32>> -> {ok, {suggest, Index}, Rest};
+        <<14:8>> -> {ok, have_all, Rest};
+        <<15:8>> -> {ok, have_none, Rest};
+        <<16:8, Index:32, Begin:32, Length:32>> -> {ok, {reject, Index, Begin, Length}, Rest};
+        <<17:8, Index:32>> -> {ok, {allowed_fast, Index}, Rest};
+        <<20:8, ExtId:8, Payload/binary>> -> {ok, {extended, ExtId, Payload}, Rest};
+        <<Id:8, _/binary>> when Id >= 0, Id =< 17 ->
             {error, {malformed_message, Id}};
         <<Id:8, _/binary>> ->
             {error, {unknown_message, Id}}

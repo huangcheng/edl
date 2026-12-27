@@ -38,6 +38,22 @@ message_decoding_test() ->
     {ok, {have, 42}, <<>>} = edl_bt_wire:take(<<5:32, 4:8, 42:32>>),
     ok.
 
+fast_and_extension_test() ->
+    ?assertEqual(<<5:32, 13:8, 7:32>>, edl_bt_wire:encode({suggest, 7})),
+    ?assertEqual(<<1:32, 14:8>>, edl_bt_wire:encode(have_all)),
+    ?assertEqual(<<1:32, 15:8>>, edl_bt_wire:encode(have_none)),
+    ?assertEqual(<<13:32, 16:8, 1:32, 2:32, 3:32>>,
+                 edl_bt_wire:encode({reject, 1, 2, 3})),
+    ?assertEqual(<<5:32, 17:8, 9:32>>, edl_bt_wire:encode({allowed_fast, 9})),
+    ?assertEqual(<<4:32, 20:8, 1:8, "ab">>,
+                 edl_bt_wire:encode({extended, 1, <<"ab">>})),
+    ?assertEqual({ok, have_all, <<>>}, edl_bt_wire:take(<<1:32, 14:8>>)),
+    ?assertEqual({ok, {reject, 1, 2, 3}, <<>>},
+                 edl_bt_wire:take(<<13:32, 16:8, 1:32, 2:32, 3:32>>)),
+    ?assertEqual({ok, {extended, 1, <<"ab">>}, <<>>},
+                 edl_bt_wire:take(<<4:32, 20:8, 1:8, "ab">>)),
+    ok.
+
 take_streaming_test() ->
     ?assertEqual({ok, keep_alive, <<>>}, edl_bt_wire:take(<<0:32>>)),
     Buf = <<(edl_bt_wire:encode({have, 1}))/binary, (edl_bt_wire:encode(choke))/binary>>,
