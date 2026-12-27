@@ -238,7 +238,11 @@ clients (e.g. transmission-daemon) are planned for CI.
 ## Current limitations (honest list)
 
 - **No DHT / PEX / magnet metadata exchange yet** (M7); magnets need a
-  `.torrent` file or explicit seed peers.
+  `.torrent` file or explicit seed peers. Extension-protocol and
+  fast-extension codecs are present but not wired into transfers.
+- **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
+  layers are not implemented yet (M8).
+- **BEP-52 BitTorrent v2 / hybrid is not implemented** (M9).
 - **FTP resume restarts the transfer**; HTTP/HTTPS resume is stateful.
 - **Add returns immediately**: resume hash-checking runs in the background
   (`state: "checking"` until it finishes).
