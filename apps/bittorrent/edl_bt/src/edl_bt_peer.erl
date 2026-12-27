@@ -1,20 +1,31 @@
 %% One process per remote peer connection. Owns the TCP socket, performs
 %% the handshake, decodes wire messages and forwards them to the torrent
-%% process. Started unlinked; the torrent monitors this process.
+%% process. Started unlinked; the torrent monitors this process, and this
+%% process monitors the torrent so neither side leaks a socket.
+%%
+%% Outgoing messages are queued until the handshake completes, so a bitfield
+%% is always the first message after the handshake (BEP-3).
 -module(edl_bt_peer).
 -behaviour(gen_server).
 
--export([start/2, send/2, stop/1]).
+-export([start/2, start_inbound/2, send/2, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(CONNECT_TIMEOUT, 5000).
 -define(TICK_INTERVAL, 30000).
 -define(KEEPALIVE_AFTER, 120000).  %% BEP-3 suggests keep-alives every 2 min
 -define(IDLE_TIMEOUT, 300000).
+-define(HANDSHAKE_LEN, 68).
+-define(MAX_FRAME, 4194304).
 
-%% Spec: #{addr, port, info_hash, peer_id, reserved, piece_count, have, need_pieces}
+%% Outbound: Spec #{addr, info_hash, peer_id, reserved, piece_count, have, need_pieces}
 start(TorrentPid, Spec) ->
-    gen_server:start(?MODULE, [TorrentPid, Spec], []).
+    gen_server:start(?MODULE, [outbound, TorrentPid, Spec], []).
+
+%% Inbound: the listener has already accepted the socket and read the
+%% remote handshake; the peer adopts the socket via `{adopt_socket, ...}`.
+start_inbound(TorrentPid, Spec) ->
+    gen_server:start(?MODULE, [inbound, TorrentPid, Spec], []).
 
 send(Pid, Msg) ->
     gen_server:cast(Pid, {send, Msg}).
@@ -22,40 +33,70 @@ send(Pid, Msg) ->
 stop(Pid) ->
     gen_server:cast(Pid, stop).
 
-init([TorrentPid, Spec]) ->
+init([outbound, TorrentPid, Spec]) ->
+    erlang:monitor(process, TorrentPid),
     self() ! connect,
     {ok, #{
         torrent => TorrentPid,
         spec => Spec,
         sock => undefined,
-        buf => <<>>,
+        buf => [],
+        buf_size => 0,
         stage => connect,
         last_recv => now_ms(),
-        tick_timer => erlang:send_after(?TICK_INTERVAL, self(), tick)
+        tick_timer => erlang:send_after(?TICK_INTERVAL, self(), tick),
+        pending => []
+    }};
+init([inbound, TorrentPid, Spec]) ->
+    erlang:monitor(process, TorrentPid),
+    {ok, #{
+        torrent => TorrentPid,
+        spec => Spec,
+        sock => undefined,
+        buf => [],
+        buf_size => 0,
+        stage => awaiting,
+        last_recv => now_ms(),
+        tick_timer => undefined,
+        pending => []
     }}.
 
 %%-----------------------------------------------------------------------------
 %% Socket events
 %%-----------------------------------------------------------------------------
 
-handle_info(connect, #{spec := #{addr := {Ip, Port}} = Spec} = S) ->
+handle_info(connect, #{spec := #{addr := {Ip, Port}}} = S) ->
     Opts = [binary, {packet, raw}, {active, once}, {nodelay, true},
             {send_timeout, 10000}, {send_timeout_close, true}],
     case gen_tcp:connect(Ip, Port, Opts, ?CONNECT_TIMEOUT) of
         {ok, Sock} ->
-            #{info_hash := InfoHash, peer_id := OurPeerId, reserved := Reserved} = Spec,
+            #{info_hash := InfoHash, peer_id := OurPeerId, reserved := Reserved} = maps:get(spec, S),
             ok = gen_tcp:send(Sock, edl_bt_wire:encode_handshake(Reserved, InfoHash, OurPeerId)),
             {noreply, S#{sock := Sock, stage := handshake}};
         {error, Reason} ->
             notify(S, {peer_failed, self(), {connect, Reason}}),
             {stop, normal, S}
     end;
+handle_info({adopt_socket, Sock, Handshake, Rest}, #{stage := awaiting} = S) ->
+    ok = inet:setopts(Sock, [binary, {packet, raw}, {active, once}, {nodelay, true},
+                             {send_timeout, 10000}, {send_timeout_close, true}]),
+    S1 = S#{sock := Sock,
+            stage := messages,
+            buf => [Rest],
+            buf_size => byte_size(Rest),
+            last_recv => now_ms(),
+            tick_timer => erlang:send_after(?TICK_INTERVAL, self(), tick)},
+    case post_handshake(Handshake, S1) of
+        {ok, S2} -> messages_data(S2);
+        {stop, S2} -> {stop, normal, S2}
+    end;
 handle_info({tcp, Sock, Data}, #{sock := Sock} = S) ->
     inet:setopts(Sock, [{active, once}]),
-    S2 = S#{buf := <<(maps:get(buf, S))/binary, Data/binary>>, last_recv := now_ms()},
+    S2 = push_buf(Data, S#{last_recv := now_ms()}),
     case maps:get(stage, S2) of
         handshake -> handshake_data(S2);
-        messages -> messages_data(S2)
+        messages -> messages_data(S2);
+        _ -> {noreply, S2}
     end;
 handle_info({tcp_closed, Sock}, #{sock := Sock} = S) ->
     notify(S, {peer_failed, self(), tcp_closed}),
@@ -78,6 +119,8 @@ handle_info(tick, #{sock := Sock, last_recv := LastRecv} = S) ->
             end,
             {noreply, S#{tick_timer := erlang:send_after(?TICK_INTERVAL, self(), tick)}}
     end;
+handle_info({'DOWN', _Ref, process, Pid, _Reason}, #{torrent := Pid} = S) ->
+    {stop, normal, S};
 handle_info(_Other, S) ->
     {noreply, S}.
 
@@ -85,65 +128,100 @@ handle_info(_Other, S) ->
 %% Protocol stages
 %%-----------------------------------------------------------------------------
 
-handshake_data(#{buf := Buf} = S) ->
-    case byte_size(Buf) >= 68 of
-        false ->
-            {noreply, S};
-        true ->
-            case edl_bt_wire:decode_handshake(Buf) of
-                {ok, #{info_hash := RemoteIH} = Handshake, Rest} ->
-                    #{spec := #{info_hash := OurIH}} = S,
-                    case RemoteIH =:= OurIH of
-                        false ->
-                            notify(S, {peer_failed, self(), info_hash_mismatch}),
-                            {stop, normal, S};
-                        true ->
-                            S2 = post_handshake(Handshake, S),
-                            messages_data(S2#{stage := messages, buf := Rest})
-                    end;
+handshake_data(#{buf_size := Size} = S) when Size < ?HANDSHAKE_LEN ->
+    {noreply, S};
+handshake_data(#{buf := Chunks} = S) ->
+    Bin = iolist_to_binary(lists:reverse(Chunks)),
+    case edl_bt_wire:decode_handshake(Bin) of
+        {ok, #{info_hash := RemoteIH} = Handshake, Rest} ->
+            #{info_hash := OurIH} = maps:get(spec, S),
+            case RemoteIH =:= OurIH of
+                false ->
+                    notify(S, {peer_failed, self(), info_hash_mismatch}),
+                    {stop, normal, S};
+                true ->
+                    S2 = set_buf(Rest, S#{stage := messages}),
+                    case post_handshake(Handshake, S2) of
+                        {ok, S3} -> messages_data(S3);
+                        {stop, S3} -> {stop, normal, S3}
+                    end
+            end;
+        {error, Reason} ->
+            notify(S, {peer_failed, self(), {handshake, Reason}}),
+            {stop, normal, S}
+    end.
+
+post_handshake(Handshake, #{sock := Sock, spec := Spec, pending := Pending} = S) ->
+    #{piece_count := Count, have := Have, need_pieces := NeedPieces} = Spec,
+    Initial = [{bitfield, edl_bt_piece:bitfield(Have, Count)} || Have =/= 0]
+        ++ [unchoke]
+        ++ [interested || NeedPieces],
+    Outgoing = Initial ++ lists:reverse(Pending),
+    case Outgoing of
+        [] ->
+            finish_handshake(Handshake, S);
+        _ ->
+            case gen_tcp:send(Sock, [edl_bt_wire:encode(M) || M <- Outgoing]) of
+                ok -> finish_handshake(Handshake, S);
                 {error, Reason} ->
-                    notify(S, {peer_failed, self(), {handshake, Reason}}),
-                    {stop, normal, S}
+                    notify(S, {peer_failed, self(), {send, Reason}}),
+                    {stop, S}
             end
     end.
 
-post_handshake(Handshake, #{sock := Sock, spec := Spec, torrent := TorrentPid} = S) ->
-    #{piece_count := Count, have := Have, need_pieces := NeedPieces} = Spec,
-    case Have =/= 0 of
-        true ->
-            gen_tcp:send(Sock, edl_bt_wire:encode({bitfield, edl_bt_piece:bitfield(Have, Count)}));
-        false ->
-            ok
-    end,
-    %% Skeleton policy: no upload limiter yet, so everyone is unchoked.
-    gen_tcp:send(Sock, edl_bt_wire:encode(unchoke)),
-    case NeedPieces of
-        true -> gen_tcp:send(Sock, edl_bt_wire:encode(interested));
-        false -> ok
-    end,
-    TorrentPid ! {peer_ready, self(), Handshake},
-    S.
+finish_handshake(Handshake, #{sock := Sock, torrent := TorrentPid} = S) ->
+    {ok, Addr} = inet:peername(Sock),
+    TorrentPid ! {peer_ready, self(), Handshake, Addr},
+    {ok, S#{pending := []}}.
 
-messages_data(#{buf := Buf, torrent := TorrentPid} = S) ->
-    case edl_bt_wire:take(Buf) of
-        {ok, Msg, Rest} ->
-            TorrentPid ! {peer_msg, self(), Msg},
-            messages_data(S#{buf := Rest});
-        more ->
+messages_data(#{buf_size := Size} = S) when Size < 4 ->
+    {noreply, S};
+messages_data(#{buf := Chunks, buf_size := Size} = S) ->
+    case frame_len(Chunks, Size) of
+        need_more ->
             {noreply, S};
+        {ok, Len} when Len > ?MAX_FRAME ->
+            notify(S, {peer_failed, self(), {protocol, {frame_too_large, Len}}}),
+            {stop, normal, S};
+        {ok, Len} when Size < 4 + Len ->
+            {noreply, S};
+        {ok, _Len} ->
+            Bin = iolist_to_binary(lists:reverse(Chunks)),
+            decode_messages(Bin, [], S)
+    end.
+
+decode_messages(Bin, Acc, S) ->
+    case edl_bt_wire:take(Bin) of
+        {ok, keep_alive, Rest} ->
+            decode_messages(Rest, Acc, S);
+        {ok, Msg, Rest} ->
+            decode_messages(Rest, [Msg | Acc], S);
+        more ->
+            S2 = set_buf(Bin, S),
+            flush_msgs(Acc, S2);
         {error, Reason} ->
             notify(S, {peer_failed, self(), {protocol, Reason}}),
             {stop, normal, S}
     end.
 
+flush_msgs([], S) ->
+    {noreply, S};
+flush_msgs(Acc, #{torrent := TorrentPid} = S) ->
+    TorrentPid ! {peer_msgs, self(), lists:reverse(Acc)},
+    {noreply, S}.
+
 %%-----------------------------------------------------------------------------
 %% Client API
 %%-----------------------------------------------------------------------------
 
-handle_cast({send, Msgs}, #{sock := Sock} = S) when is_list(Msgs) ->
-    send_data([edl_bt_wire:encode(M) || M <- Msgs], Sock, S);
-handle_cast({send, Msg}, #{sock := Sock} = S) ->
-    send_data(edl_bt_wire:encode(Msg), Sock, S);
+handle_cast({send, Msgs}, #{stage := messages} = S) when is_list(Msgs) ->
+    send_data([edl_bt_wire:encode(M) || M <- Msgs], S);
+handle_cast({send, Msg}, #{stage := messages} = S) ->
+    send_data(edl_bt_wire:encode(Msg), S);
+handle_cast({send, Msgs}, #{pending := Pending} = S) when is_list(Msgs) ->
+    {noreply, S#{pending := lists:reverse(Msgs) ++ Pending}};
+handle_cast({send, Msg}, #{pending := Pending} = S) ->
+    {noreply, S#{pending := [Msg | Pending]}};
 handle_cast(stop, S) ->
     {stop, normal, S};
 handle_cast(_Other, S) ->
@@ -152,7 +230,7 @@ handle_cast(_Other, S) ->
 handle_call(_Request, _From, S) ->
     {reply, {error, bad_request}, S}.
 
-send_data(Data, Sock, S) ->
+send_data(Data, #{sock := Sock} = S) ->
     case gen_tcp:send(Sock, Data) of
         ok ->
             {noreply, S};
@@ -173,6 +251,37 @@ code_change(_OldVsn, S, _Extra) ->
 notify(#{torrent := TorrentPid}, Msg) ->
     TorrentPid ! Msg,
     ok.
+
+%%-----------------------------------------------------------------------------
+%% Buffer helpers
+%%-----------------------------------------------------------------------------
+
+%% Chunks are kept newest-first and only flattened once enough bytes for the
+%% next frame are present; this avoids quadratic copying on large frames.
+push_buf(Data, #{buf := Chunks, buf_size := Size} = S) ->
+    S#{buf := [Data | Chunks], buf_size := Size + byte_size(Data)}.
+
+set_buf(<<>>, S) ->
+    S#{buf := [], buf_size := 0};
+set_buf(Bin, S) ->
+    S#{buf := [Bin], buf_size := byte_size(Bin)}.
+
+frame_len([C | _], _Size) when byte_size(C) >= 4 ->
+    <<Len:32, _/binary>> = C,
+    {ok, Len};
+frame_len(Chunks, Size) when Size >= 4 ->
+    <<Len:32, _/binary>> = prefix_oldest(lists:reverse(Chunks), 4, []),
+    {ok, Len};
+frame_len(_Chunks, _Size) ->
+    need_more.
+
+prefix_oldest([], _Need, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+prefix_oldest([C | Rest], Need, Acc) ->
+    case byte_size(C) >= Need of
+        true -> iolist_to_binary(lists:reverse([binary:part(C, 0, Need) | Acc]));
+        false -> prefix_oldest(Rest, Need - byte_size(C), [C | Acc])
+    end.
 
 now_ms() ->
     erlang:monotonic_time(millisecond).

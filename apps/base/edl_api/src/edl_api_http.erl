@@ -3,7 +3,7 @@
 -module(edl_api_http).
 -behaviour(gen_server).
 
--export([start_link/0, stop/0]).
+-export([start_link/0, stop/0, port/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 start_link() ->
@@ -28,9 +28,18 @@ init([]) ->
                                  #{env => #{dispatch => Dispatch},
                                    middlewares => [cowboy_router, edl_api_default_ct,
                                                    cowboy_handler]}),
-    logger:info("edl: API listening on http://~s:~p/api", [ip_to_binary(Ip), Port]),
-    {ok, #{ip => Ip, port => Port}}.
+    ActualPort = case Port of
+        0 -> ranch:get_port(?MODULE);
+        _ -> Port
+    end,
+    logger:info("edl: API listening on http://~s:~p/api", [ip_to_binary(Ip), ActualPort]),
+    {ok, #{ip => Ip, port => ActualPort}}.
 
+port() ->
+    gen_server:call(?MODULE, port).
+
+handle_call(port, _From, #{port := Port} = S) ->
+    {reply, Port, S};
 handle_call(_Request, _From, S) ->
     {reply, ok, S}.
 

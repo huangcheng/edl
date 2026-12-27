@@ -70,6 +70,54 @@ path_traversal_rejected_test() ->
                  edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info2}))),
     ok.
 
+multi_file_name_traversal_rejected_test() ->
+    %% `name` is the root of every multi-file path and must be a plain name
+    Info = #{<<"name">> => <<"../evil">>, <<"piece length">> => 1024,
+             <<"pieces">> => <<>>,
+             <<"files">> => [#{<<"length">> => 0, <<"path">> => [<<"a.bin">>]}]},
+    ?assertMatch({error, {invalid_info, _, _}},
+                 edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info}))),
+    ok.
+
+non_map_file_rejected_test() ->
+    Info = #{<<"name">> => <<"x">>, <<"piece length">> => 1024,
+             <<"pieces">> => <<>>, <<"files">> => [1]},
+    ?assertEqual({error, {invalid_file, 1}},
+                 edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info}))),
+    ok.
+
+non_map_info_rejected_test() ->
+    ?assertEqual({error, {invalid_info, 1}},
+                 edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => 1}))),
+    ok.
+
+unsorted_top_level_rejected_test() ->
+    ?assertMatch({error, {unsorted_or_duplicate_key, _}},
+                 edl_bt_metainfo:parse(<<"d1:bi1e1:ai2ee">>)),
+    ok.
+
+announce_not_binary_test() ->
+    Info = #{<<"name">> => <<"x">>, <<"piece length">> => 1024,
+             <<"pieces">> => crypto:hash(sha, <<"p">>), <<"length">> => 1024},
+    Torrent = #{<<"info">> => Info, <<"announce">> => 123},
+    {ok, MI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(Torrent)),
+    ?assertEqual([], edl_bt_metainfo:announce_urls(MI)),
+    ok.
+
+info_hash_raw_span_test() ->
+    %% A lenient leading-zero string length makes the raw info bytes differ
+    %% from a canonical re-encode; the hash must follow the raw span.
+    Hash = crypto:hash(sha, <<"p">>),
+    InfoRaw = <<"d6:lengthi1024e04:name4:test12:piece lengthi1024e6:pieces20:",
+                 Hash/binary, "e">>,
+    Torrent = <<"d4:info", InfoRaw/binary, "e">>,
+    {ok, MI} = edl_bt_metainfo:parse(Torrent),
+    ?assertEqual(crypto:hash(sha, InfoRaw), maps:get(info_hash, MI)),
+    {ok, InfoMap, <<>>} = edl_bt_bencode:decode(InfoRaw),
+    ?assertNotEqual(crypto:hash(sha, edl_bt_bencode:encode_bin(InfoMap)),
+                    maps:get(info_hash, MI)),
+    ok.
+
 v2_metafile_rejected_test() ->
     Info = #{<<"name">> => <<"x">>, <<"piece length">> => 1024,
              <<"pieces">> => crypto:hash(sha, <<"p">>), <<"length">> => 1024,

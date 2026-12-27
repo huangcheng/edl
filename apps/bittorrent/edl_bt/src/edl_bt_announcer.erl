@@ -66,28 +66,40 @@ udp_announce(Url, Params) ->
     end.
 
 udp_exchange(Host, Port, Params) ->
-    {ok, Sock} = gen_udp:open(0, [binary, {active, false}]),
-    try
-        udp_connect(Sock, Host, Port, Params)
-    after
-        gen_udp:close(Sock)
+    case gen_udp:open(0, [binary, {active, false}]) of
+        {ok, Sock} ->
+            try
+                udp_connect(Sock, Host, Port, Params)
+            after
+                gen_udp:close(Sock)
+            end;
+        {error, Reason} ->
+            {error, {udp_open, Reason}}
     end.
 
 udp_connect(Sock, Host, Port, Params) ->
     TId = transaction_id(),
-    ok = gen_udp:send(Sock, Host, Port, edl_bt_udp:connect_request(TId)),
-    case recv_matching(Sock, TId, 8000, fun edl_bt_udp:parse_connect/2) of
-        {ok, ConnId} ->
-            udp_send_announce(Sock, Host, Port, ConnId, Params);
-        {error, _Reason} = Err ->
-            Err
+    case gen_udp:send(Sock, Host, Port, edl_bt_udp:connect_request(TId)) of
+        ok ->
+            case recv_matching(Sock, TId, 8000, fun edl_bt_udp:parse_connect/2) of
+                {ok, ConnId} ->
+                    udp_send_announce(Sock, Host, Port, ConnId, Params);
+                {error, _Reason} = Err ->
+                    Err
+            end;
+        {error, Reason} ->
+            {error, {udp_send, Reason}}
     end.
 
 udp_send_announce(Sock, Host, Port, ConnId, Params) ->
     TId = transaction_id(),
     Req = maps:merge(Params, #{connection_id => ConnId, transaction_id => TId}),
-    ok = gen_udp:send(Sock, Host, Port, edl_bt_udp:announce_request(Req)),
-    recv_matching(Sock, TId, 8000, fun edl_bt_udp:parse_announce/2).
+    case gen_udp:send(Sock, Host, Port, edl_bt_udp:announce_request(Req)) of
+        ok ->
+            recv_matching(Sock, TId, 8000, fun edl_bt_udp:parse_announce/2);
+        {error, Reason} ->
+            {error, {udp_send, Reason}}
+    end.
 
 transaction_id() ->
     rand:uniform(16#7FFFFFFF).
@@ -107,6 +119,7 @@ recv_loop(Sock, TransactionId, Deadline, Parse) ->
                 {ok, {_Addr, _Port, Packet}} ->
                     case Parse(Packet, TransactionId) of
                         {ok, Result} -> {ok, Result};
+                        {error, {tracker_error, _}} = Err -> Err;
                         {error, _} -> recv_loop(Sock, TransactionId, Deadline, Parse)
                     end;
                 {error, Reason} ->

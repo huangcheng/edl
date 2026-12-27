@@ -7,10 +7,11 @@
 %%   #{binary() => term()}      <-> d...e                 (keys must be binaries)
 %%
 %% Decoding is strict where the spec is strict (no leading zeros in
-%% integers, no negative zero, no non-string dictionary keys) and lenient
-%% where real-world .torrent files are (leading zeros in string lengths).
-%% Encoding always emits dictionaries with lexicographically sorted keys,
-%% which is the canonical form used for info_hash computation.
+%% integers, no negative zero, no non-string dictionary keys, dictionary
+%% keys sorted and unique) and lenient where real-world .torrent files are
+%% (leading zeros in string lengths). Encoding always emits dictionaries
+%% with lexicographically sorted keys, which is the canonical form used for
+%% info_hash computation.
 -module(edl_bt_bencode).
 
 -export([decode/1, decode_at/2, encode/1, encode_bin/1]).
@@ -55,7 +56,7 @@ value(Bin, Pos) ->
     case binary:at(Bin, Pos) of
         $i -> parse_int(Bin, Pos + 1, pos, []);
         $l -> parse_list(Bin, Pos + 1, []);
-        $d -> parse_dict(Bin, Pos + 1, #{});
+        $d -> parse_dict(Bin, Pos + 1, #{}, undefined);
         C when C >= $0, C =< $9 -> parse_string(Bin, Pos, 0);
         _ -> {error, {bad_value, Pos}}
     end.
@@ -122,7 +123,7 @@ parse_list(Bin, Pos, Acc) ->
             end
     end.
 
-parse_dict(Bin, Pos, Map) ->
+parse_dict(Bin, Pos, Map, PrevKey) ->
     case Pos < byte_size(Bin) of
         false ->
             {error, {unexpected_end, Pos}};
@@ -132,10 +133,15 @@ parse_dict(Bin, Pos, Map) ->
                 _ ->
                     case value(Bin, Pos) of
                         {ok, Key, Pos1} when is_binary(Key) ->
-                            case value(Bin, Pos1) of
-                                {ok, Val, Pos2} ->
-                                    parse_dict(Bin, Pos2, maps:put(Key, Val, Map));
-                                {error, _Reason} = Err -> Err
+                            case PrevKey =:= undefined orelse Key > PrevKey of
+                                true ->
+                                    case value(Bin, Pos1) of
+                                        {ok, Val, Pos2} ->
+                                            parse_dict(Bin, Pos2, maps:put(Key, Val, Map), Key);
+                                        {error, _Reason} = Err -> Err
+                                    end;
+                                false ->
+                                    {error, {unsorted_or_duplicate_key, Pos}}
                             end;
                         {ok, _Key, _Pos1} ->
                             {error, {non_string_key, Pos}};

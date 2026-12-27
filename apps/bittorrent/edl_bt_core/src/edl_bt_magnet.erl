@@ -1,4 +1,4 @@
-%% Magnet URI parsing (v1 info_hash only; v2/base32 xt is rejected).
+%% Magnet URI parsing (v1 info_hash only; v2/btmh xt is rejected).
 %% Metadata exchange (BEP-9) is a later milestone, so magnets alone
 %% cannot start a download yet -- the engine accepts them only together
 %% with explicit seed peers for testing.
@@ -9,7 +9,8 @@
 -spec parse(binary()) -> {ok, map()} | {error, term()}.
 parse(<<"magnet:?", Query/binary>>) ->
     KVs = [kv(P) || P <- binary:split(Query, <<"&">>, [global]), P =/= <<>>],
-    case xt_info_hash(first(<<"xt">>, KVs)) of
+    Xts = [V || {<<"xt">>, V} <- KVs],
+    case xt_info_hash(Xts) of
         {ok, InfoHash} ->
             {ok, #{
                 info_hash => InfoHash,
@@ -41,24 +42,60 @@ percent_decode(Bin) ->
         _:_ -> Bin
     end.
 
-xt_info_hash(undefined) ->
+%% A magnet may carry several xt values (hybrid magnets have both btih and
+%% btmh); use the first one that resolves to a supported v1 info hash.
+xt_info_hash([]) ->
     {error, {missing_param, <<"xt">>}};
-xt_info_hash(Xt) ->
+xt_info_hash([Xt | Rest]) ->
+    case xt_value(Xt) of
+        {ok, InfoHash} -> {ok, InfoHash};
+        {error, _} = Err ->
+            case Rest of
+                [] -> Err;
+                _ -> xt_info_hash(Rest)
+            end
+    end.
+
+xt_value(Xt) ->
     case binary:split(Xt, <<":">>, [global]) of
         [<<"urn">>, <<"btih">>, Id] ->
             case byte_size(Id) of
                 40 ->
-                    try
-                        {ok, edl_hex:decode(Id)}
-                    catch
-                        _:_ -> {error, {bad_btih_hex, Id}}
+                    case edl_hex:decode(Id) of
+                        {ok, InfoHash} -> {ok, InfoHash};
+                        error -> {error, {bad_btih_hex, Id}}
                     end;
                 32 ->
-                    %% 32-char base32 = BitTorrent v2 info hash (BEP-52)
-                    {error, {unsupported_v2_magnet, Id}};
+                    %% 32-char base32 is the v1 btih encoding (BEP-9 magnet).
+                    case base32_decode(Id) of
+                        {ok, InfoHash} -> {ok, InfoHash};
+                        error -> {error, {bad_btih_base32, Id}}
+                    end;
                 _ ->
                     {error, {bad_btih, Id}}
             end;
         _ ->
             {error, {unsupported_xt, Xt}}
     end.
+
+%% RFC 4648 base32 without padding (the magnet form is exactly 32 chars).
+base32_decode(Bin) ->
+    Stripped = binary:replace(Bin, <<"=">>, <<>>, [global]),
+    case byte_size(Stripped) rem 8 =:= 0 andalso byte_size(Stripped) > 0 of
+        true ->
+            try
+                Bits = << <<(b32_val(C)):5>> || <<C:8>> <= Stripped >>,
+                ByteCount = bit_size(Bits) div 8,
+                <<Out:ByteCount/binary, _Pad/bits>> = Bits,
+                {ok, Out}
+            catch
+                _:_ -> error
+            end;
+        false ->
+            error
+    end.
+
+b32_val(C) when C >= $A, C =< $Z -> C - $A;
+b32_val(C) when C >= $a, C =< $z -> C - $a;
+b32_val(C) when C >= $2, C =< $7 -> 26 + C - $2;
+b32_val(_) -> erlang:error(bad_base32).

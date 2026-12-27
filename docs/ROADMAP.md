@@ -82,7 +82,7 @@ asynchronously, and fixes the concurrency debts above.
 
 ### Spec
 
-**1. Inbound peer listener**
+**1. Inbound peer listener** (✅ landed with the review fixes)
 
 - New `edl_bt_listener` gen_server under `edl_engine_sup`, bound to
   `edl_engine.listen_port` (`0` = ephemeral; the actual bound port is
@@ -135,7 +135,7 @@ asynchronously, and fixes the concurrency debts above.
 - If a piece fails hash verification on disk, clear `have` for it, log,
   and let it be re-requested.
 
-**5. Concurrency debts (must land in M3)**
+**5. Concurrency debts (must land in M3)** (✅ landed: async hash check, ETS status snapshots, session re-adoption, announce monitoring, batched peer messages)
 
 - `edl_bt_torrent:init/1` returns immediately; the storage worker runs the
   resume hash check in the background; state is `checking` until done,

@@ -11,12 +11,17 @@
 count(TotalSize, PieceLength) ->
     (TotalSize + PieceLength - 1) div PieceLength.
 
-%% Byte size of piece Index (the last piece may be shorter).
--spec size_at(pos_integer(), non_neg_integer(), non_neg_integer()) -> pos_integer().
-size_at(PieceLength, TotalSize, Index) ->
+%% Byte size of piece Index (the last piece may be shorter). Out-of-range
+%% indices return 0 instead of a negative size; callers validate the index
+%% before trusting the result.
+-spec size_at(pos_integer(), non_neg_integer(), non_neg_integer()) -> non_neg_integer().
+size_at(PieceLength, TotalSize, Index) when Index >= 0 ->
     case (Index + 1) * PieceLength =< TotalSize of
         true -> PieceLength;
-        false -> TotalSize - Index * PieceLength
+        false when Index * PieceLength < TotalSize ->
+            TotalSize - Index * PieceLength;
+        false ->
+            0
     end.
 
 -spec block_size() -> 16384.
@@ -27,31 +32,30 @@ block_size() ->
 block_count(PieceSize) ->
     (PieceSize + ?BLOCK_SIZE - 1) div ?BLOCK_SIZE.
 
-%% {Begin, Length} of block N within a piece.
--spec block_bounds(pos_integer(), non_neg_integer()) -> {non_neg_integer(), pos_integer()}.
-block_bounds(PieceSize, N) ->
+%% {Begin, Length} of block N within a piece. Out-of-range blocks return
+%% {0, 0}; callers validate before requesting.
+-spec block_bounds(pos_integer(), non_neg_integer()) -> {non_neg_integer(), non_neg_integer()}.
+block_bounds(PieceSize, N) when N >= 0, PieceSize > 0 ->
     Begin = N * ?BLOCK_SIZE,
-    {Begin, erlang:min(?BLOCK_SIZE, PieceSize - Begin)}.
+    case Begin < PieceSize of
+        true -> {Begin, erlang:min(?BLOCK_SIZE, PieceSize - Begin)};
+        false -> {0, 0}
+    end;
+block_bounds(_PieceSize, _N) ->
+    {0, 0}.
 
 %% Pack a `have` bitmap (integer, bit N = piece N) into the wire bitfield:
-%% MSB-first, unused trailing bits zero.
+%% MSB-first, unused trailing bits zero. Whole bytes are extracted at once
+%% instead of shifting the bignum once per bit.
 -spec bitfield(non_neg_integer(), pos_integer()) -> binary().
 bitfield(Have, PieceCount) ->
     Bytes = (PieceCount + 7) div 8,
-    << <<(byte_bits(Have, B, PieceCount)):8>> || B <- lists:seq(0, Bytes - 1) >>.
+    << <<(reverse_bits((Have bsr (B * 8)) band 16#FF)):8>> || B <- lists:seq(0, Bytes - 1) >>.
 
-byte_bits(Have, ByteIdx, PieceCount) ->
-    Base = ByteIdx * 8,
-    lists:foldl(
-        fun(Bit, Acc) ->
-            I = Base + Bit,
-            case I < PieceCount andalso get(Have, I) of
-                true -> Acc bor (1 bsl (7 - Bit));
-                false -> Acc
-            end
-        end,
-        0,
-        lists:seq(0, 7)).
+reverse_bits(Byte) ->
+    <<B7:1, B6:1, B5:1, B4:1, B3:1, B2:1, B1:1, B0:1>> = <<Byte:8>>,
+    <<Reversed:8>> = <<B0:1, B1:1, B2:1, B3:1, B4:1, B5:1, B6:1, B7:1>>,
+    Reversed.
 
 %% Inverse of bitfield/2. Strict: the bitfield must be exactly the right
 %% length and its unused trailing bits must be zero (BEP-3).
@@ -62,33 +66,35 @@ from_bitfield(Bits, PieceCount) ->
         false ->
             {error, {bad_bitfield_length, byte_size(Bits), Expected}};
         true ->
-            unpack_bytes(Bits, 0, 0, PieceCount)
+            unpack_bytes(Bits, byte_size(Bits) - 1, 0, PieceCount)
     end.
 
-unpack_bytes(<<>>, _ByteIdx, Acc, _PieceCount) ->
+%% Process bytes from last to first so each `bsl 8` places the byte at its
+%% final bit position; this is O(bytes) shifts instead of O(pieces).
+unpack_bytes(_Bits, -1, Acc, _PieceCount) ->
     {ok, Acc};
-unpack_bytes(<<Byte:8, Rest/binary>>, ByteIdx, Acc, PieceCount) ->
-    case unpack_byte(Byte, 0, ByteIdx * 8, PieceCount, Acc) of
-        {ok, Acc2} -> unpack_bytes(Rest, ByteIdx + 1, Acc2, PieceCount);
+unpack_bytes(Bits, ByteIdx, Acc, PieceCount) ->
+    case unpack_byte(binary:at(Bits, ByteIdx), ByteIdx * 8, PieceCount) of
+        {ok, Reversed} -> unpack_bytes(Bits, ByteIdx - 1, (Acc bsl 8) bor Reversed, PieceCount);
         {error, _Reason} = Err -> Err
     end.
 
-unpack_byte(_Byte, 8, _Base, _PieceCount, Acc) ->
+%% Wire bit 7 of a byte is the lowest piece index; build the reversed byte
+%% and reject set spare bits beyond PieceCount.
+unpack_byte(Byte, Base, PieceCount) ->
+    unpack_bits(Byte, 7, Base, PieceCount, 0, 0).
+
+unpack_bits(_Byte, -1, _Base, _PieceCount, _OutPos, Acc) ->
     {ok, Acc};
-unpack_byte(Byte, Bit, Base, PieceCount, Acc) ->
-    Piece = Base + Bit,
-    IsSet = (Byte bsr (7 - Bit)) band 1,
-    case Piece < PieceCount of
+unpack_bits(Byte, BitPos, Base, PieceCount, OutPos, Acc) ->
+    IsSet = (Byte bsr BitPos) band 1,
+    Piece = Base + (7 - BitPos),
+    case Piece >= PieceCount andalso IsSet =:= 1 of
         true ->
-            Acc2 = case IsSet of
-                1 -> Acc bor (1 bsl Piece);
-                0 -> Acc
-            end,
-            unpack_byte(Byte, Bit + 1, Base, PieceCount, Acc2);
-        false when IsSet =:= 1 ->
             {error, spare_bits_set};
         false ->
-            unpack_byte(Byte, Bit + 1, Base, PieceCount, Acc)
+            unpack_bits(Byte, BitPos - 1, Base, PieceCount, OutPos + 1,
+                        Acc bor (IsSet bsl OutPos))
     end.
 
 -spec set(non_neg_integer(), non_neg_integer()) -> non_neg_integer().

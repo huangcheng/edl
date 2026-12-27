@@ -12,13 +12,22 @@
 init(Req0, _Opts) ->
     case cowboy_req:method(Req0) of
         <<"GET">> ->
-            ok = edl_engine:subscribe(),
-            Req = cowboy_req:stream_reply(200, #{
-                <<"content-type">> => <<"text/event-stream">>,
-                <<"cache-control">> => <<"no-cache">>,
-                <<"connection">> => <<"keep-alive">>
-            }, Req0),
-            {cowboy_loop, Req, #{timer => schedule_ping()}};
+            case edl_engine:subscribe() of
+                ok ->
+                    Req = cowboy_req:stream_reply(200, #{
+                        <<"content-type">> => <<"text/event-stream">>,
+                        <<"cache-control">> => <<"no-cache">>,
+                        <<"connection">> => <<"keep-alive">>
+                    }, Req0),
+                    {cowboy_loop, Req, #{timer => schedule_ping()}};
+                {error, Reason} ->
+                    logger:warning("edl: SSE subscribe failed: ~0p", [Reason]),
+                    Body = json:encode(edl_api_json:error(<<"event bus unavailable">>)),
+                    Req = cowboy_req:reply(503,
+                                           #{<<"content-type">> => <<"application/json">>},
+                                           Body, Req0),
+                    {ok, Req, #{}}
+            end;
         _ ->
             Req = cowboy_req:reply(405, #{}, Req0),
             {ok, Req, #{}}

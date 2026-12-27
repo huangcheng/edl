@@ -17,6 +17,10 @@ resource_exists(Req, State) ->
     case Valid andalso edl_engine:status(Id) of
         #{} ->
             {true, Req, State#{id => Id, action => Action}};
+        {error, not_found} ->
+            {false, Req, State};
+        {error, Reason} ->
+            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason));
         _ ->
             {false, Req, State}
     end.
@@ -40,7 +44,7 @@ from_json(Req, State) ->
                     edl_api_json:reply(Req, State, 400, edl_api_json:error(Reason))
             end;
         _ ->
-            %% Cowboy processes content before the resource_exists check
-            %% for POST; an unknown torrent lands here.
+            %% Defensive: Cowboy runs resource_exists before the content
+            %% callback, so an unknown torrent normally gets a 404 there.
             edl_api_json:reply(Req, State, 404, edl_api_json:error(<<"not found">>))
     end.

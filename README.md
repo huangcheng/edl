@@ -64,7 +64,7 @@ session survives both.
 
 ```sh
 rebar3 compile
-rebar3 eunit        # 37 tests, incl. a real end-to-end BitTorrent download
+rebar3 eunit        # unit, loopback integration and API tests
 rebar3 xref
 ```
 
@@ -94,10 +94,12 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | Key | Default | Meaning |
 |---|---|---|
 | `edl_engine.download_dir` | `"./downloads"` | default download directory |
-| `edl_engine.listen_port` | `6881` | port advertised to BitTorrent trackers |
+| `edl_engine.listen_port` | `6881` | BT listen port (0 = ephemeral; actual port is advertised) |
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
+| `edl_engine.allowed_dirs` | `[]` | directories the API `dir` option may write to; empty = unrestricted |
 | `edl_api.ip` | `{127,0,0,1}` | API bind address |
 | `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
+| `edl_api.max_body` | `20000000` | maximum request body bytes; larger uploads get 413 |
 
 > ⚠️ The API has **no authentication yet** — keep it on loopback or behind
 > a trusted reverse proxy until M4 lands.
@@ -171,11 +173,10 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 ## Current limitations (honest list)
 
-- **No incoming connections**: the daemon does not listen for peers yet, so
-  seeding only works for peers we connect to. (M3)
 - **No upload choking algorithm**: everyone is unchoked (no rate limits).
 - **Piece selection is first-fit**, not rarest-first; no endgame mode.
-- **Add is synchronous**: hash-checking a huge torrent blocks the add call.
+- **Add returns immediately**: resume hash-checking runs in the background
+  (`state: "checking"` until it finishes).
 - **Resume re-hashes files** at startup (no fast-resume state file yet).
 - **No API authentication**, no HTTPS, no CORS (loopback only).
 - **Windows service**: `bin/edl install` uses erlsrv; untested.
@@ -187,8 +188,9 @@ Detailed stage plans, specs and acceptance criteria:
 
 1. ✅ **M1-2 walking skeleton** — BT v1 codecs, trackers, peer wire,
    download/verify/store/resume, REST+SSE, release.
-2. **M3 BitTorrent hardening** — incoming peer listener, choke algorithm,
-   rarest-first + endgame, async upload serving, concurrency fixes.
+2. **M3 BitTorrent hardening** — choke algorithm, rarest-first + endgame,
+   async upload serving, concurrency fixes (inbound listener and async
+   hash-checking have landed).
 3. **M4 API maturity** — auth tokens, OpenAPI 3.1, CORS, bandwidth and
    file-selection endpoints.
 4. **M5 daemon packaging** — systemd, Windows service, logging, env config,

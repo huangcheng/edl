@@ -7,6 +7,7 @@
 -define(PROTOCOL_ID, 16#41727101980).
 -define(ACTION_CONNECT, 0).
 -define(ACTION_ANNOUNCE, 1).
+-define(ACTION_ERROR, 3).
 
 -spec event_id(none | completed | started | stopped) -> 0..3.
 event_id(none) -> 0;
@@ -20,7 +21,10 @@ connect_request(TransactionId) ->
     <<?PROTOCOL_ID:64, ?ACTION_CONNECT:32, TransactionId:32>>.
 
 %% connect response: <action 4><transaction_id 4><connection_id 8>
+%% error response:   <action 3><transaction_id 4><message>
 -spec parse_connect(binary(), pos_integer()) -> {ok, binary()} | {error, term()}.
+parse_connect(<<?ACTION_ERROR:32, TransactionId:32, Msg/binary>>, TransactionId) ->
+    {error, {tracker_error, Msg}};
 parse_connect(<<?ACTION_CONNECT:32, TransactionId:32, ConnectionId:8/binary>>, TransactionId) ->
     {ok, ConnectionId};
 parse_connect(_, _) ->
@@ -41,6 +45,8 @@ announce_request(#{connection_id := ConnId, transaction_id := TId, info_hash := 
 %% announce response: <action 4><transaction 4><interval 4><leechers 4>
 %%                   <seeders 4><peers 6*N>
 -spec parse_announce(binary(), pos_integer()) -> {ok, map()} | {error, term()}.
+parse_announce(<<?ACTION_ERROR:32, TransactionId:32, Msg/binary>>, TransactionId) ->
+    {error, {tracker_error, Msg}};
 parse_announce(<<?ACTION_ANNOUNCE:32, TransactionId:32, Interval:32,
                  Leechers:32, Seeders:32, Peers/binary>>, TransactionId) ->
     case byte_size(Peers) rem 6 of

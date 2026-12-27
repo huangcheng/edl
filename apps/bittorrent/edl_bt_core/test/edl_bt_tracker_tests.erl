@@ -22,6 +22,17 @@ announce_url_test() ->
     ?assertNotEqual(nomatch, binary:match(Url, <<"port=6881">>)),
     ok.
 
+announce_url_query_separator_test() ->
+    %% compact=false must not leave an empty "&" segment
+    ?assertEqual(<<"http://t/announce?left=0">>,
+                 edl_bt_tracker:announce_url(<<"http://t/announce?">>,
+                                             #{left => 0, compact => false})),
+    %% an existing query is extended, not duplicated
+    ?assertEqual(<<"http://t/announce?x=1&left=0">>,
+                 edl_bt_tracker:announce_url(<<"http://t/announce?x=1">>,
+                                             #{left => 0, compact => false})),
+    ok.
+
 compact_peers_test() ->
     Body = edl_bt_bencode:encode_bin(#{
         <<"interval">> => 120,
@@ -42,6 +53,42 @@ dictionary_model_peers_test() ->
                         #{<<"ip">> => <<5, 6, 7, 8>>, <<"port">> => 6882}]}),
     {ok, Resp} = edl_bt_tracker:parse_response(Body),
     ?assertEqual([{{1, 2, 3, 4}, 6881}, {{5, 6, 7, 8}, 6882}], maps:get(peers, Resp)),
+    ok.
+
+interval_validation_test() ->
+    %% non-integer, zero and absurd intervals fall back to safe values
+    Bad = edl_bt_bencode:encode_bin(#{<<"interval">> => <<"abc">>, <<"peers">> => <<>>}),
+    {ok, R1} = edl_bt_tracker:parse_response(Bad),
+    ?assertEqual(1800, maps:get(interval, R1)),
+    Zero = edl_bt_bencode:encode_bin(#{<<"interval">> => 0, <<"peers">> => <<>>}),
+    {ok, R2} = edl_bt_tracker:parse_response(Zero),
+    ?assertEqual(1800, maps:get(interval, R2)),
+    Huge = edl_bt_bencode:encode_bin(#{<<"interval">> => 999999999, <<"peers">> => <<>>}),
+    {ok, R3} = edl_bt_tracker:parse_response(Huge),
+    ?assertEqual(86400, maps:get(interval, R3)),
+    ok.
+
+trailing_data_test() ->
+    Body = edl_bt_bencode:encode_bin(#{<<"interval">> => 60, <<"peers">> => <<>>}),
+    ?assertEqual({error, trailing_data},
+                 edl_bt_tracker:parse_response(<<Body/binary, "xx">>)),
+    ok.
+
+peers_error_test() ->
+    Odd = edl_bt_bencode:encode_bin(#{<<"peers">> => <<1, 2, 3>>}),
+    ?assertEqual({error, {bad_compact_peers, odd_length}},
+                 edl_bt_tracker:parse_response(Odd)),
+    BadEntry = edl_bt_bencode:encode_bin(#{<<"peers">> => [1]}),
+    ?assertEqual({error, bad_peers},
+                 edl_bt_tracker:parse_response(BadEntry)),
+    BadPort = edl_bt_bencode:encode_bin(#{<<"peers">> => [#{<<"ip">> => <<"1.2.3.4">>,
+                                                          <<"port">> => 70000}]}),
+    ?assertMatch({error, {bad_peer_entry, _}},
+                 edl_bt_tracker:parse_response(BadPort)),
+    BadIp = edl_bt_bencode:encode_bin(#{<<"peers">> => [#{<<"ip">> => <<"999.1.1.1">>,
+                                                        <<"port">> => 6881}]}),
+    ?assertMatch({error, {bad_peer_ip, _}},
+                 edl_bt_tracker:parse_response(BadIp)),
     ok.
 
 failure_reason_test() ->

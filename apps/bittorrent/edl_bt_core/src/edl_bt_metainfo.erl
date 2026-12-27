@@ -16,9 +16,14 @@
 %%
 %% `info_hash` is computed over the exact byte span of the `info` dict in
 %% the source file, never over a re-encoded copy (BEP-3).
+%%
+%% All path components, including the top-level `name`, are validated as
+%% plain names before the metainfo is handed to storage: a torrent must
+%% never be able to write outside its download directory.
 -module(edl_bt_metainfo).
 
--export([parse/1, piece_size/2, announce_urls/1, info_hash_hex/1]).
+-export([parse/1, piece_size/2, announce_urls/1, info_hash_hex/1,
+         valid_component/1]).
 
 -spec parse(binary()) -> {ok, map()} | {error, term()}.
 parse(Bin) when is_binary(Bin) ->
@@ -30,7 +35,9 @@ parse(Bin) when is_binary(Bin) ->
             {error, {missing_key, <<"info">>}};
         {error, _Reason} = Err ->
             Err
-    end.
+    end;
+parse(_) ->
+    {error, not_a_binary}.
 
 -spec piece_size(map(), non_neg_integer()) -> pos_integer().
 piece_size(MI, Index) ->
@@ -47,17 +54,26 @@ announce_urls(MI) ->
 info_hash_hex(MI) ->
     edl_hex:encode(maps:get(info_hash, MI)).
 
+%% A path component must be a non-empty plain name: no ".", "..",
+%% separators or NUL. Exported so storage can re-check untrusted names.
+-spec valid_component(binary()) -> boolean().
+valid_component(C) when is_binary(C), byte_size(C) > 0 ->
+    (not lists:member(C, [<<".">>, <<"..">>]))
+        andalso (not contains_any(C, [$/, $\\, 0]));
+valid_component(_) ->
+    false.
+
 %%-----------------------------------------------------------------------------
 %% Internal
 %%-----------------------------------------------------------------------------
 
 top_dict(Bin) ->
     case byte_size(Bin) > 0 andalso binary:at(Bin, 0) =:= $d of
-        true -> top_dict(Bin, 1, #{}, undefined);
+        true -> top_dict(Bin, 1, #{}, undefined, undefined);
         false -> {error, not_a_dict}
     end.
 
-top_dict(Bin, Pos, Map, InfoSpan) ->
+top_dict(Bin, Pos, Map, InfoSpan, PrevKey) ->
     case Pos < byte_size(Bin) of
         false ->
             {error, {unexpected_end, Pos}};
@@ -68,15 +84,20 @@ top_dict(Bin, Pos, Map, InfoSpan) ->
                 _ ->
                     case edl_bt_bencode:decode_at(Bin, Pos) of
                         {ok, Key, P1} when is_binary(Key) ->
-                            case edl_bt_bencode:decode_at(Bin, P1) of
-                                {ok, Val, P2} ->
-                                    Span = case Key of
-                                        <<"info">> -> {P1, P2};
-                                        _ -> InfoSpan
-                                    end,
-                                    top_dict(Bin, P2, maps:put(Key, Val, Map), Span);
-                                {error, _Reason} = Err ->
-                                    Err
+                            case PrevKey =:= undefined orelse Key > PrevKey of
+                                true ->
+                                    case edl_bt_bencode:decode_at(Bin, P1) of
+                                        {ok, Val, P2} ->
+                                            Span = case Key of
+                                                <<"info">> -> {P1, P2};
+                                                _ -> InfoSpan
+                                            end,
+                                            top_dict(Bin, P2, maps:put(Key, Val, Map), Span, Key);
+                                        {error, _Reason} = Err ->
+                                            Err
+                                    end;
+                                false ->
+                                    {error, {unsorted_or_duplicate_key, Pos}}
                             end;
                         {ok, _Key, _P1} ->
                             {error, {non_string_key, Pos}};
@@ -87,13 +108,17 @@ top_dict(Bin, Pos, Map, InfoSpan) ->
     end.
 
 build(InfoHash, Top) ->
-    Info = maps:get(<<"info">>, Top, #{}),
-    case maps:find(<<"meta version">>, Info) of
-        {ok, V} ->
-            %% BitTorrent v2 / hybrid metafiles (BEP-52) are a later milestone.
-            {error, {unsupported_meta_version, V}};
-        error ->
-            build_v1(InfoHash, Info, Top)
+    case maps:get(<<"info">>, Top, undefined) of
+        Info when is_map(Info) ->
+            case maps:find(<<"meta version">>, Info) of
+                {ok, V} ->
+                    %% BitTorrent v2 / hybrid metafiles (BEP-52) are a later milestone.
+                    {error, {unsupported_meta_version, V}};
+                error ->
+                    build_v1(InfoHash, Info, Top)
+            end;
+        Other ->
+            {error, {invalid_info, Other}}
     end.
 
 build_v1(InfoHash, Info, Top) ->
@@ -107,9 +132,9 @@ build_v1(InfoHash, Info, Top) ->
 
 valid_header(PL, Pieces, Name)
     when is_integer(PL), PL > 0, is_binary(Pieces), is_binary(Name), Name =/= <<>> ->
-    case byte_size(Pieces) rem 20 =:= 0 of
+    case byte_size(Pieces) rem 20 =:= 0 andalso valid_component(Name) of
         true -> ok;
-        false -> {error, {bad_pieces_length, byte_size(Pieces)}}
+        false -> {error, {invalid_info, {name, Name}, {pieces, byte_size(Pieces)}}}
     end;
 valid_header(PL, Pieces, Name) ->
     {error, {invalid_info, {piece_length, PL}, {pieces, Pieces}, {name, Name}}}.
@@ -129,7 +154,7 @@ build_files(InfoHash, Info, Top, PL, Pieces, Name) ->
                         piece_count => PieceCount,
                         hashes => Hashes,
                         files => Files,
-                        announce => maps:get(<<"announce">>, Top, undefined),
+                        announce => announce_value(Top),
                         announce_list => announce_list(Top),
                         private => maps:get(<<"private">>, Info, 0) =:= 1
                     }};
@@ -163,7 +188,7 @@ multi_files(Info) ->
 
 multi_files([], _Offset, Acc, Total) ->
     {ok, lists:reverse(Acc), Total};
-multi_files([F | Rest], Offset, Acc, Total) ->
+multi_files([F | Rest], Offset, Acc, Total) when is_map(F) ->
     case maps:get(<<"length">>, F, undefined) of
         Len when is_integer(Len), Len >= 0 ->
             case maps:get(<<"path">>, F, undefined) of
@@ -179,27 +204,28 @@ multi_files([F | Rest], Offset, Acc, Total) ->
             end;
         Other ->
             {error, {invalid_file_length, Other}}
-    end.
+    end;
+multi_files([Other | _], _Offset, _Acc, _Total) ->
+    {error, {invalid_file, Other}}.
 
 all_valid_components(Path) ->
     lists:all(fun valid_component/1, Path).
 
-%% Reject path traversal and separators: components must be plain names.
-valid_component(C) when is_binary(C), byte_size(C) > 0 ->
-    (not lists:member(C, [<<".">>, <<"..">>]))
-        andalso (not contains_any(C, [$/, $\\, 0]));
-valid_component(_) ->
-    false.
-
 contains_any(Bin, Chars) ->
     lists:any(fun(C) -> binary:match(Bin, <<C>>) =/= nomatch end, Chars).
+
+announce_value(Top) ->
+    case maps:get(<<"announce">>, Top, undefined) of
+        Url when is_binary(Url) -> Url;
+        _ -> undefined
+    end.
 
 announce_list(Top) ->
     case maps:get(<<"announce-list">>, Top, undefined) of
         Tiers when is_list(Tiers) ->
             [Url || Tier <- Tiers, is_list(Tier), Url <- Tier, is_binary(Url)];
         _ ->
-            case maps:get(<<"announce">>, Top, undefined) of
+            case announce_value(Top) of
                 undefined -> [];
                 Url -> [Url]
             end

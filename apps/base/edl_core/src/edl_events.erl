@@ -1,11 +1,15 @@
 %% Minimal event bus: engine processes publish state changes; API
 %% consumers (the SSE stream) subscribe. Messages arrive as {edl_event, Map}.
-%% Subscribers are monitored; dead ones are pruned automatically.
+%% Subscribers are monitored; dead ones are pruned automatically. A slow
+%% subscriber's mailbox is bounded so one stalled SSE client cannot exhaust
+%% memory.
 -module(edl_events).
 -behaviour(gen_server).
 
 -export([start_link/0, notify/1, subscribe/0, unsubscribe/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+
+-define(MAX_SUBSCRIBER_QUEUE, 1000).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -14,9 +18,13 @@ start_link() ->
 notify(Event) ->
     gen_server:cast(?MODULE, {notify, Event}).
 
--spec subscribe() -> ok.
+-spec subscribe() -> ok | {error, term()}.
 subscribe() ->
-    gen_server:call(?MODULE, {subscribe, self()}).
+    try
+        gen_server:call(?MODULE, {subscribe, self()})
+    catch
+        exit:Reason -> {error, {event_bus_unavailable, Reason}}
+    end.
 
 -spec unsubscribe() -> ok.
 unsubscribe() ->
@@ -35,11 +43,11 @@ handle_call({subscribe, Pid}, _From, #{subs := Subs} = S) ->
             maps:put(Pid, Ref, Subs)
     end,
     {reply, ok, S#{subs => Subs2}};
-handle_call(_Other, _From, S) ->
-    {reply, ok, S}.
+handle_call(Other, _From, S) ->
+    {reply, {error, {unknown_call, Other}}, S}.
 
 handle_cast({notify, Event}, #{subs := Subs} = S) ->
-    lists:foreach(fun(Pid) -> Pid ! {edl_event, Event} end, maps:keys(Subs)),
+    lists:foreach(fun(Pid) -> maybe_notify(Pid, Event) end, maps:keys(Subs)),
     {noreply, S};
 handle_cast({unsubscribe, Pid}, #{subs := Subs} = S) ->
     case maps:take(Pid, Subs) of
@@ -62,3 +70,15 @@ terminate(_Reason, _S) ->
 
 code_change(_OldVsn, S, _Extra) ->
     {ok, S}.
+
+%%-----------------------------------------------------------------------------
+%% Internal
+%%-----------------------------------------------------------------------------
+
+maybe_notify(Pid, Event) ->
+    case process_info(Pid, message_queue_len) of
+        {message_queue_len, Len} when Len >= ?MAX_SUBSCRIBER_QUEUE ->
+            ok;
+        _ ->
+            Pid ! {edl_event, Event}
+    end.

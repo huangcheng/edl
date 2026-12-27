@@ -10,12 +10,27 @@
 %%   compact (boolean)
 -spec announce_url(binary(), map()) -> binary().
 announce_url(Base, Params) ->
-    Sep = case binary:match(Base, <<"?">>) of
-        nomatch -> <<"?">>;
-        _ -> <<"&">>
-    end,
-    Query = lists:join($&, [kv(K, V) || {K, V} <- lists:sort(maps:to_list(Params))]),
-    <<Base/binary, Sep/binary, (iolist_to_binary(Query))/binary>>.
+    Parts = [Q || {K, V} <- lists:sort(maps:to_list(Params)),
+                  Q <- [kv(K, V)], Q =/= []],
+    case Parts of
+        [] ->
+            Base;
+        _ ->
+            Base2 = trim_sep(Base),
+            Sep = case binary:match(Base2, <<"?">>) of
+                nomatch -> <<"?">>;
+                _ -> <<"&">>
+            end,
+            <<Base2/binary, Sep/binary, (iolist_to_binary(lists:join($&, Parts)))/binary>>
+    end.
+
+trim_sep(Base) when byte_size(Base) > 0 ->
+    case binary:last(Base) of
+        C when C =:= $?; C =:= $& ->
+            binary:part(Base, 0, byte_size(Base) - 1);
+        _ ->
+            Base
+    end.
 
 kv(info_hash, V) -> [<<"info_hash=">>, quote(V)];
 kv(peer_id, V) -> [<<"peer_id=">>, quote(V)];
@@ -44,9 +59,11 @@ hex(N) -> $A + N - 10.
 -spec parse_response(binary()) -> {ok, map()} | {error, term()}.
 parse_response(Bin) ->
     case edl_bt_bencode:decode(Bin) of
-        {ok, Dict, _Rest} when is_map(Dict) ->
+        {ok, Dict, <<>>} when is_map(Dict) ->
             response(Dict);
-        {ok, _Other, _} ->
+        {ok, Dict, _Rest} when is_map(Dict) ->
+            {error, trailing_data};
+        {ok, _Other, _Rest} ->
             {error, bad_tracker_response};
         {error, _Reason} = Err ->
             Err
@@ -61,8 +78,8 @@ response(Dict) ->
                 {ok, Peers} ->
                     {ok, #{
                         peers => Peers,
-                        interval => maps:get(<<"interval">>, Dict, 1800),
-                        min_interval => maps:get(<<"min interval">>, Dict, undefined),
+                        interval => interval(maps:get(<<"interval">>, Dict, 1800), 1800),
+                        min_interval => interval(maps:get(<<"min interval">>, Dict, undefined), undefined),
                         seeders => maps:get(<<"complete">>, Dict, undefined),
                         leechers => maps:get(<<"incomplete">>, Dict, undefined),
                         warning => maps:get(<<"warning message">>, Dict, undefined)
@@ -71,6 +88,13 @@ response(Dict) ->
                     Err
             end
     end.
+
+%% Tracker-supplied intervals are untrusted: accept only positive integers
+%% and cap at one day so a bogus value cannot reach timer arithmetic.
+interval(V, _Default) when is_integer(V), V > 0 ->
+    erlang:min(V, 86400);
+interval(_V, Default) ->
+    Default.
 
 %% Compact model (BEP-23): 6 bytes per peer {4-byte IPv4, 2-byte port}.
 peers(<<Bin/binary>>) when byte_size(Bin) rem 6 =:= 0 ->
@@ -92,7 +116,7 @@ dict_peers([], Acc) ->
     {ok, lists:reverse(Acc)};
 dict_peers([P | Rest], Acc) when is_map(P) ->
     case {maps:find(<<"ip">>, P), maps:find(<<"port">>, P)} of
-        {{ok, Ip}, {ok, Port}} when is_integer(Port), Port > 0 ->
+        {{ok, Ip}, {ok, Port}} when is_integer(Port), Port > 0, Port =< 65535 ->
             case parse_ip(Ip) of
                 {ok, Addr} -> dict_peers(Rest, [{Addr, Port} | Acc]);
                 error -> {error, {bad_peer_ip, Ip}}
@@ -109,11 +133,16 @@ parse_ip(IpBin) when is_binary(IpBin) ->
     case binary:split(IpBin, <<".">>, [global]) of
         [A, B, C, D] ->
             try
-                {ok, {binary_to_integer(A), binary_to_integer(B),
-                      binary_to_integer(C), binary_to_integer(D)}}
+                Octets = [binary_to_integer(X) || X <- [A, B, C, D]],
+                case lists:all(fun(N) -> N >= 0 andalso N =< 255 end, Octets) of
+                    true -> {ok, list_to_tuple(Octets)};
+                    false -> error
+                end
             catch
                 _:_ -> error
             end;
         _ ->
             error
-    end.
+    end;
+parse_ip(_) ->
+    error.

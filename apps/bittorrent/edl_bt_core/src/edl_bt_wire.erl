@@ -52,8 +52,9 @@ encode(Other) ->
 
 %% Extract one message from a receive buffer.
 %% Returns {ok, Msg, Rest}, `more` when the buffer holds no full frame, or
-%% {error, Reason} on protocol violations (unknown message ids, oversized
-%% frames) -- the caller should drop the connection.
+%% {error, Reason} on protocol violations (malformed known message ids,
+%% unknown message ids, oversized frames) -- the caller should drop the
+%% connection.
 -spec take(binary()) -> {ok, term(), binary()} | more | {error, term()}.
 take(<<0:32, Rest/binary>>) ->
     {ok, keep_alive, Rest};
@@ -71,7 +72,10 @@ take(<<Len:32, Body:Len/binary, Rest/binary>>) when Len >= 1 ->
         <<7:8, Index:32, Begin:32, Data/binary>> when byte_size(Data) >= 1 ->
             {ok, {piece, Index, Begin, Data}, Rest};
         <<8:8, Index:32, Begin:32, Length:32>> -> {ok, {cancel, Index, Begin, Length}, Rest};
-        <<Id:8, _/binary>> -> {error, {unknown_message, Id}}
+        <<Id:8, _/binary>> when Id >= 0, Id =< 8 ->
+            {error, {malformed_message, Id}};
+        <<Id:8, _/binary>> ->
+            {error, {unknown_message, Id}}
     end;
 take(_) ->
     more.

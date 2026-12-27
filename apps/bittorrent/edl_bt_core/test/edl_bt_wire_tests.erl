@@ -52,6 +52,9 @@ take_streaming_test() ->
 take_protocol_violations_test() ->
     ?assertMatch({error, {unknown_message, 99}}, edl_bt_wire:take(<<2:32, 99:8, 0:8>>)),
     ?assertMatch({error, {frame_too_large, _}}, edl_bt_wire:take(<<(16#7FFFFFFF):32>>)),
-    %% bitfield with empty payload is invalid
-    ?assertMatch({error, {unknown_message, _}}, edl_bt_wire:take(<<1:32, 5:8>>)),
+    %% malformed known ids are reported as malformed, not unknown
+    ?assertMatch({error, {malformed_message, 5}}, edl_bt_wire:take(<<1:32, 5:8>>)),
+    ?assertMatch({error, {malformed_message, 4}}, edl_bt_wire:take(<<1:32, 4:8>>)),
+    %% unknown ids with a complete body stay unknown
+    ?assertMatch({error, {unknown_message, 20}}, edl_bt_wire:take(<<1:32, 20:8, 0:8>>)),
     ok.

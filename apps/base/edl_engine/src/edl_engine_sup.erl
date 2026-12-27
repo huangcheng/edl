@@ -15,6 +15,9 @@ init([]) ->
           start => {edl_engine_session, start_link, []}},
         #{id => edl_engine_torrent_sup,
           start => {edl_engine_torrent_sup, start_link, []},
-          type => supervisor}
+          type => supervisor},
+        #{id => edl_bt_listener,
+          start => {edl_bt_listener, start_link, []},
+          shutdown => 5000}
     ],
     {ok, {SupFlags, Children}}.

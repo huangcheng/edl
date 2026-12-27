@@ -19,6 +19,8 @@ decode_binary_and_trailing_test() ->
     Payload = <<0, 255, 10, ":d">>,
     ?assertEqual({ok, Payload, <<>>}, edl_bt_bencode:decode(edl_bt_bencode:encode_bin(Payload))),
     ?assertEqual({ok, 1, <<"xx">>}, edl_bt_bencode:decode(<<"i1exx">>)),
+    %% documented leniency: leading zeros in string lengths are accepted
+    ?assertEqual({ok, <<"spam">>, <<>>}, edl_bt_bencode:decode(<<"04:spam">>)),
     ok.
 
 decode_strict_errors_test() ->
@@ -31,6 +33,11 @@ decode_strict_errors_test() ->
     ?assertMatch({error, _}, edl_bt_bencode:decode(<<"di1ei2ee">>)),   %% non-string key
     ?assertMatch({error, _}, edl_bt_bencode:decode(<<"4:ab">>)),       %% short string
     ?assertMatch({error, _}, edl_bt_bencode:decode(<<"x">>)),
+    %% dictionary keys must be sorted and unique (BEP-3)
+    ?assertMatch({error, {unsorted_or_duplicate_key, _}},
+                 edl_bt_bencode:decode(<<"d1:bi1e1:ai2ee">>)),
+    ?assertMatch({error, {unsorted_or_duplicate_key, _}},
+                 edl_bt_bencode:decode(<<"d1:ai1e1:ai2ee">>)),
     ok.
 
 decode_at_locates_info_span_test() ->

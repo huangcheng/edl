@@ -17,7 +17,9 @@ resource_exists(Req, State) ->
         #{} = T ->
             {true, Req, State#{torrent => T}};
         {error, not_found} ->
-            {false, Req, State}
+            {false, Req, State};
+        {error, Reason} ->
+            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason))
     end.
 
 content_types_provided(Req, State) ->
@@ -28,5 +30,11 @@ to_json(Req, #{torrent := T} = State) ->
 
 delete_resource(Req, State) ->
     Id = cowboy_req:binding(id, Req),
-    _ = edl_engine:remove(Id),
-    {true, Req, State}.
+    case edl_engine:remove(Id) of
+        ok ->
+            {true, Req, State};
+        {error, not_found} ->
+            edl_api_json:reply(Req, State, 404, edl_api_json:error(not_found));
+        {error, Reason} ->
+            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason))
+    end.

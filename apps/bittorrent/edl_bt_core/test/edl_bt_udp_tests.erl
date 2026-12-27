@@ -13,6 +13,14 @@ connect_codec_test() ->
     ?assertEqual({error, bad_connect_response}, edl_bt_udp:parse_connect(Resp, 123)),
     ok.
 
+error_response_test() ->
+    TId = 99,
+    ?assertEqual({error, {tracker_error, <<"nope">>}},
+                 edl_bt_udp:parse_connect(<<3:32, TId:32, "nope">>, TId)),
+    ?assertEqual({error, {tracker_error, <<"nope">>}},
+                 edl_bt_udp:parse_announce(<<3:32, TId:32, "nope">>, TId)),
+    ok.
+
 announce_codec_test() ->
     InfoHash = binary:copy(<<16#AA>>, 20),
     PeerId = binary:copy(<<16#BB>>, 20),
@@ -38,6 +46,15 @@ announce_codec_test() ->
     ?assertEqual(600, maps:get(interval, Parsed)),
     ?assertEqual(9, maps:get(seeders, Parsed)),
     ?assertEqual(7, maps:get(leechers, Parsed)),
+    ok.
+
+announce_error_test() ->
+    Resp = <<1:32, 77:32, 600:32, 7:32, 9:32, 127, 0, 0, 1, 16#1F41:16>>,
+    %% mismatched transaction id
+    ?assertEqual({error, bad_announce_response}, edl_bt_udp:parse_announce(Resp, 78)),
+    %% peers payload not a multiple of 6 bytes
+    ?assertEqual({error, {bad_announce_response, odd_peers_length}},
+                 edl_bt_udp:parse_announce(<<1:32, 77:32, 600:32, 0:32, 0:32, 1>>, 77)),
     ok.
 
 event_id_test() ->
