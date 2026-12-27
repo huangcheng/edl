@@ -18,6 +18,9 @@ Headless by design: it runs as a daemon/service and exposes an HTTP API
 resume-from-disk). ed2k / HTTP / FTP are scaffolded as protocol handlers and
 land in upcoming milestones (see [Roadmap](#roadmap)).
 
+Both BitTorrent and the eDonkey Network are required, first-class protocol
+families. See [AGENTS.md](AGENTS.md) for the strict conformance rules.
+
 ## Architecture
 
 rebar3 umbrella; apps grouped by protocol family (`apps/<group>/<app>`,

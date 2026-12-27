@@ -197,6 +197,63 @@ accounts, their network and their other projects.
 The repository intentionally tracks a small set of public project skills
 under `.agents/skills`; do not add personal skills there.
 
+## Protocol compliance is a hard requirement
+
+edl must fully honor and implement **both** protocol families. Neither is
+optional, and neither may be treated as a simplified or partial
+implementation:
+
+### BitTorrent
+
+Implement the applicable BitTorrent Enhancement Proposals exactly,
+including the core protocol and the extensions required for a real client:
+
+- BEP-3 core protocol, metainfo, tracker and peer wire semantics.
+- BEP-5/42 DHT, BEP-9 metadata exchange, BEP-10 extension protocol,
+  BEP-11 PEX, BEP-15 UDP tracker, BEP-23 compact peers.
+- BEP-6 fast extension, BEP-7 IPv6 tracker, BEP-20 peer ID convention,
+  BEP-27 private torrents, BEP-17/19 web seeds.
+- BEP-29 uTP, BEP-32 IPv6 DHT, BEP-52 BitTorrent v2 / hybrid metafiles.
+- Correct `info_hash` computation over the exact `info` byte span, piece
+  boundaries, block sizes, bitfield ordering, handshake ordering and
+  choke/unchoke/interest state machines.
+
+### eDonkey Network
+
+Implement the eDonkey2000 protocol and the eMule protocol family as a real
+interoperable client, not a subset:
+
+- eDonkey2000 server and client TCP protocols, including framing, message
+  IDs, little-endian fields, handshakes, file requests, hashsets, queueing,
+  source exchange and callback handling.
+- eMule extensions: source exchange, compressed transfers, protocol
+  obfuscation, credits and queue-ranking behaviour where required.
+- Kad: Kademlia routing, bootstrap, publish/find-source operations,
+  keyword/source handling and 128-bit node IDs.
+- Hashing: MD4 part hashes over 9,728,000-byte parts, root-hash
+  verification, and AICH SHA-1 hash-tree verification.
+- ed2k link parsing, including AICH and source parameters.
+
+### Conformance rules
+
+- The specification wins over existing code. When code and a spec disagree,
+  fix the code and add a regression test.
+- Verify every protocol constant, field size, endianness, message ID and
+  state transition against the authoritative BitTorrent BEP or the
+  eDonkey/eMule reference implementation; never guess or invent formats.
+- A protocol feature is not done because a codec exists. It is done only
+  when the wire bytes, state machine and interoperability are tested:
+  golden vectors plus loopback/integration tests, and reference-client
+  interoperability where practical.
+- Do not silently deviate. Any unavoidable deviation must be documented in
+  the code and in the relevant roadmap section, with the spec reference and
+  the reason.
+- Protocol placeholders are temporary milestones, never completion. Track
+  every required feature in `docs/ROADMAP.md` and keep the spec coverage
+  matrix current.
+- Preserve the `private` flag and other protocol security semantics;
+  spec compliance never justifies accepting malformed or unsafe input.
+
 ## Current status and next work
 
 - BitTorrent v1 core works end to end; inbound peer listening and async
@@ -216,7 +273,10 @@ A change is done when:
 2. `gitleaks git --config .gitleaks.toml --redact --no-banner --verbose`
    reports no leaks.
 3. New behavior has tests, including failure paths where practical.
-4. README/config/roadmap docs are updated when behavior or configuration
+4. For protocol changes, the applicable BitTorrent BEP or eDonkey/eMule
+   specification section is identified, implemented exactly, and covered by
+   golden-vector plus interoperability tests.
+5. README/config/roadmap docs are updated when behavior or configuration
    changes.
-5. No private data or local agent state is included in the commit.
-6. The commit is pushed only when the user asks for it.
+6. No private data or local agent state is included in the commit.
+7. The commit is pushed only when the user asks for it.
