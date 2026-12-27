@@ -126,6 +126,8 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_engine.listen_port` | `6881` | BT listen port (0 = ephemeral; actual port is advertised) |
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
 | `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
+| `edl_engine.state_dir` | `"./state"` | resume state for URL downloads |
+| `edl_engine.http_connections` | `4` | segmented HTTP/HTTPS connections |
 | `edl_engine.allowed_dirs` | `[]` | directories the API `dir` option may write to; empty = unrestricted |
 | `edl_engine.max_download_rate` | `0` | global download limit in KiB/s (0 = unlimited) |
 | `edl_engine.max_upload_rate` | `0` | global upload limit in KiB/s (0 = unlimited) |
@@ -140,7 +142,8 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
 `EDL_LISTEN_PORT`, `EDL_MAX_PEERS_PER_TORRENT`, `EDL_UPLOAD_SLOTS`,
 `EDL_ALLOWED_DIRS`, `EDL_MAX_DOWNLOAD_RATE`, `EDL_MAX_UPLOAD_RATE`,
-`EDL_REMEMBER_LAST_DIR`, `EDL_API_IP`, `EDL_API_PORT`, `EDL_API_TOKEN`,
+`EDL_REMEMBER_LAST_DIR`, `EDL_STATE_DIR`, `EDL_HTTP_CONNECTIONS`,
+`EDL_API_IP`, `EDL_API_PORT`, `EDL_API_TOKEN`,
 `EDL_API_CORS_ORIGINS`, `EDL_API_MAX_BODY`, `EDL_LOG_DIR`, `EDL_LOG_LEVEL`.
 See [docs/operations.md](docs/operations.md) for service installation and
 remote-console usage.
@@ -189,12 +192,16 @@ curl -X POST http://127.0.0.1:37878/api/downloads \
 curl -X POST http://127.0.0.1:37878/api/downloads \
      -H 'Content-Type: application/x-bittorrent' \
      --data-binary @file.torrent
+
+# or a URL (HTTP/HTTPS or FTP)
+curl -X POST http://127.0.0.1:37878/api/downloads \
+     -H 'Content-Type: application/json' \
+     -d '{"url": "https://example.com/file.zip", "dir": "/path/to/downloads"}'
 ```
 
-`{"url": "..."}` for HTTP/FTP/ed2k links arrives with those handlers.
 Optional `"peers": [["1.2.3.4", 6881]]` seeds explicit BitTorrent peers.
-`id` is the lowercase hex info_hash (BT) — other protocols will define
-their own stable ids.
+`id` is the lowercase hex info_hash for BitTorrent, or the SHA-1 hex of the
+canonical URL for HTTP/HTTPS/FTP.
 
 Events (SSE) — why SSE instead of WebSocket or WebRTC: the push traffic is
 strictly server→client; commands are plain REST request/response, so a
@@ -232,7 +239,7 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 - **No DHT / PEX / magnet metadata exchange yet** (M7); magnets need a
   `.torrent` file or explicit seed peers.
-- **HTTP/HTTPS, FTP and ed2k are placeholders** (M6/M8).
+- **FTP resume restarts the transfer**; HTTP/HTTPS resume is stateful.
 - **Add returns immediately**: resume hash-checking runs in the background
   (`state: "checking"` until it finishes).
 - **Resume re-hashes files** at startup (no fast-resume state file yet).
@@ -253,8 +260,8 @@ Detailed stage plans, specs and acceptance criteria:
    file-selection endpoints.
 4. ✅ **M5 daemon packaging** — systemd, Windows service scripts, logging,
    env config, remote attach docs.
-5. **M6 HTTP/HTTPS + FTP** — ranged GET with resume, segmented downloads,
-   passive FTP with REST resume; `{"url": ...}` API.
+5. ✅ **M6 HTTP/HTTPS + FTP** — ranged GET with resume, segmented downloads,
+   passive-mode FTP with progress; `{"url": ...}` API.
 6. **M7 DHT + magnet** — BEP-5/42 DHT, BEP-10 extension protocol,
    BEP-9 ut_metadata, BEP-11 PEX; magnet-only downloads.
 7. **M8 ed2k** — link/hash codecs, server + peer wire downloads, Kad,

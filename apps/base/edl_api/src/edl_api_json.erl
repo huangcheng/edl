@@ -7,18 +7,18 @@ download(#{} = D) ->
     #{
         <<"id">> => maps:get(id, D),
         <<"protocol">> => atom_to_binary(maps:get(protocol, D, bittorrent)),
-        <<"name">> => maps:get(name, D),
+        <<"name">> => maps:get(name, D, <<>>),
         <<"dir">> => maps:get(dir, D, <<>>),
-        <<"info_hash">> => maps:get(info_hash, D),
+        <<"info_hash">> => maps:get(info_hash, D, <<>>),
         <<"state">> => atom_to_binary(maps:get(state, D)),
-        <<"progress">> => maps:get(progress, D),
-        <<"pieces">> => maps:get(pieces, D),
-        <<"have">> => maps:get(have, D),
-        <<"downloaded">> => maps:get(downloaded, D),
-        <<"uploaded">> => maps:get(uploaded, D),
-        <<"left">> => maps:get(left, D),
-        <<"total_size">> => maps:get(total_size, D),
-        <<"peers">> => maps:get(peers, D)
+        <<"progress">> => maps:get(progress, D, 0.0),
+        <<"pieces">> => maps:get(pieces, D, 0),
+        <<"have">> => maps:get(have, D, 0),
+        <<"downloaded">> => maps:get(downloaded, D, 0),
+        <<"uploaded">> => maps:get(uploaded, D, 0),
+        <<"left">> => maps:get(left, D, maps:get(total_size, D, 0) - maps:get(downloaded, D, 0)),
+        <<"total_size">> => maps:get(total_size, D, 0),
+        <<"peers">> => maps:get(peers, D, 0)
     };
 download(_) ->
     #{}.

@@ -1,6 +1,6 @@
 {application, edl_api, [
     {description, "HTTP API for edl: REST + SSE events"},
-    {vsn, "0.2.0"},
+    {vsn, "0.1.0"},
     {registered, [edl_api_http]},
     {mod, {edl_api_app, []}},
     {applications, [kernel, stdlib, cowboy, edl_engine]},

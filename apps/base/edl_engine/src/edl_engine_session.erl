@@ -27,12 +27,60 @@ init([]) ->
         max_download_rate => application:get_env(edl_engine, max_download_rate, 0),
         max_upload_rate => application:get_env(edl_engine, max_upload_rate, 0),
         remember_last_dir => application:get_env(edl_engine, remember_last_dir, true),
+        state_dir => ensure_bin(application:get_env(edl_engine, state_dir, <<"./state">>)),
+        http_connections => application:get_env(edl_engine, http_connections, 4),
         allowed_dirs => allowed_dirs(application:get_env(edl_engine, allowed_dirs, []))
     },
     ok = ensure_table(),
     Torrents = rebuild_registry(),
     {ok, #{torrents => Torrents, peer_id => PeerId, config => Config}}.
 
+handle_call({add_url, Url, Opts}, _From, #{config := Config} = S) ->
+    case url_protocol(Url) of
+        {ok, Protocol, Module} ->
+            Id = edl_hex:encode(crypto:hash(sha, Url)),
+            case ets:member(?TABLE, Id) of
+                true ->
+                    {reply, {error, already_exists}, S};
+                false ->
+                    case validate_dir(Opts, Config) of
+                        {ok, Dir} ->
+                            Spec = #{id => Id, url => Url, dir => Dir,
+                                     config => Config, opts => Opts},
+                            Child = #{id => Id,
+                                      start => {Module, start_link, [Spec]},
+                                      restart => temporary,
+                                      shutdown => 5000,
+                                      type => worker},
+                            case safe_start_child(Child) of
+                                {ok, Pid} ->
+                                    Ref = erlang:monitor(process, Pid),
+                                    ets:insert(?TABLE, {Id, Pid, Protocol, undefined}),
+                                    Torrents2 = maps:put(Id, {Pid, Ref},
+                                                         maps:get(torrents, S)),
+                                    S1 = S#{torrents := Torrents2},
+                                    S2 = case maps:is_key(dir, Opts) andalso
+                                                 maps:get(remember_last_dir, Config) of
+                                        true ->
+                                            Config2 = maps:put(download_dir, Dir, Config),
+                                            application:set_env(edl_engine, download_dir, Dir),
+                                            S1#{config := Config2};
+                                        false ->
+                                            S1
+                                    end,
+                                    {reply, {ok, Id}, S2};
+                                {error, {already_started, _Pid}} ->
+                                    {reply, {error, already_exists}, S};
+                                {error, Reason} ->
+                                    {reply, {error, Reason}, S}
+                            end;
+                        {error, _Reason} = Err ->
+                            {reply, Err, S}
+                    end
+            end;
+        {error, _Reason} = Err ->
+            {reply, Err, S}
+    end;
 handle_call({add, TorrentBin, Opts}, _From, #{peer_id := PeerId, config := Config} = S) ->
     case parse_torrent(TorrentBin) of
         {ok, MI} ->
@@ -163,6 +211,18 @@ parse_torrent(TorrentBin) ->
     catch
         _:_ -> {error, invalid_torrent}
     end.
+
+url_protocol(Url) when is_binary(Url) ->
+    try uri_string:parse(Url) of
+        #{scheme := <<"http">>} -> {ok, http, edl_http_download};
+        #{scheme := <<"https">>} -> {ok, http, edl_http_download};
+        #{scheme := <<"ftp">>} -> {ok, ftp, edl_ftp_download};
+        _ -> {error, unsupported_url}
+    catch
+        _:_ -> {error, invalid_url}
+    end;
+url_protocol(_) ->
+    {error, invalid_url}.
 
 validate_dir(Opts, Config) ->
     Dir0 = maps:get(dir, Opts, maps:get(download_dir, Config)),

@@ -1,7 +1,7 @@
 %% Public engine API (thin facade over edl_engine_session).
 -module(edl_engine).
 
--export([add/2, list/0, status/1, pause/1, resume/1, remove/1,
+-export([add/2, add_url/2, list/0, status/1, pause/1, resume/1, remove/1,
          get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1,
          subscribe/0, unsubscribe/0]).
 
@@ -10,6 +10,10 @@
 -spec add(binary(), map()) -> {ok, binary()} | {error, term()}.
 add(TorrentBin, Opts) ->
     call({add, TorrentBin, Opts}).
+
+-spec add_url(binary(), map()) -> {ok, binary()} | {error, term()}.
+add_url(Url, Opts) ->
+    call({add_url, Url, Opts}).
 
 -spec list() -> [map()].
 list() ->

@@ -1,6 +1,6 @@
 {application, edl_ftp, [
-    {description, "FTP protocol handler - placeholder until milestone M6"},
-    {vsn, "0.2.0"},
+    {description, "FTP protocol handler"},
+    {vsn, "0.1.0"},
     {registered, []},
     {applications, [kernel, stdlib]},
     {env, []},

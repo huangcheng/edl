@@ -1,6 +1,6 @@
 {application, edl_ed2k, [
     {description, "eDonkey2000 (ed2k) protocol handler - placeholder until milestone M8"},
-    {vsn, "0.2.0"},
+    {vsn, "0.1.0"},
     {registered, []},
     {applications, [kernel, stdlib]},
     {env, []},

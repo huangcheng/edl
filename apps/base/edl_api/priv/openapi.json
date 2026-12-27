@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "edl API",
-    "version": "0.2.0",
+    "version": "0.1.0",
     "description": "Multi-protocol downloader daemon API. Authentication is optional: when edl_api.auth_token is set, all /api routes except /api/health require a Bearer token; SSE also accepts ?token=."
   },
   "servers": [
@@ -111,6 +111,7 @@
         "required": ["torrent"],
         "properties": {
           "torrent": {"type": "string", "format": "byte", "description": "Base64 .torrent"},
+          "url": {"type": "string", "description": "http/https/ftp URL"},
           "dir": {"type": "string"},
           "peers": {"type": "array", "items": {"type": "array", "items": {}}}
         }

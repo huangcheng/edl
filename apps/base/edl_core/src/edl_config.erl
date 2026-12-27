@@ -15,6 +15,8 @@ apply() ->
         {edl_engine, max_download_rate, "EDL_MAX_DOWNLOAD_RATE", fun to_int/1},
         {edl_engine, max_upload_rate, "EDL_MAX_UPLOAD_RATE", fun to_int/1},
         {edl_engine, remember_last_dir, "EDL_REMEMBER_LAST_DIR", fun to_bool/1},
+        {edl_engine, state_dir, "EDL_STATE_DIR", fun to_bin/1},
+        {edl_engine, http_connections, "EDL_HTTP_CONNECTIONS", fun to_int/1},
         {edl_api, ip, "EDL_API_IP", fun to_ip/1},
         {edl_api, port, "EDL_API_PORT", fun to_int/1},
         {edl_api, auth_token, "EDL_API_TOKEN", fun to_bin/1},

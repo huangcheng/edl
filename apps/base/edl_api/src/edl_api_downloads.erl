@@ -32,6 +32,14 @@ from_json(Req0, State) ->
     case read_body(Req0, max_body()) of
         {ok, Body, Req} ->
             case decode_json(Body) of
+                {ok, #{<<"url">> := Url} = Map} when is_binary(Url) ->
+                    case opts_from(Map) of
+                        {ok, Opts} ->
+                            add_url(Req, State, Url, Opts);
+                        {error, Reason} ->
+                            edl_api_json:reply(Req, State, 400,
+                                               edl_api_json:error(Reason))
+                    end;
                 {ok, #{<<"torrent">> := B64} = Map} when is_binary(B64) ->
                     case decode_base64(B64) of
                         {ok, TorrentBin} ->
@@ -74,6 +82,14 @@ from_torrent(Req0, State) ->
 
 add(Req, State, TorrentBin, Opts) ->
     case edl_engine:add(TorrentBin, Opts) of
+        {ok, Id} ->
+            edl_api_json:reply(Req, State, 201, #{<<"id">> => Id});
+        {error, Reason} ->
+            edl_api_json:reply(Req, State, 400, edl_api_json:error(Reason))
+    end.
+
+add_url(Req, State, Url, Opts) ->
+    case edl_engine:add_url(Url, Opts) of
         {ok, Id} ->
             edl_api_json:reply(Req, State, 201, #{<<"id">> => Id});
         {error, Reason} ->

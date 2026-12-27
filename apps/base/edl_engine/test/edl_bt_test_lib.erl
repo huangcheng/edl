@@ -5,11 +5,21 @@
 
 %% Fresh binary path in the system temp dir.
 mk_tmp_dir() ->
+    mk_tmp_dir(10).
+
+mk_tmp_dir(0) ->
+    erlang:error(no_tmp_dir);
+mk_tmp_dir(Attempts) ->
     Base = unicode:characters_to_binary(os:getenv("TEMP", "/tmp")),
-    Name = <<"edl_test_", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    Name = <<"edl_test_",
+             (integer_to_binary(erlang:unique_integer([positive])))/binary, "_",
+             (list_to_binary(os:getpid()))/binary>>,
     Dir = filename:join(Base, Name),
-    ok = file:make_dir(Dir),
-    Dir.
+    case file:make_dir(Dir) of
+        ok -> Dir;
+        {error, eexist} -> mk_tmp_dir(Attempts - 1);
+        {error, Reason} -> erlang:error({make_tmp_dir, Reason})
+    end.
 
 rm_rf(Path) ->
     case file:read_file_info(Path) of

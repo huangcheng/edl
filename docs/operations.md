@@ -62,6 +62,8 @@ Environment variables override `sys.config` at startup.
 | `EDL_MAX_DOWNLOAD_RATE` | global download limit in KiB/s (`0` = unlimited) |
 | `EDL_MAX_UPLOAD_RATE` | global upload limit in KiB/s (`0` = unlimited) |
 | `EDL_REMEMBER_LAST_DIR` | remember an explicit per-download folder as the next default (`true`/`false`) |
+| `EDL_STATE_DIR` | resume-state directory for URL downloads |
+| `EDL_HTTP_CONNECTIONS` | segmented HTTP/HTTPS connection count |
 | `EDL_API_IP` | API bind address |
 | `EDL_API_PORT` | API port |
 | `EDL_API_TOKEN` | bearer token; unset disables auth |

@@ -326,7 +326,7 @@ logging, environment configuration and remote diagnostics.
 
 ---
 
-## M6 — HTTP/HTTPS + FTP (⬜)
+## M6 — HTTP/HTTPS + FTP (✅ done)
 
 **Goal:** URL-based downloads with resume and segmentation, and a generic
 protocol layer so `{"url": ...}` works for http, https, ftp (and ed2k once
