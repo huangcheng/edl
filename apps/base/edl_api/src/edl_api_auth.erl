@@ -45,11 +45,15 @@ token() ->
         <<>> -> undefined;
         Token when is_binary(Token) -> Token;
         Token when is_list(Token) ->
-            case unicode:characters_to_binary(Token) of
+            %% characters_to_binary returns an error tuple for bad text and
+            %% raises for non-chardata; both are a misconfiguration
+            Converted = try unicode:characters_to_binary(Token)
+                        catch _:_ -> invalid end,
+            case Converted of
                 Bin when is_binary(Bin), Bin =/= <<>> -> Bin;
                 <<>> -> undefined;
                 _ ->
-                    logger:warning("edl: edl_api.auth_token is not valid Unicode; "
+                    logger:warning("edl: edl_api.auth_token is not valid text; "
                                    "refusing all requests until it is fixed"),
                     misconfigured
             end;

@@ -21,6 +21,8 @@ http_test_() ->
            {timeout, 60, fun() -> resume_after_failed_probe(Dir) end}},
           {"a changed validator restarts from zero",
            {timeout, 60, fun() -> stale_validator_restarts(Dir) end}},
+          {"a state file without a layout still resumes",
+           {timeout, 60, fun() -> legacy_state_file_resumes(Dir) end}},
           {"a server without range support is fetched in one stream",
            {timeout, 60, fun() -> no_range_support(Dir) end}},
           {"pause during a pending probe stays paused when the probe answers",
@@ -117,6 +119,37 @@ resume_after_failed_probe(Dir) ->
         Final = wait_state(P, completed, 300),
         ?assertEqual(100000, maps:get(downloaded, Final)),
         {ok, Data} = file:read_file(filename:join(Dir, <<"later.bin">>)),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+legacy_state_file_resumes(Dir) ->
+    %% state files written before the layout was recorded have no
+    %% connection count: they still resume instead of restarting from zero
+    Data = crypto:strong_rand_bytes(2 * ?MIB),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{}),
+    try
+        Url = edl_http_test_server:url(Server, "/legacy.bin"),
+        Id = edl_hex:encode(crypto:hash(sha, Url)),
+        File = filename:join(Dir, <<"legacy.bin">>),
+        StateDir = filename:join(Dir, <<"state">>),
+        ok = filelib:ensure_dir(filename:join(StateDir, <<"x">>)),
+        ok = file:write_file(filename:join(StateDir, <<Id/binary, ".json">>),
+                             json:encode(#{<<"url_hash">> => edl_hex:encode(crypto:hash(sha256, Url)),
+                                           <<"file">> => File,
+                                           <<"size">> => byte_size(Data),
+                                           <<"validator">> => <<"\"v1\"">>,
+                                           <<"done">> => [0],
+                                           <<"downloaded">> => ?MIB})),
+        ok = file:write_file(File, binary:part(Data, 0, ?MIB)),
+        {ok, P} = edl_http_download:start_link(#{id => Id, url => Url, dir => Dir,
+                                                  config => ?CONFIG(Dir), opts => #{}}),
+        _ = wait_state(P, completed, 300),
+        %% only the missing segment was fetched
+        ?assertEqual([{range, ?MIB, 2 * ?MIB - 1}],
+                     lists:sort([H || {range, _, _} = H <- edl_http_test_server:hits(Server)])),
+        {ok, Data} = file:read_file(File),
         gen_server:stop(P)
     after
         edl_http_test_server:stop(Server)

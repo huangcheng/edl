@@ -444,7 +444,7 @@ canonical_url_ids() ->
     {ok, Port} = inet:port(LSock),
     try
         %% malformed URLs are ordinary errors, never a session crash
-        [?assertMatch({error, _}, edl_engine:add_url(Bad, #{}))
+        [?assertEqual({error, invalid_url}, edl_engine:add_url(Bad, #{}))
          || Bad <- [<<"http://">>, <<"http:///x">>, <<"http:foo">>, <<>>, <<"ftp://">>]],
         ?assertEqual({error, unsupported_url}, edl_engine:add_url(<<"gopher://h/x">>, #{})),
         Url = iolist_to_binary(["http://127.0.0.1:", integer_to_binary(Port), "/canonical.bin"]),

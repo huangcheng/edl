@@ -36,6 +36,8 @@ redact_test() ->
     ?assertEqual(<<"ftp://h/f">>, edl_url:redact(<<"ftp://user:secret@h/f">>)),
     ?assertEqual(<<"http://h:8080/f?q=1">>, edl_url:redact(<<"http://u:p@h:8080/f?q=1">>)),
     ?assertEqual(<<"http://h/f">>, edl_url:redact(<<"http://h/f">>)),
-    %% unparseable URLs still lose their credentials
+    %% unparseable URLs still lose their credentials, even with "@" in the password
     ?assertEqual(<<"ftp://h/f a">>, edl_url:redact(<<"ftp://u:s c@h/f a">>)),
+    ?assertEqual(<<"ftp://h/f a">>, edl_url:redact(<<"ftp://u:p@ss@h/f a">>)),
+    ?assertEqual(<<"ftp://h/x?email=a@b">>, edl_url:redact(<<"ftp://h/x?email=a@b">>)),
     ?assertEqual(<<"notaurl">>, edl_url:redact(<<"notaurl">>)).

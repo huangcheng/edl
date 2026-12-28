@@ -48,19 +48,26 @@ canonical(_) ->
 
 %% The URL without its userinfo (credentials never reach status
 %% snapshots or state files). Fails closed: a URL uri_string cannot parse
-%% loses everything between "://" and the first "@" rather than risking a
-%% credential in the output.
+%% loses the text between "://" and the last "@" of its authority rather
+%% than risking a credential in the output (RFC 3986 §3.2: userinfo ends
+%% at the last "@").
 -spec redact(binary()) -> binary().
 redact(Url) when is_binary(Url) ->
-    try uri_string:parse(Url) of
-        #{userinfo := _} = Parsed ->
-            unicode:characters_to_binary(uri_string:recompose(maps:remove(userinfo, Parsed)));
-        #{} ->
-            Url;
-        _ ->
-            strip_userinfo(Url)
-    catch
-        _:_ -> strip_userinfo(Url)
+    Result = try
+                 case uri_string:parse(Url) of
+                     #{userinfo := _} = Parsed ->
+                         unicode:characters_to_binary(uri_string:recompose(maps:remove(userinfo, Parsed)));
+                     #{} ->
+                         Url;
+                     _ ->
+                         strip_userinfo(Url)
+                 end
+             catch
+                 _:_ -> strip_userinfo(Url)
+             end,
+    case Result of
+        Bin when is_binary(Bin) -> Bin;
+        _ -> strip_userinfo(Url)
     end;
 redact(Url) ->
     Url.
@@ -68,8 +75,17 @@ redact(Url) ->
 strip_userinfo(Url) ->
     case binary:split(Url, <<"://">>) of
         [Scheme, Rest] ->
-            case binary:split(Rest, <<"@">>) of
-                [_Credentials, HostAndPath] -> <<Scheme/binary, "://", HostAndPath/binary>>;
+            %% the authority ends at the first "/", "?" or "#"
+            {Authority, Tail} = case binary:split(Rest, <<"/">>) of
+                                    [A, T] -> {A, <<"/", T/binary>>};
+                                    [A] ->
+                                        case binary:split(A, <<"?">>) of
+                                            [A1, T1] -> {A1, <<"?", T1/binary>>};
+                                            [A1] -> {A1, <<>>}
+                                        end
+                                end,
+            case string:split(Authority, <<"@">>, trailing) of
+                [_Credentials, Host] -> <<Scheme/binary, "://", Host/binary, Tail/binary>>;
                 _ -> Url
             end;
         _ ->

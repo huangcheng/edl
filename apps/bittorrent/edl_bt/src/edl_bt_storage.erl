@@ -185,8 +185,13 @@ write_slices(State, [], _Data, _Acc) ->
     {ok, State};
 write_slices(State0, [{Idx, FileOff, DataOff, Len} | Rest], Data, Acc) ->
     case fd_rw(State0, Idx) of
-        {ok, Fd, State1} ->
-            case file:pwrite(Fd, FileOff, binary:part(Data, DataOff, Len)) of
+        {ok, Fd, Temporary, State1} ->
+            Result = file:pwrite(Fd, FileOff, binary:part(Data, DataOff, Len)),
+            case Temporary of
+                true -> _ = file:close(Fd);
+                false -> ok
+            end,
+            case Result of
                 ok -> write_slices(State1, Rest, Data, Acc);
                 {error, _Reason} = Err -> Err
             end;
@@ -207,7 +212,7 @@ read_slices(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) ->
 
 %% Open descriptors are cached in a bounded LRU: a torrent with thousands
 %% of files must not keep every fd open.
-fd_rw(#{files := Entries, fds := Fds, fd_order := Order} = State, Idx) ->
+fd_rw(#{files := Entries, fds := Fds, fd_order := Order, owner := Owner} = State, Idx) ->
     %% a cached raw fd is only usable by the process that opened it
     Cached = case maps:find(Idx, Fds) of
                  {ok, CachedFd} ->
@@ -220,8 +225,10 @@ fd_rw(#{files := Entries, fds := Fds, fd_order := Order} = State, Idx) ->
              end,
     case Cached of
         {ok, Fd} ->
-            {ok, Fd, State#{fd_order := touch(Idx, Order)}};
-        error ->
+            %% the owner reuses its cached descriptor
+            {ok, Fd, false, State#{fd_order := touch(Idx, Order)}};
+        error when Owner =:= self() ->
+            %% the owner caches a new descriptor
             {Idx, Path, _Len, _Off} = element(Idx + 1, Entries),
             case filelib:ensure_dir(Path) of
                 ok ->
@@ -229,9 +236,22 @@ fd_rw(#{files := Entries, fds := Fds, fd_order := Order} = State, Idx) ->
                         {ok, Fd} ->
                             State1 = State#{fds := maps:put(Idx, Fd, Fds),
                                             fd_order := [Idx | Order]},
-                            {ok, Fd, evict(State1)};
+                            {ok, Fd, false, evict(State1)};
                         {error, _Reason} = Err ->
                             Err
+                    end;
+                {error, _Reason} = Err ->
+                    Err
+            end;
+        error ->
+            %% any other process (a write worker) opens and closes its own
+            %% descriptor; raw fds are owner-checked and must not be shared
+            {Idx, Path, _Len, _Off} = element(Idx + 1, Entries),
+            case filelib:ensure_dir(Path) of
+                ok ->
+                    case file:open(Path, [read, write, raw, binary]) of
+                        {ok, Fd} -> {ok, Fd, true, State};
+                        {error, _Reason} = Err -> Err
                     end;
                 {error, _Reason} = Err ->
                     Err

@@ -36,7 +36,7 @@ init([]) ->
     {ok, #{torrents => Torrents, peer_id => PeerId, config => Config}}.
 
 handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Config} = S) ->
-    case edl_bt_magnet:parse(Magnet) of
+    case parse_magnet(Magnet) of
         {ok, #{info_hash := InfoHash, trackers := Trackers, peers := Peers}} ->
             Id = edl_hex:encode(InfoHash),
             case ets:member(?TABLE, Id) of
@@ -66,8 +66,19 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
                                     ets:insert(?TABLE, {Id, Pid, bittorrent, InfoHash}),
                                     Torrents2 = maps:put(Id, {Pid, Ref}, maps:get(torrents, S)),
                                     S1 = S#{torrents := Torrents2},
+                                    %% an explicit dir is remembered as the
+                                    %% next default, like the other add paths
+                                    S2 = case maps:is_key(dir, Opts) andalso
+                                                 maps:get(remember_last_dir, Config) of
+                                             true ->
+                                                 Config2 = maps:put(download_dir, Dir, Config),
+                                                 application:set_env(edl_engine, download_dir, Dir),
+                                                 S1#{config := Config2};
+                                             false ->
+                                                 S1
+                                         end,
                                     notify_added(Id, bittorrent),
-                                    {reply, {ok, Id}, S1};
+                                    {reply, {ok, Id}, S2};
                                 {error, {already_started, _Pid}} ->
                                     {reply, {error, already_exists}, S};
                                 {error, Reason} ->
@@ -202,7 +213,8 @@ handle_call({remove, Id}, _From, #{torrents := Torrents} = S) ->
             %% A surviving child adopted after a session restart is not in
             %% the in-memory map; fall back to the registry.
             case ets:lookup(?TABLE, Id) of
-                [{_Id, _Pid, Protocol, _}] ->
+                [{_Id, _Pid, _Protocol, _}] ->
+                    Protocol = registry_protocol(Id),
                     ok = safe_terminate_child(Id),
                     ok = safe_delete_child(Id),
                     delete_registry(Id),
@@ -273,9 +285,9 @@ url_protocol(Url) when is_binary(Url) ->
         {{ok, <<"http">>}, {ok, _}} -> {ok, http, edl_http_download};
         {{ok, <<"https">>}, {ok, _}} -> {ok, http, edl_http_download};
         {{ok, <<"ftp">>}, {ok, _}} -> {ok, ftp, edl_ftp_download};
-        {{ok, _Other}, _} -> {error, unsupported_url};
-        {error, _} -> {error, invalid_url};
-        {_, error} -> {error, invalid_url}
+        {{ok, _}, error} -> {error, invalid_url};
+        {{ok, _Other}, {ok, _}} -> {error, unsupported_url};
+        {error, _} -> {error, invalid_url}
     end;
 url_protocol(_) ->
     {error, invalid_url}.
@@ -487,6 +499,13 @@ rebuild_registry() ->
     catch
         _:_ -> #{}
     end.
+
+%% A magnet is user input: the parser must never take the session down.
+parse_magnet(Magnet) when is_binary(Magnet) ->
+    try edl_bt_magnet:parse(Magnet)
+    catch _:_ -> {error, bad_magnet} end;
+parse_magnet(_) ->
+    {error, bad_magnet}.
 
 registry_protocol(Id) ->
     case ets:lookup(?TABLE, Id) of

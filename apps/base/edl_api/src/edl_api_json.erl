@@ -95,18 +95,22 @@ max_body() ->
         _ -> ?DEFAULT_MAX_BODY
     end.
 
+-define(MAX_IDLE_READS, 30).    %% consecutive empty reads (~1 s each) before 408
+-define(MAX_BODY_MS, 120000).  %% total time a body may take to arrive
+
 %% Cowboy's read_body/2 returns {more, Data, Req} both when the body exceeds
 %% the per-call length and when the read period elapses on a slow link, so
 %% keep accumulating until the body is complete or the cap is exceeded
-%% (then the caller answers 413).
+%% (then the caller answers 413). A client that sends nothing, or dribbles
+%% one byte at a time, hits the idle or total deadline (408) instead of
+%% pinning the handler forever.
 -spec read_body(cowboy_req:req(), pos_integer()) ->
-    {ok, binary(), cowboy_req:req()} | {error, too_large}.
--define(MAX_IDLE_READS, 30).  %% consecutive empty reads (~1 s each) before 408
-
+    {ok, binary(), cowboy_req:req()} | {error, too_large | request_timeout}.
 read_body(Req0, Max) ->
-    read_body(Req0, Max, 0, [], 0).
+    Deadline = erlang:monotonic_time(millisecond) + ?MAX_BODY_MS,
+    read_body(Req0, Max, 0, [], 0, Deadline).
 
-read_body(Req0, Max, Got, Acc, Idle) ->
+read_body(Req0, Max, Got, Acc, Idle, Deadline) ->
     Remaining = erlang:max(1, Max - Got),
     case cowboy_req:read_body(Req0, #{length => Remaining, period => 1000}) of
         {ok, Data, Req} ->
@@ -116,16 +120,19 @@ read_body(Req0, Max, Got, Acc, Idle) ->
                 false -> {ok, iolist_to_binary(lists:reverse([Data | Acc])), Req}
             end;
         {more, <<>>, _Req} when Idle >= ?MAX_IDLE_READS ->
-            %% the client keeps the connection open without sending: a
-            %% body that never arrives must not pin the handler forever
             {error, request_timeout};
         {more, <<>>, Req} ->
-            read_body(Req, Max, Got, Acc, Idle + 1);
+            %% a silent client: bounded by the idle count and the deadline
+            case erlang:monotonic_time(millisecond) > Deadline of
+                true -> {error, request_timeout};
+                false -> read_body(Req, Max, Got, Acc, Idle + 1, Deadline)
+            end;
         {more, Data, Req} ->
             Got2 = Got + byte_size(Data),
-            case Got2 > Max of
-                true -> {error, too_large};
-                false -> read_body(Req, Max, Got2, [Data | Acc], 0)
+            case Got2 > Max orelse erlang:monotonic_time(millisecond) > Deadline of
+                true when Got2 > Max -> {error, too_large};
+                true -> {error, request_timeout};
+                false -> read_body(Req, Max, Got2, [Data | Acc], 0, Deadline)
             end
     end.
 

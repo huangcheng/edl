@@ -152,9 +152,9 @@ handle_info({seg_done, Index, Bytes}, #state{done = Done, downloaded = D} = S) -
         false -> persist(S1)
     end,
     {noreply, publish(S2)};
-handle_info({seg_error, _Index, Reason}, #state{status = paused} = S) ->
-    %% a worker stopped by pause reports it; a paused download stays paused
-    _ = Reason,
+handle_info({seg_error, _Index, stopped}, S) ->
+    %% only our own stop message produces this: pause, fail and terminate
+    %% all stop workers, and none of them may change the state again
     {noreply, S};
 handle_info({seg_error, _Index, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};
@@ -166,8 +166,7 @@ handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
         false -> persist(S1)
     end,
     {noreply, publish(S2)};
-handle_info({single_error, Reason}, #state{status = paused} = S) ->
-    _ = Reason,
+handle_info({single_error, stopped}, S) ->
     {noreply, S};
 handle_info({single_error, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};
@@ -286,15 +285,18 @@ plan_segments(Size, Connections) ->
     Count = erlang:max(1, erlang:min(Connections, Size div ?MIN_SEGMENT)),
     Base = Size div Count,
     Rem = Size rem Count,
-    plan_segments(Count, Base, Rem, 0, []).
+    plan_segments(Count, Base, Rem, 0, 0, []).
 
-plan_segments(0, _Base, _Rem, _Offset, Acc) ->
+%% Segments in byte order: index 0 covers the first bytes. Resume state
+%% refers to these indices, so they must not depend on how the list was
+%% built.
+plan_segments(0, _Base, _Rem, _Offset, _Index, Acc) ->
     lists:reverse(Acc);
-plan_segments(N, Base, Rem, Offset, Acc) when N > 0 ->
+plan_segments(N, Base, Rem, Offset, Index, Acc) when N > 0 ->
     Len = Base + case Rem > 0 of true -> 1; false -> 0 end,
     Rem2 = case Rem > 0 of true -> Rem - 1; false -> 0 end,
-    plan_segments(N - 1, Base, Rem2, Offset + Len,
-                  [{N - 1, Offset, Offset + Len} | Acc]).
+    plan_segments(N - 1, Base, Rem2, Offset + Len, Index + 1,
+                  [{Index, Offset, Offset + Len} | Acc]).
 
 %%-----------------------------------------------------------------------------
 %% Workers
@@ -410,13 +412,11 @@ stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
             stream_start(ReqId, ReqId, Headers, Fd, Offset, Received, Expected, NoRange, Parent);
         {http, {ReqId, stream, Bin}} when Next =/= undefined ->
             %% the coordinator's bucket decides when this chunk may be written
-            await_grant(Parent, byte_size(Bin)),
-            case file:pwrite(Fd, Offset + Received, Bin) of
+            case await_grant(Parent, byte_size(Bin)) of
+                stopped ->
+                    {error, stopped};
                 ok ->
-                    httpc:stream_next(Next),
-                    stream_loop(ReqId, Next, Fd, Offset, Received + byte_size(Bin), Expected, NoRange, Parent);
-                {error, Reason} ->
-                    {error, {write, Reason}}
+                    write_chunk(ReqId, Next, Fd, Offset, Received, Bin, Expected, NoRange, Parent)
             end;
         {http, {ReqId, stream_end, _Headers}} ->
             case Expected of
@@ -433,6 +433,15 @@ stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
             {error, Reason}
     after ?HTTP_TIMEOUT + 5000 ->
         {error, timeout}
+    end.
+
+write_chunk(ReqId, Next, Fd, Offset, Received, Bin, Expected, NoRange, Parent) ->
+    case file:pwrite(Fd, Offset + Received, Bin) of
+        ok ->
+            httpc:stream_next(Next),
+            stream_loop(ReqId, Next, Fd, Offset, Received + byte_size(Bin), Expected, NoRange, Parent);
+        {error, Reason} ->
+            {error, {write, Reason}}
     end.
 
 stream_start(ReqId, Next, Headers, Fd, Offset, Received, Expected, NoRange, Parent) ->
@@ -471,8 +480,7 @@ await_grant(Parent, Bytes) ->
         Granted when Granted >= Bytes -> ok;
         Granted when Granted > 0 -> await_grant(Parent, Bytes - Granted);
         0 ->
-            timer:sleep(?GRANT_WAIT_MS),
-            await_grant(Parent, Bytes)
+            receive stop -> stopped after ?GRANT_WAIT_MS -> await_grant(Parent, Bytes) end
     end.
 
 stop_workers(#state{workers = Workers} = S) ->
@@ -489,11 +497,13 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
     case file:read_file(StateFile) of
         {ok, Bin} ->
             try
+                Decoded = json:decode(Bin),
                 #{<<"url_hash">> := UrlHash, <<"file">> := FileBin,
                   <<"size">> := Size, <<"validator">> := Validator,
-                  <<"done">> := DoneList, <<"downloaded">> := Downloaded,
-                  <<"connections">> := Connections} =
-                    json:decode(Bin),
+                  <<"done">> := DoneList, <<"downloaded">> := Downloaded} = Decoded,
+                %% state files written before the layout was recorded carry
+                %% no connection count: assume the current plan
+                Connections = maps:get(<<"connections">>, Decoded, S#state.connections),
                 %% segment indices only mean the same byte ranges under the
                 %% same connection count; otherwise start over
                 Same = FileBin =:= File andalso UrlHash =:= url_hash(Url)

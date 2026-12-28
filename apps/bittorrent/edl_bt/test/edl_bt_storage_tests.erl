@@ -169,3 +169,34 @@ worker_view_opens_its_own_fd_test() ->
     after
         edl_bt_test_support:rm_rf(Dir)
     end.
+
+%% A write worker (not the owner) opens its own descriptor: the owner's
+%% cache is neither overwritten nor handed a descriptor it cannot use.
+worker_write_leaves_owner_cache_test() ->
+    Dir = edl_bt_test_support:mk_tmp_dir(),
+    try
+        Info = #{<<"name">> => <<"ww.bin">>, <<"piece length">> => 1024,
+                 <<"pieces">> => crypto:hash(sha, binary:copy(<<5>>, 1024)),
+                 <<"length">> => 1024},
+        {ok, MI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info})),
+        {ok, S} = edl_bt_storage:new(MI, Dir),
+        ok = edl_bt_storage:create_layout(S),
+        %% the owner caches a descriptor for the file
+        {ok, S1} = edl_bt_storage:write_piece(S, 0, binary:copy(<<5>>, 1024)),
+        Cached = maps:get(fds, S1),
+        ?assert(maps:size(Cached) > 0),
+        View = S1#{fds => #{}, fd_order => []},
+        Parent = self(),
+        Worker = spawn(fun() ->
+                         {ok, _} = edl_bt_storage:write_piece(View#{fds => Cached}, 0, binary:copy(<<6>>, 1024)),
+                         Parent ! written
+                 end),
+        receive written -> ok after 2000 -> exit(Worker, kill), ?assert(false) end,
+        %% the owner's cached descriptor still works and the cache is unchanged
+        ?assertEqual(Cached, maps:get(fds, S1)),
+        {ok, Block} = edl_bt_storage:read_block(S1, 0, 0, 16),
+        ?assertEqual(binary:copy(<<6>>, 16), Block),
+        ok = edl_bt_storage:close(S1)
+    after
+        edl_bt_test_support:rm_rf(Dir)
+    end.
