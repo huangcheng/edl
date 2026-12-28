@@ -14,6 +14,7 @@
 -define(MAX_PENDING, 128).
 -define(MAX_PER_IP, 4).
 -define(HANDSHAKE_TIMEOUT, 10000).
+-define(ACCEPT_RETRY_MS, 200).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -95,6 +96,13 @@ handle_info(accept, #{sock := Listen} = S) ->
             end;
         {error, closed} ->
             {stop, normal, S};
+        {error, Reason} when Reason =:= emfile; Reason =:= enfile ->
+            %% out of descriptors: accept fails at once, so re-arm with a
+            %% delay instead of spinning a scheduler until an fd frees
+            logger:warning("edl: listener ran out of file descriptors (~p); retrying in ~pms",
+                           [Reason, ?ACCEPT_RETRY_MS]),
+            erlang:send_after(?ACCEPT_RETRY_MS, self(), accept),
+            {noreply, S};
         {error, _Reason} ->
             self() ! accept,
             {noreply, S}
@@ -116,8 +124,6 @@ handle_info({'DOWN', Ref, process, _Pid, _Reason},
     {noreply, S#{pending := erlang:max(0, Pending - 1),
                  readers := Readers2, ip_counts := Counts2}}.
 
-handle_call(port, _From, #{port := Port} = S) ->
-    {reply, Port, S};
 handle_call(_Request, _From, S) ->
     {reply, {error, bad_request}, S}.
 

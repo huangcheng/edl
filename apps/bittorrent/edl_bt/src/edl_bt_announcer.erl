@@ -34,23 +34,20 @@ http_announce(Url, Params0) ->
     end,
     Query = maps:with(Keys, Params#{compact => true}),
     Full = edl_bt_tracker:announce_url(Url, Query),
-    HTTPOpts = [{timeout, 15000}, {connect_timeout, 10000}, {ssl, ssl_opts()}],
-    case httpc:request(get, {binary_to_list(Full), []}, HTTPOpts, [{body_format, binary}]) of
-        {ok, {{_, 200, _}, _Headers, Body}} ->
-            edl_bt_tracker:parse_response(Body);
-        {ok, {{_, Code, _}, _Headers, _Body}} ->
-            {error, {http_status, Code}};
-        {error, Reason} ->
-            {error, {http_error, Reason}}
-    end.
-
-ssl_opts() ->
-    try
-        [{verify, verify_peer}, {cacerts, public_key:cacerts_get()}, {depth, 3}]
-    catch
-        _:_ ->
-            logger:warning("edl: system CA store unavailable; tracker TLS runs unverified"),
-            [{verify, verify_none}]
+    case edl_tls:opts() of
+        {ok, TlsOpts} ->
+            HTTPOpts = [{timeout, 15000}, {connect_timeout, 10000}, {ssl, TlsOpts}],
+            case httpc:request(get, {binary_to_list(Full), []}, HTTPOpts, [{body_format, binary}]) of
+                {ok, {{_, 200, _}, _Headers, Body}} ->
+                    edl_bt_tracker:parse_response(Body);
+                {ok, {{_, Code, _}, _Headers, _Body}} ->
+                    {error, {http_status, Code}};
+                {error, Reason} ->
+                    {error, {http_error, Reason}}
+            end;
+        {error, no_ca_store} ->
+            %% fail closed: an unverified tracker is never contacted
+            {error, {http_error, no_ca_store}}
     end.
 
 %%-----------------------------------------------------------------------------

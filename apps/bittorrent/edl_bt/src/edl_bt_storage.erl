@@ -2,11 +2,20 @@
 %%
 %% Layout follows the metainfo: single-file torrents land directly in
 %% <dir>/<name>; multi-file torrents recreate the internal directory tree.
-%% Files are created (empty) when the storage is opened, opened lazily for
-%% I/O, and never truncated -- resuming re-verifies existing content.
+%% new/2 is pure -- it validates every path component and computes the
+%% layout; create_layout/1 performs the disk work (creating empty files)
+%% and is run by the torrent's hash-check worker. Files are opened lazily
+%% for I/O and never truncated -- resuming re-verifies existing content.
+%%
+%% Reads come in two flavours: read_block_zero_fill/4 (resume hash-checking,
+%% where missing data simply fails the hash) and read_block/4 (serving
+%% peers, where an unreadable file is an error and must never be sent as
+%% zeros). Cached descriptors belong to the process that opened them: raw
+%% fds are owner-checked since OTP 25, so a worker must use an fd-less view
+%% of the state (fds => #{}) and open its own.
 %%
 %% State:
-%%   #{dir, metainfo, files => tuple(), offsets => tuple(),
+%%   #{dir, metainfo, files => tuple(), owner => pid(),
 %%     fds => #{}, fd_order => []}
 %%
 %% File lookups use a tuple plus a binary search over the (sorted) file
@@ -14,30 +23,34 @@
 %% multi-file torrent cannot exhaust the process fd limit.
 -module(edl_bt_storage).
 
--export([new/2, write_piece/3, read_piece/2, read_block/4, close/1]).
+-export([close/1, create_layout/1, new/2, read_block/4, read_block_zero_fill/4,
+         read_piece/2, write_piece/3]).
 
 -define(MAX_FDS, 64).
 
+%% Pure: validate the name and every path component (the parser already
+%% did; storage re-checks because it is the last line of defence) and
+%% compute the layout without touching the filesystem.
 -spec new(map(), binary()) -> {ok, map()} | {error, term()}.
 new(MI, Dir) ->
     Name = maps:get(name, MI),
-    case edl_bt_metainfo:valid_component(Name) of
+    Files = maps:get(files, MI),
+    case edl_bt_metainfo:valid_component(Name)
+        andalso lists:all(fun({Comps, _, _}) ->
+                                  lists:all(fun edl_bt_metainfo:valid_component/1, Comps)
+                          end, Files) of
         true ->
-            Files = maps:get(files, MI),
             Indexed = [{Idx, filename:join([Dir, Name | Comps]), Len, Off}
                        || {Idx, {Comps, Len, Off}}
                               <- lists:zip(lists:seq(0, length(Files) - 1), Files)],
-            case create_layout(Indexed) of
-                ok ->
-                    Entries = list_to_tuple(Indexed),
-                    {ok, #{dir => Dir, metainfo => MI, files => Entries,
-                           fds => #{}, fd_order => []}};
-                {error, _Reason} = Err ->
-                    Err
-            end;
+            {ok, #{dir => Dir, metainfo => MI, files => list_to_tuple(Indexed),
+                   owner => self(), fds => #{}, fd_order => []}};
         false ->
             {error, {invalid_name, Name}}
     end.
+
+%% Create every file of the layout (empty; existing files are kept).
+-spec create_layout(map()) -> ok | {error, term()}.
 
 -spec write_piece(map(), non_neg_integer(), binary()) -> {ok, map()} | {error, term()}.
 write_piece(State, Index, Data) ->
@@ -51,29 +64,46 @@ write_piece(State, Index, Data) ->
             Err
     end.
 
+%% Whole-piece read for callers that treat missing data as zeros.
 -spec read_piece(map(), non_neg_integer()) -> {ok, binary()} | {error, term()}.
 read_piece(State, Index) ->
     case piece_range(State, Index) of
         {ok, Off, Size} ->
-            read_slices(State, slices_range(State, Off, Off + Size));
+            read_slices(State, slices_range(State, Off, Off + Size), zeros);
         {error, _Reason} = Err ->
             Err
     end.
 
-%% Read only the requested byte range of a piece; upload serving must not
-%% pull a whole multi-megabyte piece from disk for a 16 KiB block.
+%% Read a block for upload serving; an unreadable file is an error, never
+%% a zero-filled block that would corrupt the remote peer.
 -spec read_block(map(), non_neg_integer(), non_neg_integer(), pos_integer()) ->
     {ok, binary()} | {error, term()}.
 read_block(State, Index, Begin, Length) when Begin >= 0, Length > 0 ->
     case piece_range(State, Index) of
         {ok, Off, Size} when Begin + Length =< Size ->
-            read_slices(State, slices_range(State, Off + Begin, Off + Begin + Length));
+            read_slices(State, slices_range(State, Off + Begin, Off + Begin + Length), error);
         {ok, _Off, _Size} ->
             {error, bad_block_range};
         {error, _Reason} = Err ->
             Err
     end;
 read_block(_State, _Index, _Begin, _Length) ->
+    {error, bad_block_range}.
+
+%% Read a block for resume hash-checking; missing files or regions read as
+%% zeros so a partially downloaded torrent just fails those pieces.
+-spec read_block_zero_fill(map(), non_neg_integer(), non_neg_integer(), pos_integer()) ->
+    {ok, binary()} | {error, term()}.
+read_block_zero_fill(State, Index, Begin, Length) when Begin >= 0, Length > 0 ->
+    case piece_range(State, Index) of
+        {ok, Off, Size} when Begin + Length =< Size ->
+            read_slices(State, slices_range(State, Off + Begin, Off + Begin + Length), zeros);
+        {ok, _Off, _Size} ->
+            {error, bad_block_range};
+        {error, _Reason} = Err ->
+            Err
+    end;
+read_block_zero_fill(_State, _Index, _Begin, _Length) ->
     {error, bad_block_range}.
 
 -spec close(map()) -> ok.
@@ -132,24 +162,21 @@ slices_from(Entries, I, Start, End, Acc) ->
             end
     end.
 
-create_layout(Files) ->
-    lists:foldl(
-        fun({_Idx, Path, _Len, _Off}, ok) ->
-            case filelib:ensure_dir(Path) of
-                ok ->
-                    %% [append] creates missing files and never truncates existing ones
-                    case file:open(Path, [append, raw, binary]) of
-                        {ok, Fd} -> file:close(Fd);
-                        {error, _Reason} = Err -> Err
-                    end;
-                {error, _Reason} = Err ->
-                    Err
+create_layout(#{files := Entries}) ->
+    create_layout(tuple_to_list(Entries));
+create_layout([]) ->
+    ok;
+create_layout([{_Idx, Path, _Len, _Off} | Rest]) ->
+    case filelib:ensure_dir(Path) of
+        ok ->
+            %% [append] creates missing files and never truncates existing ones
+            case file:open(Path, [append, raw, binary]) of
+                {ok, Fd} -> _ = file:close(Fd), create_layout(Rest);
+                {error, _Reason} = Err -> Err
             end;
-           (_Other, Acc) ->
-            Acc
-        end,
-        ok,
-        Files).
+        {error, _Reason} = Err ->
+            Err
+    end.
 
 write_slices(State, Slices, Data) ->
     write_slices(State, Slices, Data, []).
@@ -167,14 +194,14 @@ write_slices(State0, [{Idx, FileOff, DataOff, Len} | Rest], Data, Acc) ->
             Err
     end.
 
-read_slices(State, Slices) ->
-    read_slices(State, Slices, []).
+read_slices(State, Slices, Missing) ->
+    read_slices(State, Slices, Missing, []).
 
-read_slices(_State, [], Acc) ->
+read_slices(_State, [], _Missing, Acc) ->
     {ok, iolist_to_binary(lists:reverse(Acc))};
-read_slices(State, [{Idx, FileOff, _DataOff, Len} | Rest], Acc) ->
-    case read_file_range(State, Idx, FileOff, Len) of
-        {ok, Bin} -> read_slices(State, Rest, [Bin | Acc]);
+read_slices(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) ->
+    case read_file_range(State, Idx, FileOff, Len, Missing) of
+        {ok, Bin} -> read_slices(State, Rest, Missing, [Bin | Acc]);
         {error, _Reason} = Err -> Err
     end.
 
@@ -216,12 +243,14 @@ evict(#{fds := Fds, fd_order := Order} = State) when length(Order) > ?MAX_FDS ->
 evict(State) ->
     State.
 
-%% Read a byte range from one file; missing files/regions read as zeros so
-%% hash-checking a partially downloaded torrent just fails those pieces.
-read_file_range(#{files := Entries, fds := Fds}, Idx, FileOff, Len) ->
+%% Read a byte range from one file. A cached fd is used only by the
+%% process that opened it; any other caller opens a temporary one.
+%% Missing/short data is zero-filled for hash-checking (Missing = zeros)
+%% and reported as {error, eof} when serving (Missing = error).
+read_file_range(#{files := Entries, fds := Fds, owner := Owner}, Idx, FileOff, Len, Missing) ->
     Opened = case maps:find(Idx, Fds) of
-        {ok, Fd} -> {ok, Fd, false};
-        error ->
+        {ok, Fd} when Owner =:= self() -> {ok, Fd, false};
+        _ ->
             {Idx, Path, _, _} = element(Idx + 1, Entries),
             case file:open(Path, [read, raw, binary]) of
                 {ok, Fd} -> {ok, Fd, true};
@@ -230,22 +259,29 @@ read_file_range(#{files := Entries, fds := Fds}, Idx, FileOff, Len) ->
     end,
     case Opened of
         {ok, ReadFd, IsTemporary} ->
-            Data = case file:pread(ReadFd, FileOff, Len) of
-                {ok, Bin} -> pad(Bin, Len);
-                eof -> zeros(Len);
-                {error, _} -> zeros(Len)
+            Read = case file:pread(ReadFd, FileOff, Len) of
+                {ok, Bin} -> {ok, pad(Bin, Len, Missing)};
+                eof -> missing(Len, Missing);
+                {error, Reason} -> missing(Len, Missing, Reason)
             end,
             case IsTemporary of
                 true -> _ = file:close(ReadFd);
                 false -> ok
             end,
-            {ok, Data};
+            Read;
         error ->
-            {ok, zeros(Len)}
+            missing(Len, Missing, enoent)
     end.
 
-pad(Bin, Len) when byte_size(Bin) >= Len -> Bin;
-pad(Bin, Len) -> <<Bin/binary, (zeros(Len - byte_size(Bin)))/binary>>.
+pad(Bin, Len, _Missing) when byte_size(Bin) >= Len -> Bin;
+pad(Bin, Len, zeros) -> <<Bin/binary, (zeros(Len - byte_size(Bin)))/binary>>;
+pad(_Bin, _Len, error) -> {error, eof}.
+
+missing(Len, zeros) -> {ok, zeros(Len)};
+missing(_Len, error) -> {error, eof}.
+
+missing(Len, zeros, _Reason) -> {ok, zeros(Len)};
+missing(_Len, error, Reason) -> {error, Reason}.
 
 zeros(N) ->
     binary:copy(<<0>>, N).

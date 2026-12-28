@@ -28,9 +28,11 @@
 -define(MAX_SERVE_INFLIGHT, 64).
 -define(PEER_TRIED_TTL, 300000).
 -define(BLOCK_SIZE, 16384).
+-define(HASH_CHUNK, 1048576).   %% bytes read per step when hash-checking a piece
 -define(CHOKE_INTERVAL, 10000).
 -define(OPTIMISTIC_INTERVAL, 30000).
 -define(ENDGAME_BLOCKS, 32).
+-define(MAX_BAD_PIECES, 3).     %% corrupt pieces tolerated per peer before it is dropped
 
 -record(state, {
     id :: binary(),
@@ -45,14 +47,17 @@
     announce_timer :: reference() | undefined,
     announce_in_flight = false :: boolean(),
     announce_ref :: reference() | undefined,
-    announce_pid :: pid() | undefined,
     announce_key :: pos_integer(),
     announce_error = undefined :: term(),
     interval = 1800 :: pos_integer(),
     storage :: map(),
     hashes :: #{non_neg_integer() => binary()},
     piece_count :: non_neg_integer(),
+    %% resume hash-check worker (create_layout + verify); its DOWN is
+    %% handled so a crash never leaves `checking` set
+    check_ref :: reference() | undefined,
     checking = false :: boolean(),
+    error = undefined :: term(),
     have = 0 :: non_neg_integer(),
     verified = 0 :: non_neg_integer(),
     downloaded = 0 :: non_neg_integer(),
@@ -60,15 +65,21 @@
     left :: non_neg_integer(),
     %% Index => {ReceivedBlocks (Begin => Data), Requested (Begin => [{Pid, Time}])}
     active = #{} :: #{non_neg_integer() => {map(), map()}},
+    %% pieces whose assembled data is being verified + written by a worker
+    writing = #{} :: #{non_neg_integer() => {reference(), pid()}},
+    %% Index => #{Begin => Pid} for the blocks of a piece being assembled
+    contributors = #{} :: #{non_neg_integer() => #{non_neg_integer() => pid()}},
+    %% Index => {Failures, LastFailureMs}: pieces that failed verification
+    failed = #{} :: #{non_neg_integer() => {pos_integer(), integer()}},
     %% Pid => #{addr, ref, choking, interested, bitfield,
-    %%           am_choking, am_interested, down, up, last_down, last_up}
+    %%           am_choking, am_interested, down, up, last_down, last_up, bad}
     peers = #{} :: #{pid() => map()},
     priorities = #{} :: #{non_neg_integer() => skip | low | normal | high},
     limits = #{down => 0, up => 0} :: #{down => non_neg_integer(), up => non_neg_integer()},
     down_limiter :: term(),
     up_limiter :: term(),
     tried = #{} :: #{term() => integer()},
-    status = checking :: checking | downloading | seeding | paused,
+    status = checking :: checking | downloading | seeding | paused | error,
     seed_peers = [] :: [{term(), inet:port_number()}],
     sweep_timer :: reference() | undefined,
     choke_timer :: reference() | undefined,
@@ -112,6 +123,9 @@ init([Id, MI, Dir, PeerId, AnnounceEnabled, SeedPeers, Config]) ->
     },
     case edl_bt_storage:new(MI, Dir) of
         {ok, Storage} ->
+            %% Creating thousands of files and hashing existing data is disk
+            %% work: it runs in a monitored worker so neither this process
+            %% nor the session blocked in supervisor:start_child waits on it.
             State = State0#state{
                 storage = Storage,
                 status = checking,
@@ -120,31 +134,70 @@ init([Id, MI, Dir, PeerId, AnnounceEnabled, SeedPeers, Config]) ->
                 up_limiter = edl_rate_limit:new(maps:get(max_upload_rate, Config, 0) * 1024)
             },
             _ = publish_status(State),
-            Parent = self(),
-            _ = erlang:spawn_monitor(fun() ->
-                Parent ! {hash_check_result, hash_check(Storage, Hashes, PieceCount)}
-            end),
             SweepTimer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep),
             ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
-            {ok, State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer}};
+            {ok, start_check(State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer})};
         {error, Reason} ->
             {stop, {storage_error, Reason}}
     end.
 
-%% Verify whatever is already on disk (resume support).
+%% Spawn the resume hash-check worker and remember its monitor.
+start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount} = S) ->
+    Parent = self(),
+    {Worker, Ref} = erlang:spawn_monitor(fun() ->
+        Result = case edl_bt_storage:create_layout(Storage) of
+            ok -> hash_check(Storage, Hashes, PieceCount);
+            {error, _Reason} = Err -> Err
+        end,
+        Parent ! {hash_check_result, Result}
+    end),
+    _ = Worker,
+    S#state{check_ref = Ref, checking = true, status = checking, error = undefined}.
+
+%% Verify whatever is already on disk (resume support). Pieces are hashed
+%% block by block so the worker never holds a whole (possibly 128 MiB)
+%% piece; missing data reads as zeros and simply fails the hash.
 hash_check(Storage, Hashes, PieceCount) ->
     hash_check(Storage, Hashes, 0, PieceCount, 0, 0, 0).
 
 hash_check(_Storage, _Hashes, Index, Count, Have, Verified, Bytes) when Index >= Count ->
-    {Have, Verified, Bytes};
+    {ok, {Have, Verified, Bytes}};
 hash_check(Storage, Hashes, Index, Count, Have, Verified, Bytes) ->
-    {ok, Data} = edl_bt_storage:read_piece(Storage, Index),
-    case edl_bt_piece:verify(Data, maps:get(Index, Hashes)) of
+    case verify_piece(Storage, Index, maps:get(Index, Hashes)) of
         ok ->
+            Size = piece_size(Storage, Index),
             hash_check(Storage, Hashes, Index + 1, Count,
-                       edl_bt_piece:set(Have, Index), Verified + 1, Bytes + byte_size(Data));
-        {error, hash_mismatch} ->
+                       edl_bt_piece:set(Have, Index), Verified + 1, Bytes + Size);
+        {error, _} ->
             hash_check(Storage, Hashes, Index + 1, Count, Have, Verified, Bytes)
+    end.
+
+piece_size(#{metainfo := MI}, Index) ->
+    edl_bt_metainfo:piece_size(MI, Index).
+
+%% Stream a piece through SHA-1 in block-sized reads (hash-check zeros,
+%% serving errors) and compare with the expected hash.
+verify_piece(Storage, Index, Hash) ->
+    Size = piece_size(Storage, Index),
+    case stream_hash(Storage, Index, 0, Size, crypto:hash_init(sha)) of
+        {ok, Digest} ->
+            case crypto:hash_final(Digest) =:= Hash of
+                true -> ok;
+                false -> {error, hash_mismatch}
+            end;
+        {error, _Reason} = Err ->
+            Err
+    end.
+
+stream_hash(_Storage, _Index, Offset, Size, Ctx) when Offset >= Size ->
+    {ok, Ctx};
+stream_hash(Storage, Index, Offset, Size, Ctx) ->
+    Len = erlang:min(?HASH_CHUNK, Size - Offset),
+    case edl_bt_storage:read_block_zero_fill(Storage, Index, Offset, Len) of
+        {ok, Bin} ->
+            stream_hash(Storage, Index, Offset + Len, Size, crypto:hash_update(Ctx, Bin));
+        {error, _Reason} = Err ->
+            Err
     end.
 
 %%-----------------------------------------------------------------------------
@@ -174,8 +227,10 @@ handle_call({set_files, Changes}, _From, S) when is_list(Changes) ->
             {reply, {error, invalid_file_changes}, S}
     end;
 handle_call({set_limits, Limits}, _From, S) when is_map(Limits) ->
-    Down = maps:get(down, Limits, 0),
-    Up = maps:get(up, Limits, 0),
+    %% only the keys present change; an omitted limit keeps its value
+    Current = S#state.limits,
+    Down = maps:get(down, Limits, maps:get(down, Current)),
+    Up = maps:get(up, Limits, maps:get(up, Current)),
     case is_integer(Down) andalso Down >= 0 andalso is_integer(Up) andalso Up >= 0 of
         true ->
             S1 = S#state{
@@ -201,14 +256,19 @@ handle_call(pause, _From, S) ->
     end,
     S2 = S1#state{announce_timer = undefined, choke_timer = undefined},
     _ = publish_status(S2),
-    {reply, ok, S2};
-handle_call(resume, _From, #state{status = Status} = S) when Status =/= paused ->
+    {reply, ok, notify_state(S2)};
+handle_call(resume, _From, #state{status = Status} = S) when Status =/= paused, Status =/= error ->
     {reply, ok, S};
 handle_call(resume, _From, #state{checking = true} = S) ->
-    ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
+    ChokeTimer = arm_choke_timer(S),
     S1 = S#state{status = checking, choke_timer = ChokeTimer},
     _ = publish_status(S1),
-    {reply, ok, S1};
+    {reply, ok, notify_state(S1)};
+handle_call(resume, _From, #state{status = error} = S) ->
+    %% a failed check (or a crashed worker) is retried from scratch
+    cancel_timer(S#state.choke_timer),
+    S1 = notify_state(publish_status(start_check(S#state{status = paused}))),
+    {reply, ok, S1#state{choke_timer = undefined}};
 handle_call(resume, _From, S) ->
     Status = case S#state.verified >= S#state.piece_count of
         true -> seeding;
@@ -220,10 +280,10 @@ handle_call(resume, _From, S) ->
         false -> S1
     end,
     self() ! connect_seeds,
-    ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
+    ChokeTimer = arm_choke_timer(S2),
     S3 = publish_status(maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end,
                                   S2#state{choke_timer = ChokeTimer}, S2#state.peers)),
-    {reply, ok, run_choke_algorithm(S3)};
+    {reply, ok, notify_state(run_choke_algorithm(S3))};
 handle_call(_Other, _From, S) ->
     {reply, {error, bad_request}, S}.
 
@@ -241,8 +301,21 @@ handle_info(connect_seeds, S) ->
         downloading -> maybe_connect(S#state.seed_peers, S);
         _ -> S
     end};
-handle_info({hash_check_result, {Have, Verified, Bytes}}, S) ->
+handle_info({hash_check_result, {ok, {Have, Verified, Bytes}}}, S) ->
     {noreply, handle_hash_check_result(Have, Verified, Bytes, S)};
+handle_info({hash_check_result, {error, Reason}}, #state{id = Id} = S) ->
+    logger:warning("edl[~s] resume hash check failed: ~0p", [Id, Reason]),
+    demonitor_ref(S#state.check_ref),
+    S1 = S#state{checking = false, check_ref = undefined, error = {hash_check, Reason}},
+    {noreply, notify_state(publish_status(set_error_status(S1)))};
+handle_info({piece_written, Pid, Index, Result}, #state{writing = Writing} = S) ->
+    case maps:take(Index, Writing) of
+        {{Ref, Pid}, Writing2} ->
+            demonitor_ref(Ref),
+            {noreply, piece_written(Index, Result, S#state{writing = Writing2})};
+        _ ->
+            {noreply, S}
+    end;
 handle_info({announce, _Event}, #state{announce_in_flight = true} = S) ->
     {noreply, S};
 handle_info({announce, _Event}, #state{announce_urls = []} = S) ->
@@ -253,8 +326,7 @@ handle_info({announce_result, Result}, #state{announce_ref = Ref} = S) ->
     _ = demonitor_ref(Ref),
     {noreply, handle_announce_result(Result,
                                      S#state{announce_in_flight = false,
-                                            announce_ref = undefined,
-                                            announce_pid = undefined})};
+                                            announce_ref = undefined})};
 handle_info({announce_result, _Result}, S) ->
     {noreply, S#state{announce_in_flight = false}};
 handle_info(choke_tick, #state{status = paused} = S) ->
@@ -301,8 +373,8 @@ handle_info({peer_msgs, Pid, Msgs}, S) ->
     {noreply, lists:foldl(fun(Msg, Acc) -> handle_peer_msg(Pid, Msg, Acc) end, S, Msgs)};
 handle_info({peer_msg, Pid, Msg}, S) ->
     {noreply, handle_peer_msg(Pid, Msg, S)};
-handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{announce_ref = Ref} = S) ->    S1 = S#state{announce_in_flight = false, announce_ref = undefined,
-                 announce_pid = undefined},
+handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{announce_ref = Ref} = S) ->
+    S1 = S#state{announce_in_flight = false, announce_ref = undefined},
     case Reason of
         normal ->
             {noreply, S1};
@@ -314,14 +386,24 @@ handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{announce_ref = Ref} = S
             end,
             {noreply, S2}
     end;
-handle_info({'DOWN', _Ref, process, Worker, _Reason}, #state{serve_refs = Refs} = S) ->
-    case maps:take(Worker, Refs) of
-        {MonitorRef, Refs2} ->
-            _ = demonitor_ref(MonitorRef),
-            {noreply, S#state{serve_refs = Refs2,
-                              serve_inflight = erlang:max(0, S#state.serve_inflight - 1)}};
-        error ->
-            {noreply, drop_peer(Worker, S)}
+handle_info({'DOWN', Ref, process, _Worker, Reason}, #state{check_ref = Ref} = S) ->
+    %% the result message normally arrives first and clears check_ref; a
+    %% DOWN that still matches means the worker died before reporting
+    logger:warning("edl[~s] resume hash check worker crashed: ~0p", [S#state.id, Reason]),
+    S1 = S#state{checking = false, check_ref = undefined, error = {hash_check_crash, Reason}},
+    {noreply, notify_state(publish_status(set_error_status(S1)))};
+handle_info({'DOWN', Ref, process, Worker, Reason}, #state{writing = Writing} = S) ->
+    %% a piece writer that died before reporting leaves the piece missing
+    %% and re-requestable; its blocks are forgotten with the entry. Any
+    %% other DOWN belongs to a serve worker or a peer process.
+    case [I || {I, {R, _}} <- maps:to_list(Writing), R =:= Ref] of
+        [Index] ->
+            logger:warning("edl[~s] piece ~p writer crashed (~0p); will re-request",
+                           [S#state.id, Index, Reason]),
+            {noreply, S#state{writing = maps:remove(Index, Writing),
+                              contributors = maps:remove(Index, S#state.contributors)}};
+        [] ->
+            handle_serve_down(Worker, S)
     end;
 handle_info(sweep, #state{status = paused} = S) ->
     {noreply, S#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)}};
@@ -340,10 +422,21 @@ handle_info(sweep, S) ->
 handle_info(_Other, S) ->
     {noreply, S}.
 
+handle_serve_down(Worker, #state{serve_refs = Refs} = S) ->
+    case maps:take(Worker, Refs) of
+        {MonitorRef, Refs2} ->
+            _ = demonitor_ref(MonitorRef),
+            {noreply, S#state{serve_refs = Refs2,
+                              serve_inflight = erlang:max(0, S#state.serve_inflight - 1)}};
+        error ->
+            {noreply, drop_peer(Worker, S)}
+    end.
+
 handle_hash_check_result(Have, Verified, Bytes, #state{metainfo = MI} = S) ->
+    demonitor_ref(S#state.check_ref),
     Total = maps:get(total_size, MI),
     S1 = S#state{have = Have, verified = Verified, downloaded = Bytes,
-                 left = Total - Bytes, checking = false},
+                 left = Total - Bytes, checking = false, check_ref = undefined},
     Status = case S1#state.status of
         paused -> paused;
         _ -> case Verified >= S1#state.piece_count of
@@ -359,27 +452,45 @@ handle_hash_check_result(Have, Verified, Bytes, #state{metainfo = MI} = S) ->
             self() ! connect_seeds,
             S2b = maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end,
                             S2a, S2a#state.peers),
-            ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
-            run_choke_algorithm(update_interests(S2b#state{choke_timer = ChokeTimer}))
+            %% init (or resume-while-checking) already armed one chain
+            run_choke_algorithm(update_interests(S2b#state{choke_timer = arm_choke_timer(S2b)}))
     end,
-    publish_status(S3).
+    notify_state(publish_status(S3)).
 
-handle_peer_ready(Pid, Addr, #state{peers = Peers} = S) ->
-    S1 = case maps:find(Pid, Peers) of
-        {ok, Peer} ->
-            S#state{peers = maps:put(Pid, Peer#{addr => Addr}, Peers)};
-        error ->
-            Ref = erlang:monitor(process, Pid),
-            S#state{peers = maps:put(Pid, new_peer(Addr, Ref), Peers)}
-    end,
-    S2 = update_interest(Pid, S1),
-    S3 = run_choke_algorithm(S2),
-    publish_status(need_work(Pid, S3)).
+%% One choke timer chain per process: arm after cancelling any live one.
+arm_choke_timer(#state{choke_timer = Old}) ->
+    cancel_timer(Old),
+    erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick).
+
+set_error_status(S) ->
+    S#state{status = error}.
+
+handle_peer_ready(Pid, Addr, #state{peers = Peers, config = Config, status = Status} = S) ->
+    Max = maps:get(max_peers, Config, 30),
+    Known = maps:is_key(Pid, Peers),
+    %% the cap covers inbound peers too: a paused torrent holds no
+    %% connections, and beyond max_peers the socket is closed at once
+    case Known orelse (Status =/= paused andalso maps:size(Peers) < Max) of
+        false ->
+            edl_bt_peer:stop(Pid),
+            S;
+        true ->
+            S1 = case maps:find(Pid, Peers) of
+                {ok, Peer} ->
+                    S#state{peers = maps:put(Pid, Peer#{addr => Addr}, Peers)};
+                error ->
+                    Ref = erlang:monitor(process, Pid),
+                    S#state{peers = maps:put(Pid, new_peer(Addr, Ref), Peers)}
+            end,
+            S2 = update_interest(Pid, S1),
+            S3 = run_choke_algorithm(S2),
+            publish_status(need_work(Pid, S3))
+    end.
 
 new_peer(Addr, Ref) ->
     #{addr => Addr, ref => Ref, choking => true, interested => false,
       bitfield => 0, am_choking => true, am_interested => false,
-      down => 0, up => 0, last_down => 0, last_up => 0}.
+      down => 0, up => 0, last_down => 0, last_up => 0, bad => 0}.
 
 files_list(#state{metainfo = MI, priorities = Priorities}) ->
     Files = maps:get(files, MI),
@@ -496,8 +607,8 @@ do_announce(Event, #state{announce_urls = Urls, announce_idx = Idx} = S) ->
                  catch Class:Reason -> {error, {announce_crashed, {Class, Reason}}} end,
         Parent ! {announce_result, Result}
     end),
-    S#state{announce_in_flight = true, announce_idx = Idx + 1,
-           announce_ref = Ref, announce_pid = Worker}.
+    _ = Worker,
+    S#state{announce_in_flight = true, announce_idx = Idx + 1, announce_ref = Ref}.
 
 handle_announce_result({ok, _Resp}, #state{status = paused} = S) ->
     publish_status(S#state{announce_error = undefined});
@@ -621,7 +732,10 @@ start_peer(Addr, #state{metainfo = MI, peer_id = PeerId, have = Have, status = S
         addr => Addr,
         info_hash => maps:get(info_hash, MI),
         peer_id => PeerId,
-        reserved => <<0:40, 16#10:8, 0:8, 16#04:8>>,
+        %% advertise only what is implemented: LTEP (BEP-10), FAST (BEP-6)
+        %% and DHT (BEP-5) are decoded but not answered, so their reserved
+        %% bits stay clear until M7 wires them (the inbound listener agrees)
+        reserved => <<0:64>>,
         piece_count => maps:get(piece_count, MI),
         have => Have,
         need_pieces => Status =/= seeding
@@ -782,7 +896,13 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
                                     S0 = update_peer(Pid,
                                                      fun(P) -> P#{down => maps:get(down, P) + byte_size(Data)} end,
                                                      S),
-                                    S1 = S0#state{active = maps:put(Index, {Blocks, Requested}, Active)},
+                                    %% remember who supplied each block so a
+                                    %% piece that fails verification can be
+                                    %% charged to the peers that sent it
+                                    S0a = S0#state{contributors =
+                                                   maps:update_with(Index, fun(C) -> maps:put(Begin, Pid, C) end,
+                                                                    #{Begin => Pid}, S0#state.contributors)},
+                                    S1 = S0a#state{active = maps:put(Index, {Blocks, Requested}, Active)},
                                     BlockCount = edl_bt_piece:block_count(PieceSize),
                                     case maps:size(Blocks) of
                                         N when N =:= BlockCount ->
@@ -800,49 +920,108 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
             end
     end.
 
+%% All blocks are in: verification (SHA-1 over the whole piece) and the
+%% disk write run in a monitored worker so the coordinator keeps serving
+%% its peers; the piece stays out of rotation (in `writing`) until the
+%% result arrives.
 finish_piece(Index, Blocks, #state{hashes = Hashes} = S) ->
     PieceSize = edl_bt_metainfo:piece_size(S#state.metainfo, Index),
-    Data = assemble(Blocks),
-    Valid = byte_size(Data) =:= PieceSize
-        andalso edl_bt_piece:verify(Data, maps:get(Index, Hashes)),
-    case Valid of
-        ok ->
-            case edl_bt_storage:write_piece(S#state.storage, Index, Data) of
-                {ok, Storage2} ->
-                    S1 = S#state{
-                        storage = Storage2,
-                        have = edl_bt_piece:set(S#state.have, Index),
-                        active = maps:remove(Index, S#state.active),
-                        verified = S#state.verified + 1,
-                        downloaded = S#state.downloaded + PieceSize,
-                        left = S#state.left - PieceSize
-                    },
-                    broadcast({have, Index}, S1),
-                    edl_events:notify(#{<<"type">> => <<"piece_completed">>,
-                                       <<"id">> => S1#state.id,
-                                       <<"piece">> => Index}),
-                    S2 = case S1#state.verified >= S1#state.piece_count of
-                        true -> complete(S1);
-                        false -> S1
-                    end,
-                    publish_status(run_choke_algorithm(update_interests(S2)));
-                {error, Reason} ->
-                    logger:warning("edl[~s] cannot write piece ~p: ~0p; will re-request",
-                                   [S#state.id, Index, Reason]),
-                    S#state{active = maps:remove(Index, S#state.active)}
-            end;
-        _ ->
-            logger:warning("edl[~s] piece ~p failed verification; will re-request", [S#state.id, Index]),
-            S#state{active = maps:remove(Index, S#state.active)}
+    Hash = maps:get(Index, Hashes),
+    Parent = self(),
+    %% the writer must not touch fds cached by this process (raw fds are
+    %% owner-checked); it opens and closes its own through an fd-less view
+    View = (S#state.storage)#{fds => #{}, fd_order => []},
+    {Worker, Ref} = erlang:spawn_monitor(fun() ->
+        Data = assemble(Blocks),
+        Result = case byte_size(Data) =:= PieceSize andalso edl_bt_piece:verify(Data, Hash) of
+            ok ->
+                case edl_bt_storage:write_piece(View, Index, Data) of
+                    {ok, View2} -> _ = edl_bt_storage:close(View2), ok;
+                    {error, Reason} -> {error, {write, Reason}}
+                end;
+            _ ->
+                {error, hash_mismatch}
+        end,
+        Parent ! {piece_written, self(), Index, Result}
+    end),
+    S#state{active = maps:remove(Index, S#state.active),
+            writing = maps:put(Index, {Ref, Worker}, S#state.writing)}.
+
+piece_written(Index, ok, #state{metainfo = MI} = S) ->
+    PieceSize = edl_bt_metainfo:piece_size(MI, Index),
+    S1 = S#state{
+        have = edl_bt_piece:set(S#state.have, Index),
+        verified = S#state.verified + 1,
+        downloaded = S#state.downloaded + PieceSize,
+        left = S#state.left - PieceSize,
+        contributors = maps:remove(Index, S#state.contributors),
+        failed = maps:remove(Index, S#state.failed)
+    },
+    broadcast({have, Index}, S1),
+    edl_events:notify(#{<<"type">> => <<"piece_completed">>,
+                       <<"id">> => S1#state.id,
+                       <<"piece">> => Index}),
+    S2 = case S1#state.verified >= S1#state.piece_count of
+        true -> complete(S1);
+        false -> S1
+    end,
+    publish_status(run_choke_algorithm(update_interests(S2)));
+piece_written(Index, {error, hash_mismatch}, #state{id = Id} = S) ->
+    logger:warning("edl[~s] piece ~p failed verification; will re-request", [Id, Index]),
+    S1 = charge_bad_peers(Index, S),
+    Now = now_ms(),
+    Failures = case maps:find(Index, S1#state.failed) of
+        {ok, {N, _}} -> N + 1;
+        error -> 1
+    end,
+    S1#state{contributors = maps:remove(Index, S1#state.contributors),
+             failed = maps:put(Index, {Failures, Now}, S1#state.failed)};
+piece_written(Index, {error, {write, Reason}}, #state{id = Id} = S) ->
+    logger:warning("edl[~s] cannot write piece ~p: ~0p; will re-request", [Id, Index, Reason]),
+    S#state{contributors = maps:remove(Index, S#state.contributors)}.
+
+%% Peers that supplied blocks of a corrupt piece are counted; a peer that
+%% keeps sending bad data is dropped instead of being asked again.
+charge_bad_peers(Index, #state{contributors = Contributors, peers = Peers} = S) ->
+    Suppliers = maps:values(maps:get(Index, Contributors, #{})),
+    Peers2 = maps:fold(fun(Pid, _Peer, Acc) ->
+                               case lists:member(Pid, Suppliers) of
+                                   true -> maps:update_with(Pid, fun(P) -> P#{bad := maps:get(bad, P, 0) + 1} end, Acc);
+                                   false -> Acc
+                               end
+                       end, Peers, Peers),
+    lists:foldl(fun(Pid, Acc) ->
+                        case maps:is_key(Pid, Acc#state.peers)
+                             andalso maps:get(bad, maps:get(Pid, Acc#state.peers)) >= ?MAX_BAD_PIECES of
+                            true ->
+                                logger:warning("edl[~s] dropping peer ~p: sent ~p corrupt pieces",
+                                               [Acc#state.id, Pid, ?MAX_BAD_PIECES]),
+                                drop_peer(Pid, Acc);
+                            false ->
+                                Acc
+                        end
+                end, S#state{peers = Peers2}, Suppliers).
+
+%% A piece that failed verification is not re-opened at once: with the
+%% failed piece out of `active`, need_work would otherwise re-request it
+%% from the same peers in a tight loop.
+recently_failed(#state{failed = Failed}, Index, Now) ->
+    case maps:find(Index, Failed) of
+        {ok, {Failures, Last}} ->
+            Backoff = erlang:min(60000, 1000 bsl erlang:min(Failures - 1, 6)),
+            Now - Last < Backoff;
+        error ->
+            false
     end.
 
 complete(#state{peers = _Peers} = S) ->
     S1 = S#state{status = seeding},
     ok = fire_announce(S1, completed),
-    edl_events:notify(#{<<"type">> => <<"torrent_completed">>,
+    edl_events:notify(#{<<"type">> => <<"download_completed">>,
                        <<"id">> => S1#state.id,
+                       <<"protocol">> => <<"bittorrent">>,
                        <<"info_hash">> => edl_hex:encode(S1#state.info_hash)}),
-    edl_events:notify(state_event(S1)),
+    notify_state(S1),
     run_choke_algorithm(update_interests(S1)).
 
 %%-----------------------------------------------------------------------------
@@ -857,13 +1036,15 @@ need_work(Pid, #state{status = downloading} = S) ->
                 true ->
                     S;
                 false ->
-                    Bytes = ?BLOCK_SIZE * (?MAX_OUTSTANDING - Outstanding),
-                    {Allowed, S0} = allow_down(S, Bytes),
-                    case Allowed of
-                        false ->
+                    %% the limiter is asked per block: a single ask larger than
+                    %% the bucket's capacity (Rate * 4) could never be granted,
+                    %% which froze every limit below 128 KiB/s
+                    {Granted, S0} = allow_blocks(S, ?MAX_OUTSTANDING - Outstanding),
+                    case Granted of
+                        0 ->
                             S0;
-                        true ->
-                            {Blocks, S1} = pick_blocks(Pid, ?MAX_OUTSTANDING - Outstanding, S0),
+                        N ->
+                            {Blocks, S1} = pick_blocks(Pid, N, S0),
                             case Blocks of
                                 [] -> S1;
                                 _ ->
@@ -960,13 +1141,15 @@ mark_requested(Index, Blocks, Pid, Now, Active) ->
     maps:put(Index, {BlocksMap, Requested2}, Active).
 
 open_new_pieces(Pid, Want, Active, PeerHave, Now,
-                #state{have = Have, piece_count = Count} = S, Endgame) ->
+                #state{have = Have, piece_count = Count, writing = Writing} = S, Endgame) ->
     Candidates = [{Index, availability(S, Index)}
                   || Index <- lists:seq(0, Count - 1),
                      not edl_bt_piece:get(Have, Index),
                      edl_bt_piece:get(PeerHave, Index),
                      piece_selected(S, Index),
-                     not maps:is_key(Index, Active)],
+                     not maps:is_key(Index, Active),
+                     not maps:is_key(Index, Writing),
+                     not recently_failed(S, Index, Now)],
     Sorted = lists:keysort(2, Candidates),
     lists:foldl(
         fun({Index, _Availability}, {Taken, Acc}) when length(Taken) < Want ->
@@ -992,10 +1175,10 @@ availability(#state{peers = Peers}, Index) ->
         end, 0, Peers).
 
 remaining_blocks(#state{have = Have, piece_count = Count, active = Active,
-                        metainfo = MI}) ->
+                        writing = Writing, metainfo = MI}) ->
     lists:foldl(
         fun(Index, Acc) ->
-            case edl_bt_piece:get(Have, Index) of
+            case edl_bt_piece:get(Have, Index) orelse maps:is_key(Index, Writing) of
                 true ->
                     Acc;
                 false ->
@@ -1033,7 +1216,10 @@ serve(Pid, Index, Begin, Length, #state{have = Have, piece_count = Count, status
                     S1;
                 true ->
                     Parent = self(),
-                    Storage = S1#state.storage,
+                    %% raw fds are owner-checked since OTP 25: the worker
+                    %% must open its own descriptor instead of reusing the
+                    %% torrent's cached one
+                    Storage = (S1#state.storage)#{fds => #{}, fd_order => []},
                     {Worker, MonitorRef} = erlang:spawn_monitor(fun() ->
                         Result = edl_bt_storage:read_block(Storage, Index, Begin, Length),
                         Parent ! {serve_result, self(), Pid, Index, Begin, Length, Result}
@@ -1048,6 +1234,18 @@ serve(Pid, Index, Begin, Length, #state{have = Have, piece_count = Count, status
 allow_down(S, Bytes) ->
     {Allowed, Limiter} = edl_rate_limit:allow(S#state.down_limiter, Bytes, now_ms()),
     {Allowed, S#state{down_limiter = Limiter}}.
+
+%% Grant up to N block-sized asks, stopping at the first refusal.
+allow_blocks(S, 0) ->
+    {0, S};
+allow_blocks(S, N) ->
+    case allow_down(S, ?BLOCK_SIZE) of
+        {true, S1} ->
+            {Granted, S2} = allow_blocks(S1, N - 1),
+            {Granted + 1, S2};
+        {false, S1} ->
+            {0, S1}
+    end.
 
 allow_up(S, Bytes) ->
     {Allowed, Limiter} = edl_rate_limit:allow(S#state.up_limiter, Bytes, now_ms()),
@@ -1084,13 +1282,20 @@ state_event(#state{id = Id, info_hash = IH, status = Status}) ->
     #{
         <<"type">> => <<"state_changed">>,
         <<"id">> => Id,
+        <<"protocol">> => <<"bittorrent">>,
         <<"info_hash">> => edl_hex:encode(IH),
         <<"state">> => atom_to_binary(Status)
     }.
 
+%% Every status transition reaches the event bus, not only completion.
+notify_state(S) ->
+    edl_events:notify(state_event(S)),
+    S.
+
 status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
                   verified = Verified, piece_count = Count, downloaded = D,
-                  uploaded = U, left = Left, peers = Peers,
+                  uploaded = U, left = Left, peers = Peers, error = Error,
+                  limits = Limits,
                   announce_error = AnnounceError, interval = Interval}) ->
     #{
         id => Id,
@@ -1107,6 +1312,9 @@ status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
         left => Left,
         total_size => maps:get(total_size, MI),
         peers => maps:size(Peers),
+        download_limit => maps:get(down, Limits),
+        upload_limit => maps:get(up, Limits),
+        error => Error,
         announce_interval => Interval,
         announce_error => AnnounceError
     }.

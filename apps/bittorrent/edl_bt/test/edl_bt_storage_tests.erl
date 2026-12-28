@@ -56,7 +56,10 @@ multi_file(Dir) ->
                                <<"path">> => [<<"sub">>, <<"b.bin">>]}]},
     {ok, MI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info})),
     {ok, S1} = edl_bt_storage:new(MI, Dir),
-    %% layout creation makes the empty files exist up front
+    %% new/2 is pure; the layout (empty files) is created on demand by the
+    %% hash-check worker through create_layout/1
+    ?assertEqual({error, enoent}, file:read_file(filename:join([Dir, <<"pack">>, <<"a.bin">>]))),
+    ok = edl_bt_storage:create_layout(S1),
     {ok, <<>>} = file:read_file(filename:join([Dir, <<"pack">>, <<"a.bin">>])),
     {ok, <<>>} = file:read_file(filename:join([Dir, <<"pack">>, <<"sub">>, <<"b.bin">>])),
     {ok, S2} = edl_bt_storage:write_piece(S1, 0, P0),
@@ -97,7 +100,63 @@ invalid_name_rejected_test() ->
     try
         MI = #{name => <<"../evil">>, files => []},
         ?assertEqual({error, {invalid_name, <<"../evil">>}},
-                     edl_bt_storage:new(MI, Dir))
+                     edl_bt_storage:new(MI, Dir)),
+        %% every per-file component is re-checked, not only the torrent name
+        MI2 = #{name => <<"ok">>, files => [{[<<"..">>, <<"evil">>], 1, 0}]},
+        ?assertEqual({error, {invalid_name, <<"ok">>}},
+                     edl_bt_storage:new(MI2, Dir)),
+        MI3 = #{name => <<"ok">>, files => [{[<<"NUL">>], 1, 0}]},
+        ?assertEqual({error, {invalid_name, <<"ok">>}},
+                     edl_bt_storage:new(MI3, Dir))
+    after
+        edl_bt_test_support:rm_rf(Dir)
+    end.
+
+%% Serving reads never return zero-filled data for an unreadable file; the
+%% hash-check read flavour does (missing data just fails the hash).
+unreadable_file_test() ->
+    Dir = edl_bt_test_support:mk_tmp_dir(),
+    try
+        Info = #{<<"name">> => <<"g.bin">>, <<"piece length">> => 1024,
+                 <<"pieces">> => crypto:hash(sha, binary:copy(<<7>>, 1024)),
+                 <<"length">> => 1024},
+        {ok, MI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info})),
+        {ok, S} = edl_bt_storage:new(MI, Dir),
+        ok = edl_bt_storage:create_layout(S),
+        {ok, S1} = edl_bt_storage:write_piece(S, 0, binary:copy(<<7>>, 1024)),
+        ?assertEqual({ok, binary:copy(<<7>>, 16)}, edl_bt_storage:read_block(S1, 0, 0, 16)),
+        ok = edl_bt_storage:close(S1),
+        %% a missing file is an error when serving, zeros for the hash check
+        ok = file:delete(filename:join(Dir, <<"g.bin">>)),
+        {ok, Fresh} = edl_bt_storage:new(MI, Dir),
+        ?assertMatch({error, _}, edl_bt_storage:read_block(Fresh, 0, 0, 16)),
+        ?assertEqual({ok, binary:copy(<<0>>, 16)}, edl_bt_storage:read_block_zero_fill(Fresh, 0, 0, 16)),
+        ok = edl_bt_storage:close(Fresh)
+    after
+        edl_bt_test_support:rm_rf(Dir)
+    end.
+
+%% A worker cannot use descriptors cached by the owning process (raw fds
+%% are owner-checked): an fd-less view opens its own descriptor instead.
+worker_view_opens_its_own_fd_test() ->
+    Dir = edl_bt_test_support:mk_tmp_dir(),
+    try
+        Info = #{<<"name">> => <<"w.bin">>, <<"piece length">> => 1024,
+                 <<"pieces">> => crypto:hash(sha, binary:copy(<<9>>, 1024)),
+                 <<"length">> => 1024},
+        {ok, MI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info})),
+        {ok, S} = edl_bt_storage:new(MI, Dir),
+        ok = edl_bt_storage:create_layout(S),
+        {ok, S1} = edl_bt_storage:write_piece(S, 0, binary:copy(<<9>>, 1024)),
+        ?assert(maps:size(maps:get(fds, S1)) > 0),
+        View = S1#{fds => #{}, fd_order => []},
+        Parent = self(),
+        Worker = spawn(fun() -> Parent ! {worker, edl_bt_storage:read_block(View, 0, 0, 16)} end),
+        receive
+            {worker, Result} -> ?assertEqual({ok, binary:copy(<<9>>, 16)}, Result)
+        after 2000 -> exit(Worker, kill), ?assert(false)
+        end,
+        ok = edl_bt_storage:close(S1)
     after
         edl_bt_test_support:rm_rf(Dir)
     end.

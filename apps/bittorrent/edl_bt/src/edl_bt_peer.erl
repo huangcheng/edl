@@ -264,7 +264,10 @@ set_buf(<<>>, S) ->
 set_buf(Bin, S) ->
     S#{buf := [Bin], buf_size := byte_size(Bin)}.
 
-frame_len([C | _], _Size) when byte_size(C) >= 4 ->
+%% The buffer is newest-first, so only a single-chunk buffer carries the
+%% length prefix at its head; with several chunks queued the oldest bytes
+%% (the start of the next frame) are at the tail and must be gathered.
+frame_len([C], _Size) when byte_size(C) >= 4 ->
     <<Len:32, _/binary>> = C,
     {ok, Len};
 frame_len(Chunks, Size) when Size >= 4 ->
