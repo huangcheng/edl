@@ -7,7 +7,7 @@
 engine_test_() ->
     {setup,
      fun() ->
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          edl_bt_test_lib:mk_tmp_dir()
      end,
      fun(Dir) ->
@@ -58,7 +58,7 @@ download_and_resume(Dir) ->
 pause_resume_test_() ->
     {setup,
      fun() ->
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          edl_bt_test_lib:mk_tmp_dir()
      end,
      fun(Dir) ->
@@ -92,7 +92,7 @@ pause_and_resume(Dir) ->
 malformed_add_test_() ->
     {setup,
      fun() ->
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          edl_bt_test_lib:mk_tmp_dir()
      end,
      fun(Dir) ->
@@ -120,7 +120,7 @@ malformed_add(Dir) ->
 session_restart_test_() ->
     {setup,
      fun() ->
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          edl_bt_test_lib:mk_tmp_dir()
      end,
      fun(Dir) ->
@@ -150,7 +150,7 @@ listener_test_() ->
     {setup,
      fun() ->
          application:set_env(edl_engine, listen_port, 0),
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          edl_bt_test_lib:mk_tmp_dir()
      end,
      fun(Dir) ->
@@ -200,7 +200,7 @@ behaviour_test_() ->
          application:set_env(edl_engine, listen_port, 0),
          application:set_env(edl_engine, max_download_rate, 64),
          application:set_env(edl_engine, max_peers_per_torrent, 2),
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          edl_bt_test_lib:mk_tmp_dir()
      end,
      fun(Dir) ->
@@ -224,7 +224,7 @@ magnet_test_() ->
          StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
          application:set_env(edl_engine, listen_port, 0),
          application:set_env(edl_engine, state_dir, StateDir),
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          {StateDir, edl_bt_test_lib:mk_tmp_dir()}
      end,
      fun({StateDir, Dir}) ->
@@ -271,6 +271,88 @@ magnet_download(Dir) ->
         ok = edl_engine:remove(Id)
     after
         edl_bt_test_peer:stop(Seeder)
+    end.
+
+%% Trackerless magnet (M7): no tracker, no seed peer option. Three DHT
+%% nodes on loopback — the engine's own plus two more — carry the seeder's
+%% address: one announces it for the test peer (which has no DHT), the
+%% other holds it, and the torrent's get_peers lookup through the engine's
+%% node finds it.
+dht_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         ok = edl_bt_test_lib:start_engine(),
+         {ok, Node} = dht_node(#{}),
+         {StateDir, edl_bt_test_lib:mk_tmp_dir(), Node}
+     end,
+     fun({StateDir, Dir, Node}) ->
+         gen_server:stop(Node),
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({_StateDir, Dir, Node}) ->
+         [{"trackerless magnet through a loopback DHT",
+           {timeout, 90, fun() -> dht_download(Dir, Node) end}}]
+     end}.
+
+%% The engine's node, started by hand (the fixtures disable the supervised
+%% one) on an ephemeral port with no bootstrap routers; Opts name it.
+dht_node(Opts) ->
+    Dir = edl_bt_test_lib:mk_tmp_dir(),
+    edl_bt_dht_node:start_link(Opts#{port => 0, bootstrap => maps:get(bootstrap, Opts, []),
+                                     state_dir => Dir, tx_timeout => 200, lookup_timeout => 3000}).
+
+dht_download(Dir, Node) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    InfoHash = maps:get(info_hash, MI),
+    {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
+                                          #{info_raw => maps:get(info_raw, MI)}),
+    try
+        NodePort = maps:get(port, edl_bt_dht_node:status(Node)),
+        {ok, Holder} = dht_node(#{name => edl_test_dht_holder, bootstrap => [{{127, 0, 0, 1}, NodePort}]}),
+        {ok, Announcer} = dht_node(#{name => edl_test_dht_announcer, bootstrap => [{{127, 0, 0, 1}, NodePort}]}),
+        try
+            %% the announcer learns the holder through the engine's node,
+            %% then announces the seeder's address to both of them
+            ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Announcer)) >= 2 end, 100),
+            {_, SeederPort} = edl_bt_test_peer:addr(Seeder),
+            ok = edl_bt_dht_node:announce(Announcer, InfoHash, SeederPort, self()),
+            receive
+                {dht_peers, InfoHash, _} -> ok
+            after 5000 ->
+                ?assert(false)
+            end,
+            ok = wait_until(fun() -> maps:get(InfoHash, maps:get(announced, edl_bt_dht_node:status(Holder)), 0) =:= 1 end, 100),
+            Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
+            {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir}),
+            ok = wait_for_state(Id, seeding, 600),
+            ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
+            {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
+            ok = edl_engine:remove(Id)
+        after
+            gen_server:stop(Holder),
+            gen_server:stop(Announcer)
+        end
+    after
+        edl_bt_test_peer:stop(Seeder)
+    end.
+
+wait_until(_Fun, 0) ->
+    erlang:error(timeout_waiting_for_dht);
+wait_until(Fun, Tries) ->
+    case Fun() of
+        true -> ok;
+        false ->
+            timer:sleep(50),
+            wait_until(Fun, Tries - 1)
     end.
 
 
@@ -388,7 +470,7 @@ allowed_dirs_test_() ->
          ok = filelib:ensure_dir(filename:join(Root, <<"x">>)),
          application:set_env(edl_engine, allowed_dirs, [Root]),
          application:set_env(edl_engine, listen_port, 0),
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          {Dir, Root}
      end,
      fun({Dir, _Root}) ->
@@ -423,7 +505,7 @@ url_downloads_test_() ->
          Dir = edl_bt_test_lib:mk_tmp_dir(),
          application:set_env(edl_engine, state_dir, filename:join(Dir, <<"state">>)),
          application:set_env(edl_engine, listen_port, 0),
-         {ok, _} = application:ensure_all_started(edl_engine),
+         ok = edl_bt_test_lib:start_engine(),
          Dir
      end,
      fun(Dir) ->

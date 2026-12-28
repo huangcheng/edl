@@ -1,7 +1,15 @@
 %% Shared helpers for engine tests.
 -module(edl_bt_test_lib).
 -include_lib("kernel/include/file.hrl").
--export([mk_tmp_dir/0, rm_rf/1, make_torrent/2]).
+-export([mk_tmp_dir/0, rm_rf/1, make_torrent/2, start_engine/0]).
+
+%% Start the engine the way tests need it: with the DHT node disabled so
+%% nothing bootstraps into the public network (the DHT test starts its own
+%% nodes on loopback).
+start_engine() ->
+    application:set_env(edl_dht, enabled, false),
+    {ok, _} = application:ensure_all_started(edl_engine),
+    ok.
 
 %% Fresh binary path in the system temp dir.
 mk_tmp_dir() ->

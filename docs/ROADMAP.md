@@ -501,11 +501,15 @@ M8 lands).
 
 **DHT status (2026-12-29):** codec, table, IDs and the node process have
 landed with loopback tests (`edl_bt_dht_node_tests`: three-node bootstrap,
-announce with tokens, token enforcement, full-bucket ping). Still open:
-starting the node from `edl_engine_sup` behind `edl_dht.enabled` /
-`edl_dht.port` / `edl_dht.external_ip`, torrent integration (above), the
-BEP-5 `ip` field to learn the external address, and the handshake DHT bit
-with `dht_port` feeding `edl_bt_dht_node:add_node/2`.
+announce with tokens, token enforcement, full-bucket ping). The node is
+started by `edl_engine_sup` behind `edl_dht.enabled` / `edl_dht.port` /
+`edl_dht.bootstrap` / `edl_dht.external_ip` (`EDL_DHT_*`); torrents look
+peers up and announce through it (never when private, BEP-27), answer
+get_peers with their connected peers, set the DHT handshake bit and feed
+`dht_port` to the node; a trackerless magnet download through a loopback
+DHT passes (`edl_engine_tests:dht_test_`). Still open: reading the BEP-5
+`ip` field to learn the external address (today it must be configured for
+a BEP-42-compliant ID).
 
 ### Acceptance
 
@@ -515,15 +519,15 @@ with `dht_port` feeding `edl_bt_dht_node:add_node/2`.
       BEP-42 IDs (`edl_bt_dht_id_tests`). [ ] PEX messages.
 - [x] Loopback DHT cluster (3 nodes): bootstrap, get_peers finds the
       announcing peer, announce_peer token enforced, full-bucket ping and
-      replacement, ID persistence (`edl_bt_dht_node_tests`). [ ] Started
-      by the engine; DHT peers reaching a torrent.
+      replacement, ID persistence (`edl_bt_dht_node_tests`).
+- [x] Trackerless magnet download through loopback DHT + test peer
+      (`edl_engine_tests:dht_test_`).
 - [x] In-test peer serving metadata: magnet → verified metadata →
       download completes; cache reused after remove + re-add
       (`edl_engine_tests:magnet_test_`, API `review_followups/1`).
       [ ] Hash-mismatch rejection test (peers that serve wrong metadata).
 - [ ] PEX added/dropped exchange; private torrent sends no PEX and makes
       no DHT queries.
-- [ ] Trackerless magnet download through loopback DHT + test peer.
 - [x] Magnet add via API (`{"magnet": ...}` or `"url": "magnet:..."`),
       `metadata` state with metadata progress fields. [ ] SSE transition
       assertions for metadata → checking → downloading.

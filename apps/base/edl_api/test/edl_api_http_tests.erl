@@ -13,6 +13,7 @@ api_test_() ->
          %% resume metadata never lands in the working directory
          application:set_env(edl_engine, state_dir, filename:join(Dir, <<"state">>)),
          {ok, _} = application:ensure_all_started(inets),
+         application:set_env(edl_dht, enabled, false),
          {ok, _} = application:ensure_all_started(edl_api),
          {Dir, edl_api_http:port()}
      end,
@@ -469,6 +470,7 @@ status_codes(Port) ->
     {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(BadId)).
 
 engine_unavailable(Port) ->
+    application:set_env(edl_dht, enabled, false),
     {ok, _} = application:ensure_all_started(edl_engine),
     Session = whereis(edl_engine_session),
     true = is_pid(Session),

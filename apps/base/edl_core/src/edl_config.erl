@@ -17,6 +17,10 @@ apply() ->
         {edl_engine, remember_last_dir, "EDL_REMEMBER_LAST_DIR", fun to_bool/1},
         {edl_engine, state_dir, "EDL_STATE_DIR", fun to_bin/1},
         {edl_engine, http_connections, "EDL_HTTP_CONNECTIONS", fun to_int/1},
+        {edl_dht, enabled, "EDL_DHT_ENABLED", fun to_bool/1},
+        {edl_dht, port, "EDL_DHT_PORT", fun to_int/1},
+        {edl_dht, external_ip, "EDL_DHT_EXTERNAL_IP", fun to_ip/1},
+        {edl_dht, bootstrap, "EDL_DHT_BOOTSTRAP", fun to_bootstrap/1},
         {edl_api, ip, "EDL_API_IP", fun to_ip/1},
         {edl_api, port, "EDL_API_PORT", fun to_int/1},
         {edl_api, auth_token, "EDL_API_TOKEN", fun to_bin/1},
@@ -75,3 +79,12 @@ to_ip(V) ->
 
 to_bin_list(V) ->
     [unicode:characters_to_binary(P) || P <- string:split(V, ",", all), P =/= ""].
+
+%% Bootstrap routers as host:port pairs, comma-separated (the routers are
+%% hostnames; an IP literal also works).
+to_bootstrap(V) ->
+    [begin
+         [Host, Port] = string:split(Entry, ":", all),
+         {unicode:characters_to_binary(Host), binary_to_integer(unicode:characters_to_binary(Port))}
+     end
+     || Entry <- string:split(V, ",", all), Entry =/= ""].

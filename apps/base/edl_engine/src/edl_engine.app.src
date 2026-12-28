@@ -4,7 +4,7 @@
     {registered, [edl_engine_session]},
     {mod, {edl_engine_app, []}},
     {applications, [kernel, stdlib, crypto, inets, edl_core, edl_bt_core,
-                     edl_bt, edl_http, edl_ftp]},
+                     edl_bt, edl_bt_dht, edl_http, edl_ftp]},
     {env, []},
     {modules, []},
     {links, []}

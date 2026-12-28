@@ -38,7 +38,6 @@ apps/
 │   │                  wire codec, piece math, HTTP+UDP tracker codecs
 │   ├── edl_bt/        behavior: torrent + peer processes, announcer, storage
 │   └── edl_bt_dht/    BEP-5 Kademlia + BEP-42: KRPC codec, routing table, node
-│                      process (not yet started by the session, M7)
 ├── http/          edl_http/   HTTP/HTTPS downloads: ranged segmented transfers
 ├── ftp/           edl_ftp/    FTP downloads: EPSV/PASV with REST resume
 └── ed2k/          edl_ed2k/   eDonkey2000 handler (placeholder, M8)
@@ -50,6 +49,7 @@ Process model:
 edl_engine_sup
 ├── edl_events            pubsub feeding the API's SSE stream
 ├── edl_engine_session    download registry, engine config, peer id
+├── edl_bt_dht_node       BEP-5 DHT node (UDP socket, routing table, lookups); edl_dht.enabled
 └── edl_engine_torrent_sup
     └── edl_bt_torrent (×N)  announce loop · piece state · request scheduling
         └── edl_bt_peer (×M)  socket owner, wire codec; monitored, unlinked
@@ -132,6 +132,10 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_engine.allowed_dirs` | `[]` | directories `download_dir` and the API `dir` option may write to (paths are normalised, so `..` cannot escape); empty = unrestricted |
 | `edl_engine.max_download_rate` | `0` | global download limit in KiB/s (0 = unlimited); applies to downloads added after a change |
 | `edl_engine.max_upload_rate` | `0` | global upload limit in KiB/s (0 = unlimited; BitTorrent); applies to downloads added after a change |
+| `edl_dht.enabled` | `true` | run a BitTorrent DHT node (BEP-5/42): trackerless peer discovery for non-private torrents |
+| `edl_dht.port` | `edl_engine.listen_port` | UDP port of the DHT node (0 = ephemeral; falls back to an ephemeral port when busy) |
+| `edl_dht.bootstrap` | `router.bittorrent.com:6881`, `router.utorrent.com:6881`, `dht.transmissionbt.com:6881` | routers contacted when the routing table is thin |
+| `edl_dht.external_ip` | unset | the node's public IPv4 address: the node ID is generated per BEP-42 for it (persisted under `state_dir`); unset means a random ID, which strict public nodes may ignore |
 | `edl_api.ip` | `{127,0,0,1}` | API bind address |
 | `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
 | `edl_api.max_body` | `20000000` | maximum request body bytes; larger uploads get 413 |
@@ -145,6 +149,8 @@ Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
 `EDL_LISTEN_PORT`, `EDL_MAX_PEERS_PER_TORRENT`, `EDL_UPLOAD_SLOTS`,
 `EDL_ALLOWED_DIRS`, `EDL_MAX_DOWNLOAD_RATE`, `EDL_MAX_UPLOAD_RATE`,
 `EDL_REMEMBER_LAST_DIR`, `EDL_STATE_DIR`, `EDL_HTTP_CONNECTIONS`,
+`EDL_DHT_ENABLED`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
+`EDL_DHT_BOOTSTRAP` (comma-separated `host:port`),
 `EDL_API_IP`, `EDL_API_PORT`, `EDL_API_TOKEN`,
 `EDL_API_CORS_ORIGINS`, `EDL_API_MAX_BODY`, `EDL_LOG_DIR`, `EDL_LOG_LEVEL`.
 See [docs/operations.md](docs/operations.md) for service installation and
@@ -213,8 +219,8 @@ The metadata is fetched from peers over the extension protocol (BEP-10 /
 BEP-9 ut_metadata), verified against the info hash, cached in the state
 directory and then downloaded like any torrent. Until it arrives the
 download is in state `metadata` with `metadata_have` / `metadata_pieces`
-progress; peers come from the magnet's `tr` trackers, `x.pe` addresses
-and the `peers` option. DHT discovery (BEP-5) is the next step.
+progress; peers come from the magnet's `tr` trackers, `x.pe` addresses,
+the DHT (BEP-5, when `edl_dht.enabled`) and the `peers` option.
 
 `id` is the lowercase hex info_hash for BitTorrent, or the SHA-1 hex of the
 canonical URL (scheme/host lower-cased, default port and fragment dropped)
@@ -246,7 +252,7 @@ curl -N http://127.0.0.1:37878/api/events
 | BEP-15 UDP tracker protocol | ✅ |
 | BEP-20 peer ID conventions (`-ED0001-…`) | ✅ |
 | Magnet URI parsing (v1 xt) | ✅ |
-| BEP-5 / BEP-42 DHT + security | ⬜ M7 (next) |
+| BEP-5 / BEP-42 DHT + security | ✅ trackerless peer discovery; node ID needs `edl_dht.external_ip` to be accepted by strict public nodes |
 | BEP-10 extension protocol · BEP-9 ut_metadata | ✅ magnet-only downloads from tracker/seed peers |
 | BEP-11 PEX | ⬜ M7 |
 | BEP-6 fast extension · BEP-52 BitTorrent v2 | ⬜ M9 |
@@ -260,8 +266,10 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 ## Current limitations (honest list)
 
-- **No DHT / PEX yet** (M7): a magnet download needs trackers in the
-  link or explicit seed peers to find someone who has the metadata.
+- **No PEX yet** (M7). The DHT node runs by default but its node ID is
+  random until `edl_dht.external_ip` names the node's public address
+  (BEP-42), so strict public nodes may ignore it until then; the DHT
+  `ip` field for learning that address is not read yet.
   Fast-extension codecs are present but not wired into transfers.
 - **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
   layers are not implemented yet (M8).

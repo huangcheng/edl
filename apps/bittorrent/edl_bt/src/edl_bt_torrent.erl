@@ -27,6 +27,7 @@
 -define(MAX_SERVE_BLOCK, 16384).
 -define(MAX_SERVE_INFLIGHT, 64).
 -define(PEER_TRIED_TTL, 300000).
+-define(DHT_INTERVAL, 15 * 60 * 1000).   %% BEP-5: announce about every 15 minutes
 -define(BLOCK_SIZE, 16384).
 -define(HASH_CHUNK, 1048576).   %% bytes read per step when hash-checking a piece
 -define(CHOKE_INTERVAL, 10000).
@@ -54,6 +55,10 @@
     announce_key :: pos_integer(),
     announce_error = undefined :: term(),
     interval = 1800 :: pos_integer(),
+    %% BEP-5 lookups/announces through edl_bt_dht_node: needs the node, the
+    %% announce option and a non-private torrent (BEP-27)
+    dht = false :: boolean(),
+    dht_timer :: reference() | undefined,
     storage :: map(),
     hashes :: #{non_neg_integer() => binary()},
     piece_count :: non_neg_integer(),
@@ -128,7 +133,8 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         announce_enabled = Announce,
         announce_key = rand:uniform(16#7FFFFFFF),
         seed_peers = SeedPeers,
-        metainfo = MI
+        metainfo = MI,
+        dht = Announce andalso whereis(edl_bt_dht_node) =/= undefined
     },
     SweepTimer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep),
     ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
@@ -186,17 +192,23 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
         piece_count = PieceCount,
         left = Total
     },
-    case edl_bt_storage:new(MI, State0#state.dir) of
+    %% BEP-27: a private torrent never touches the DHT, not even a magnet
+    %% that turned out private once its metadata arrived
+    State1 = case maps:get(private, MI, false) of
+                 true -> dht_off(State0);
+                 false -> State0
+             end,
+    case edl_bt_storage:new(MI, State1#state.dir) of
         {ok, Storage} ->
             %% Creating thousands of files and hashing existing data is disk
             %% work: it runs in a monitored worker so neither this process
             %% nor the session blocked in supervisor:start_child waits on it.
-            State = State0#state{
+            State = State1#state{
                 storage = Storage,
                 status = checking,
                 checking = true,
-                down_limiter = edl_rate_limit:new(maps:get(max_download_rate, State0#state.config, 0) * 1024),
-                up_limiter = edl_rate_limit:new(maps:get(max_upload_rate, State0#state.config, 0) * 1024)
+                down_limiter = edl_rate_limit:new(maps:get(max_download_rate, State1#state.config, 0) * 1024),
+                up_limiter = edl_rate_limit:new(maps:get(max_upload_rate, State1#state.config, 0) * 1024)
             },
             _ = publish_status(State),
             {ok, start_check(State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer})};
@@ -236,7 +248,7 @@ start_metadata(#state{metadata = #{size := Size, pieces := Pieces}} = S) ->
         true ->
             finish_metadata(S);
         false ->
-            S1 = schedule_initial_announce(S#state{status = metadata}),
+            S1 = schedule_dht(0, schedule_initial_announce(S#state{status = metadata})),
             self() ! connect_seeds,
             request_metadata(S1)
     end.
@@ -600,7 +612,7 @@ handle_call(resume, _From, S) ->
         false -> S1
     end,
     self() ! connect_seeds,
-    ChokeTimer = arm_choke_timer(S2),
+    ChokeTimer = arm_choke_timer(schedule_dht(0, S2)),
     S3 = publish_status(maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end,
                                   S2#state{choke_timer = ChokeTimer}, S2#state.peers)),
     {reply, ok, notify_state(run_choke_algorithm(S3))};
@@ -651,6 +663,18 @@ handle_info({announce_result, Result}, #state{announce_ref = Ref} = S) ->
                                             announce_ref = undefined})};
 handle_info({announce_result, _Result}, S) ->
     {noreply, S#state{announce_in_flight = false}};
+%% BEP-5: one get_peers lookup, which also announces us to every node that
+%% answers; the peers it finds are connected like tracker peers.
+handle_info(dht_tick, #state{dht = true, status = Status} = S)
+  when Status =/= paused, Status =/= checking, Status =/= error ->
+    _ = dht_call(fun() -> edl_bt_dht_node:announce(S#state.info_hash, edl_bt_listener:port(), self()) end),
+    {noreply, S#state{dht_timer = erlang:send_after(?DHT_INTERVAL, self(), dht_tick)}};
+handle_info(dht_tick, S) ->
+    {noreply, S#state{dht_timer = undefined}};
+handle_info({dht_peers, InfoHash, Peers}, #state{info_hash = InfoHash} = S) ->
+    {noreply, maybe_connect(Peers, S)};
+handle_info({dht_peers, _OtherHash, _Peers}, S) ->
+    {noreply, S};
 handle_info(choke_tick, #state{status = paused} = S) ->
     {noreply, S#state{choke_timer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)}};
 handle_info(choke_tick, S) ->
@@ -730,7 +754,8 @@ handle_info({'DOWN', Ref, process, Worker, Reason}, #state{writing = Writing} = 
 handle_info(sweep, #state{status = paused} = S) ->
     {noreply, S#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)}};
 handle_info(sweep, #state{status = metadata} = S) ->
-    {noreply, request_metadata(S#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)})};
+    S1 = dht_serving(S),
+    {noreply, request_metadata(S1#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)})};
 handle_info(sweep, S) ->
     Now = now_ms(),
     Active2 = maps:map(
@@ -741,7 +766,7 @@ handle_info(sweep, S) ->
     S1 = S#state{active = Active2},
     %% Released blocks may now be picked up by other peers.
     S2 = maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end, S1, S1#state.peers),
-    S3 = publish_status(S2),
+    S3 = publish_status(dht_serving(S2)),
     {noreply, S3#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)}};
 handle_info(_Other, S) ->
     {noreply, S}.
@@ -772,7 +797,7 @@ handle_hash_check_result(Have, Verified, Bytes, #state{metainfo = MI} = S) ->
     S3 = case Status of
         paused -> S2;
         _ ->
-            S2a = schedule_initial_announce(S2),
+            S2a = schedule_dht(0, schedule_initial_announce(S2)),
             self() ! connect_seeds,
             S2b = maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end,
                             S2a, S2a#state.peers),
@@ -1046,6 +1071,40 @@ fire_announce(_S, _Event) ->
     ok.
 
 %%-----------------------------------------------------------------------------
+%% DHT (BEP-5)
+%%-----------------------------------------------------------------------------
+
+%% A lookup (with our announce) when the download becomes active and every
+%% 15 minutes after; never for private torrents (BEP-27), while paused or
+%% while the hash check runs. The node being down is not a torrent error.
+schedule_dht(_DelayMs, #state{dht = false} = S) ->
+    S;
+schedule_dht(_DelayMs, #state{status = Status} = S)
+    when Status =:= paused; Status =:= checking; Status =:= error ->
+    S;
+schedule_dht(DelayMs, S) ->
+    cancel_timer(S#state.dht_timer),
+    S#state{dht_timer = erlang:send_after(DelayMs, self(), dht_tick)}.
+
+dht_off(#state{dht = true, info_hash = InfoHash} = S) ->
+    cancel_timer(S#state.dht_timer),
+    _ = dht_call(fun() -> edl_bt_dht_node:serving(InfoHash, []) end),
+    S#state{dht = false, dht_timer = undefined};
+dht_off(S) ->
+    S.
+
+dht_call(Fun) ->
+    try Fun() catch exit:_ -> {error, dht_down} end.
+
+%% Our connected peers are swarm peers: a get_peers for this torrent names
+%% them before the peers announced to the node.
+dht_serving(#state{dht = true, info_hash = InfoHash, peers = Peers} = S) ->
+    _ = dht_call(fun() -> edl_bt_dht_node:serving(InfoHash, [Addr || #{addr := Addr} <- maps:values(Peers)]) end),
+    S;
+dht_serving(S) ->
+    S.
+
+%%-----------------------------------------------------------------------------
 %% Peer management
 %%-----------------------------------------------------------------------------
 
@@ -1086,10 +1145,8 @@ start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = Pee
         addr => Addr,
         info_hash => InfoHash,
         peer_id => PeerId,
-        %% advertise only what is implemented: the extension protocol
-        %% (BEP-10, with ut_metadata) is answered; FAST (BEP-6) and DHT
-        %% (BEP-5) bits stay clear until those land (the listener agrees)
-        reserved => <<0:40, 16#10:8, 0:8, 0:8>>,
+        %% advertise only what is implemented; the listener's bits agree
+        reserved => edl_bt_listener:reserved(),
         piece_count => Count,
         have => Have,
         need_pieces => Status =/= seeding
@@ -1203,7 +1260,15 @@ do_peer_msg(_Pid, {reject, _Index, _Begin, _Length}, S) ->
     S;
 do_peer_msg(_Pid, {allowed_fast, _Index}, S) ->
     S;
-%% BEP-5 port announcement from a DHT-capable peer; no DHT yet (M7)
+%% BEP-5 port announcement from a DHT-capable peer: a node to ping, so it
+%% enters the routing table (never for private torrents).
+do_peer_msg(Pid, {dht_port, Port}, #state{dht = true, peers = Peers} = S)
+  when is_integer(Port), Port > 0, Port =< 65535 ->
+    case maps:find(Pid, Peers) of
+        {ok, #{addr := {Ip, _}}} -> _ = dht_call(fun() -> edl_bt_dht_node:add_node(Ip, Port) end);
+        error -> ok
+    end,
+    S;
 do_peer_msg(_Pid, {dht_port, _Port}, S) ->
     S;
 do_peer_msg(Pid, {extended, 0, Payload}, #state{id = Id} = S) ->
@@ -1775,6 +1840,7 @@ terminate(Reason, #state{storage = Storage} = S) when is_map(Storage) ->
     cancel_timer(S#state.announce_timer),
     cancel_timer(S#state.sweep_timer),
     cancel_timer(S#state.choke_timer),
+    _ = dht_off(S),
     _ = stop_peers(S),
     _ = edl_bt_storage:close(Storage),
     case Reason of
@@ -1783,7 +1849,8 @@ terminate(Reason, #state{storage = Storage} = S) when is_map(Storage) ->
         _ -> ok
     end,
     ok;
-terminate(_Reason, _S) ->
+terminate(_Reason, S) ->
+    _ = dht_off(S),
     ok.
 
 code_change(_OldVsn, S, _Extra) ->

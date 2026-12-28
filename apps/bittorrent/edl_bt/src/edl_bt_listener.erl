@@ -8,7 +8,7 @@
 -module(edl_bt_listener).
 -behaviour(gen_server).
 
--export([start_link/0, port/0]).
+-export([start_link/0, port/0, reserved/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(MAX_PENDING, 128).
@@ -23,6 +23,18 @@ start_link() ->
 port() ->
     persistent_term:get({edl, listen_port},
                         application:get_env(edl_engine, listen_port, 6881)).
+
+%% Reserved bits we advertise, inbound and outbound: the extension protocol
+%% (BEP-10, byte 5 bit 0x10) always; DHT (BEP-5, byte 7 bit 0x01) only while
+%% the node runs, because the bit promises a dht_port message. FAST (BEP-6)
+%% stays clear until it lands.
+-spec reserved() -> binary().
+reserved() ->
+    Dht = case whereis(edl_bt_dht_node) of
+              undefined -> 0;
+              _ -> 1
+          end,
+    <<0:40, 16#10:8, 0:8, Dht:8>>.
 
 init([]) ->
     ConfigPort = application:get_env(edl_engine, listen_port, 6881),
@@ -170,7 +182,7 @@ handle_handshake(Sock, Data) ->
                     case edl_bt_torrent:peer_spec(TorrentPid) of
                         #{info_hash := InfoHash, peer_id := PeerId} = Spec ->
                             case gen_tcp:send(Sock,
-                                              edl_bt_wire:encode_handshake(<<0:40, 16#10:8, 0:8, 0:8>>, InfoHash, PeerId)) of
+                                              edl_bt_wire:encode_handshake(reserved(), InfoHash, PeerId)) of
                                 ok ->
                                     case edl_bt_peer:start_inbound(TorrentPid, Spec) of
                                         {ok, Peer} ->

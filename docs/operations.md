@@ -64,6 +64,10 @@ Environment variables override `sys.config` at startup.
 | `EDL_REMEMBER_LAST_DIR` | remember an explicit per-download folder as the next default (`true`/`false`) |
 | `EDL_STATE_DIR` | resume-state directory for URL downloads |
 | `EDL_HTTP_CONNECTIONS` | segmented HTTP/HTTPS connection count |
+| `EDL_DHT_ENABLED` | run the BitTorrent DHT node (`true`/`false`; default `true`) |
+| `EDL_DHT_PORT` | DHT UDP port (default: the listen port; `0` = ephemeral) |
+| `EDL_DHT_EXTERNAL_IP` | the node's public IPv4 address, used for its BEP-42 node ID |
+| `EDL_DHT_BOOTSTRAP` | comma-separated `host:port` bootstrap routers |
 | `EDL_API_IP` | API bind address |
 | `EDL_API_PORT` | API port |
 | `EDL_API_TOKEN` | bearer token; unset disables auth |
