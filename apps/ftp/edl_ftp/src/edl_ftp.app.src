@@ -1,8 +1,8 @@
 {application, edl_ftp, [
-    {description, "FTP protocol handler"},
+    {description, "FTP downloads: passive-mode transfers with EPSV/PASV, REST resume and rate limiting"},
     {vsn, "0.1.0"},
     {registered, []},
-    {applications, [kernel, stdlib]},
+    {applications, [kernel, stdlib, edl_core]},
     {env, []},
     {modules, []},
     {links, []}
