@@ -105,20 +105,42 @@ malformed_test() ->
     ?assertEqual(16#7F, edl_bt_krpc:distance(<<0:160>>, <<127:160>>)),
     ok.
 
-%% The largest response this codec emits must stay below MAX_MESSAGE or
-%% its own decoder (and every peer's) would drop it: max_nodes() entries,
-%% an 8-byte token and a 20-byte transaction id.
+%% The largest responses this codec emits must stay below MAX_MESSAGE or
+%% its own decoder (and every peer's) would drop them: nodes are trimmed
+%% from the end until the whole message fits, whatever the token length.
 max_response_size_test() ->
-    Nodes = [{<<N:160>>, {10, 0, 0, N rem 256}, 6881} || N <- lists:seq(1, edl_bt_krpc:max_nodes())],
-    Max = edl_bt_krpc:encode({response, binary:copy(<<"t">>, 20),
-                              {get_peers, ?ID1, binary:copy(<<"s">>, 8), [], Nodes}}),
+    Nodes = [{<<N:160>>, {10, 0, 0, N rem 256}, 6881} || N <- lists:seq(1, 51)],
+    LongTid = binary:copy(<<"t">>, 20),
+    %% 50 nodes, an 8-byte token and a 20-byte tid fit untouched
+    Max = edl_bt_krpc:encode({response, LongTid,
+                              {get_peers, ?ID1, binary:copy(<<"s">>, 8), [], lists:sublist(Nodes, 50)}}),
     ?assert(byte_size(Max) =< 1400),
-    ?assertMatch({ok, {response, _, {get_peers, _, _, [], _}}}, edl_bt_krpc:decode(Max)),
-    OneMore = [{<<0:160>>, {10, 0, 0, 0}, 6881} | Nodes],
-    TooBig = edl_bt_krpc:encode({response, binary:copy(<<"t">>, 20),
-                                 {get_peers, ?ID1, binary:copy(<<"s">>, 8), [], OneMore}}),
-    ?assert(byte_size(TooBig) > 1400),
-    ?assertMatch({error, {message_too_large, _}}, edl_bt_krpc:decode(TooBig)),
+    ?assertMatch({ok, {response, _, {get_peers, _, _, _, _}}}, edl_bt_krpc:decode(Max)),
+    {ok, {response, _, {get_peers, _, _, [], Fifty}}} = edl_bt_krpc:decode(Max),
+    ?assertEqual(50, length(Fifty)),
+    %% one more node would exceed the budget: the encoder drops whole
+    %% entries from the end instead of emitting an undecodable datagram
+    TooBig = edl_bt_krpc:encode({response, LongTid,
+                                 {get_peers, ?ID1, binary:copy(<<"s">>, 8), [], Nodes}}),
+    ?assert(byte_size(TooBig) =< 1400),
+    ?assertMatch({ok, {response, _, {get_peers, _, _, _, _}}}, edl_bt_krpc:decode(TooBig)),
+    {ok, {response, _, {get_peers, _, _, [], FiftyAgain}}} = edl_bt_krpc:decode(TooBig),
+    ?assertEqual(50, length(FiftyAgain)),
+    %% a 64-byte token and a values list eat into the same budget
+    Crowded = edl_bt_krpc:encode({response, LongTid,
+                                  {get_peers, ?ID1, binary:copy(<<"s">>, 64),
+                                   [{{127, 0, 0, 1}, 6881}, {{127, 0, 0, 2}, 6881}],
+                                   lists:sublist(Nodes, 50)}}),
+    ?assert(byte_size(Crowded) =< 1400),
+    {ok, {response, _, {get_peers, _, _, TwoPeers, Fewer}}} = edl_bt_krpc:decode(Crowded),
+    ?assertEqual(2, length(TwoPeers)),
+    ?assert(length(Fewer) < 50),
+    %% the decoder takes every nodes string that fits the datagram: 51
+    %% entries with a short tid are legal on the wire
+    Legal = edl_bt_krpc:encode({response, <<"t">>, {find_node, ?ID1, Nodes}}),
+    ?assert(byte_size(Legal) =< 1400),
+    ?assertMatch({ok, {response, <<"t">>, {find_node, _, LegalNodes}}} when length(LegalNodes) =:= 51,
+                 edl_bt_krpc:decode(Legal)),
     %% compact_nodes rejects a malformed entry instead of encoding nothing
     ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 6881, 0}])),
     ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 70000}])),

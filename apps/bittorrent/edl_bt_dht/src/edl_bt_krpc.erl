@@ -30,10 +30,12 @@
 -type message() :: {query, tid(), query()} | {response, tid(), response()} | {error, tid(), integer(), binary()}.
 
 -define(MAX_MESSAGE, 1400).   %% UDP datagrams above the typical MTU are dropped
-%% 50 x 26 bytes of node info plus the largest fixed overhead (a get_peers
-%% response: 20-byte id, 8-byte token, 20-byte tid, keys) stays under
-%% MAX_MESSAGE; 51 would encode to 1401 bytes for that shape.
+%% What we put in a nodes string: 50 x 26 bytes plus the usual overhead (a
+%% get_peers response with an 8-byte token and a 20-byte tid) stays under
+%% MAX_MESSAGE; encode/1 trims further when a long token or a values list
+%% eats into the budget. The decoder takes anything that fits the datagram.
 -define(MAX_NODES, 50).
+-define(MAX_NODES_DECODE, (?MAX_MESSAGE div 26)).
 -define(MAX_TOKEN, 64).
 
 -spec max_nodes() -> pos_integer().
@@ -49,11 +51,27 @@ encode({query, Tid, Query}) ->
     edl_bt_bencode:encode_bin(#{<<"a">> => Args, <<"q">> => Method,
                                 <<"t">> => Tid, <<"y">> => <<"q">>});
 encode({response, Tid, Response}) ->
-    edl_bt_bencode:encode_bin(#{<<"r">> => encode_response(Response),
-                                <<"t">> => Tid, <<"y">> => <<"r">>});
+    %% nodes is the one field a response may carry in bulk: trim it until
+    %% the whole message fits one datagram
+    fit_message(#{<<"r">> => encode_response(Response),
+                  <<"t">> => Tid, <<"y">> => <<"r">>});
 encode({error, Tid, Code, Message}) ->
     edl_bt_bencode:encode_bin(#{<<"e">> => [Code, Message],
                                 <<"t">> => Tid, <<"y">> => <<"e">>}).
+
+fit_message(Msg) ->
+    case byte_size(edl_bt_bencode:encode_bin(Msg)) =< ?MAX_MESSAGE of
+        true ->
+            edl_bt_bencode:encode_bin(Msg);
+        false ->
+            trim_nodes(Msg)
+    end.
+
+%% Drop whole 26-byte entries from the end of the nodes string.
+trim_nodes(#{<<"r">> := #{<<"nodes">> := Nodes} = R} = Msg) when byte_size(Nodes) >= 26 ->
+    fit_message(Msg#{<<"r">> := R#{<<"nodes">> => binary:part(Nodes, 0, byte_size(Nodes) - 26)}});
+trim_nodes(Msg) ->
+    edl_bt_bencode:encode_bin(Msg).
 
 encode_query({ping, Id}) ->
     {<<"ping">>, #{<<"id">> => Id}};
@@ -264,7 +282,7 @@ int_field(V) when is_integer(V) -> {ok, V};
 int_field(_) -> {error, bad_integer}.
 
 node_list(Bin) when is_binary(Bin) ->
-    case parse_nodes(Bin, ?MAX_NODES) of
+    case parse_nodes(Bin, ?MAX_NODES_DECODE) of
         {ok, Nodes} -> {ok, Nodes};
         {error, Reason} -> {error, Reason}
     end;
