@@ -243,6 +243,10 @@ clients (e.g. transmission-daemon) are planned for CI.
 - **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
   layers are not implemented yet (M8).
 - **BEP-52 BitTorrent v2 / hybrid is not implemented** (M9).
+- **Single node only**: there is no control plane or device fleet yet
+  (M11); each daemon runs independently.
+- **No MCP server yet**: agents must use the REST API (M12).
+- **No dashboard yet**: humans use the REST API directly (M13).
 - **FTP REST resume is implemented but not yet covered by an integration
   test**; HTTP/HTTPS resume is stateful.
 - **Add returns immediately**: resume hash-checking runs in the background
@@ -273,6 +277,17 @@ Detailed stage plans, specs and acceptance criteria:
    source exchange, sharing.
 8. **M9 BitTorrent extras** — BEP-6 fast extension, BEP-52 v2/hybrid.
 9. **M10 optional** — uTP, MSE/PE encryption, web seeds, IPv6, ed2k extras.
+10. **M11 distributed fleet** — control plane + nodes over an authenticated
+    mTLS control mesh, task placement per device, fleet-private piece
+    exchange with a relay fallback, delegated egress (HTTP/HTTPS proxy,
+    verified fetch-back). Design: [docs/FLEET.md](docs/FLEET.md).
+11. **M12 MCP server** — agent management over MCP 2026-07-28 (Streamable
+    HTTP, dual-era legacy support): download/config/fleet tools,
+    `edl://` resources and subscription streams. Design:
+    [docs/MCP.md](docs/MCP.md).
+12. **M13 dashboard client** — separate FastAPI backend-for-frontend +
+    React SPA for human management (downloads, fleet, settings, live
+    events). Design: [docs/DASHBOARD.md](docs/DASHBOARD.md).
 
 ## Development notes
 

@@ -1,0 +1,226 @@
+# edl dashboard — design and delivery plan
+
+Milestone: **M13 — Dashboard client (FastAPI + React)** (⬜ planned).
+A separate client application, not part of the edl daemon release. The
+daemon stays headless: this app is one more HTTP client of the public
+REST + SSE API (and the fleet API when M11 is enabled). MCP (M12) is for
+agents and is not used here.
+
+## 1. Goals
+
+- **Human control surface.** See and manage downloads, files, limits and
+  config; watch progress live; manage fleet nodes when the fleet is
+  enabled.
+- **One client, two tiers.** A Python FastAPI backend-for-frontend (BFF)
+  owns credential custody, session auth, SSE fan-out and fleet-aware
+  aggregation; a React SPA owns the UI.
+- **Safe by default.** Server-side token custody, HttpOnly sessions, CSRF
+  protection, loopback/private bind, no secrets in the browser bundle.
+- **Responsive and polished.** Shared column-track grid, equal-size cards,
+  no horizontal overflow at any tested width; every page swept.
+- **Testable.** Contract tests against a fake edl, component tests,
+  Playwright E2E against a real daemon in compose.
+
+## 2. Non-goals
+
+- Reimplementing download logic; edl is the source of truth.
+- Using MCP for UI data (REST + SSE is the right fit).
+- A mobile-native app; the SPA is responsive instead.
+- Multi-user accounts/RBAC; single-operator use with one credential.
+- Being bundled into the Erlang release.
+
+## 3. Architecture
+
+```
+Browser (React SPA)
+   │  HTTPS; HttpOnly session cookie + CSRF token
+   ▼
+edl-dashboard BFF (FastAPI)
+   │  REST + SSE; edl bearer token kept server-side
+   ▼
+edl daemon (standalone) or control plane (fleet, M11)
+```
+
+- The BFF is stateless apart from signed sessions: it holds the edl token,
+  shapes UI-friendly responses, fans out one upstream SSE subscription to
+  many browsers, and maps edl errors to UI errors.
+- In fleet mode the BFF points at the control plane; fleet endpoints 503
+  on a standalone daemon and the UI hides fleet views gracefully.
+- The SPA is built statically and served by the same FastAPI process in
+  the default single-container deployment; a separate static host is
+  possible.
+
+## 4. Backend (FastAPI BFF)
+
+**Stack.** Python 3.12+, FastAPI, Uvicorn, httpx (async REST/SSE client),
+Pydantic v2, sse-starlette, pytest + pytest-asyncio + respx, ruff, mypy,
+uv lockfile.
+
+**Endpoints (UI-shaped, not a blind proxy):**
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/health` | BFF + upstream reachability |
+| POST | `/api/session` | log in with the edl token (or dashboard password) |
+| DELETE | `/api/session` | log out |
+| GET | `/api/downloads` | list (fleet-aware merge from upstream) |
+| POST | `/api/downloads` | add (URL/base64 torrent, dir, peers, placement fields) |
+| GET | `/api/downloads/{id}` | status |
+| POST | `/api/downloads/{id}/{pause,resume,remove}` | actions |
+| GET/PATCH | `/api/downloads/{id}/files` | file priorities |
+| PATCH | `/api/downloads/{id}/limits` | per-download limits |
+| GET/PATCH | `/api/config` | global config |
+| GET | `/api/fleet/nodes` | nodes (fleet enabled only) |
+| GET/PATCH | `/api/fleet/nodes/{id}` | node detail, drain, labels |
+| GET | `/api/fs` | directory listing for the picker (`node` optional; roots/listing) |
+| GET | `/api/events` | SSE stream (cookie auth) |
+| GET | `/api/version` | BFF/edl versions |
+
+**Auth.** Login accepts the edl bearer token (or a dashboard password that
+maps to it); the BFF creates a signed HttpOnly session (`SameSite=Strict`,
+`Secure` under TLS) and keeps the token server-side. Every mutation
+requires a CSRF token. Reverse-proxy authentication (trusted header) is an
+alternative mode for private deployments. The SPA never sees the edl
+token.
+
+**SSE fan-out.** One shared upstream subscription to edl `/api/events`
+per BFF, fanned out to browser clients through `/api/events` with bounded
+per-client queues and drop-slow policy; upstream reconnect uses backoff;
+clients reconnect with `EventSource` and recover via a status refetch.
+
+**Errors.** Upstream status codes and the shared error shape are mapped
+1:1 where meaningful (404 → not found, 409 → conflict, 400 → validation,
+503 → engine/fleet unavailable); unexpected upstream failures become 502
+with a sanitized message. No upstream bodies with secrets are forwarded.
+
+## 5. Frontend (React SPA)
+
+**Stack.** React (latest stable) + TypeScript (strict), Vite, TanStack
+Query (server state) + TanStack Router, Tailwind CSS v4 + shadcn/ui
+(Radix), Recharts, Zustand for UI state, zod + react-hook-form for forms,
+Vitest + Testing Library, Playwright for E2E, ESLint + Prettier.
+
+**Pages.**
+
+- **Overview:** active downloads, aggregate rates, fleet node health.
+- **Downloads:** table/cards with live progress; detail drawer with
+  pieces, peers, files, limits, actions; add dialog (URL/torrent, dir,
+  peers, target node when fleet is enabled) with a folder picker bound to
+  the selected node — roots and default folder first, breadcrumb/up
+  navigation, client-side filter, recent folders, virtualized list and an
+  offline-node state. The same picker targets the local daemon in
+  standalone mode; paths are opaque strings from the API.
+- **Fleet:** node list/detail, labels, capacity, drain/undrain; hidden
+  with a clear empty state when the fleet is disabled.
+- **Settings:** download dir, remember-last-dir, global limits.
+- **Events:** live event log from SSE with filtering.
+
+**State and data.** TanStack Query for REST with cache invalidation on
+SSE events; a single SSE hook feeds a query-client event bus; optimistic
+updates for pause/resume with rollback on failure.
+
+**Design standards.** One shared column-track grid per page (cards span
+tracks, seams align), equal-size cards per row, tables scroll inside
+their container, drawers full-width on narrow screens, and a responsive
+sweep at 1900/1440/1280/1024/768 with `scrollWidth > clientWidth` checked
+on every page. Visual language follows the operator's existing console
+family (deep-ink frame, cool-gray workspace, single accent).
+
+## 6. Security
+
+- Token custody server-side only; sessions HttpOnly + SameSite=Strict;
+  CSRF token on mutations; CSP and no inline scripts.
+- Bind loopback/private by default; TLS via reverse proxy; no public
+  exposure unless deliberately configured.
+- Upstream errors sanitized; no tokens in URLs, logs or the SPA bundle.
+- Input validated with Pydantic/zod on both tiers; path and dir fields
+  are validated by edl again.
+- Rate-limit login and mutation endpoints; session TTL and logout
+  everywhere.
+
+## 7. Configuration
+
+| Key | Default | Description |
+|---|---|---|
+| `EDL_URL` | `http://127.0.0.1:37878` | upstream edl/control plane |
+| `EDL_TOKEN` | — | edl bearer token (server-side) |
+| `DASHBOARD_SECRET` | — | session-signing secret |
+| `DASHBOARD_PASSWORD` | — | optional login password mapped to the token |
+| `DASHBOARD_BIND` | `127.0.0.1:8080` | BFF bind |
+| `DASHBOARD_ALLOWED_ORIGINS` | same-origin | extra browser origins |
+| `DASHBOARD_SESSION_TTL` | `86400` | seconds |
+| `DASHBOARD_TRUSTED_PROXY_AUTH` | `false` | accept reverse-proxy identity |
+| `DASHBOARD_SSE_QUEUE` | `100` | per-client bounded queue |
+
+## 8. Testing
+
+- **Backend:** pytest unit tests for auth/CSRF/error mapping; respx
+  contract tests against a fake edl (REST + SSE), including fleet 503
+  degradation and slow-client drops.
+- **Frontend:** Vitest component tests for the critical flows (add,
+  pause/resume, files, fleet drain) and the SSE hook.
+- **E2E:** Playwright against compose (real edl daemon + BFF + SPA):
+  login, add URL download, watch progress, pause/resume/remove, fleet
+  drain when enabled.
+- **Responsive:** scripted viewport sweep at 1900/1440/1280/1024/768 on
+  every page asserting no horizontal overflow.
+- **Docs:** README matches the served endpoints and pages.
+
+## 9. Delivery plan
+
+- [ ] **M13.1 Skeleton and BFF.** Separate repository, FastAPI app,
+      config, session auth + CSRF, edl client, error mapping, health,
+      Docker, contract tests with a fake edl.
+- [ ] **M13.2 React shell and design system.** Vite/React/TS app, routing,
+      TanStack Query, API client, SSE hook, login, layout grid, theme,
+      build served by FastAPI.
+- [ ] **M13.3 Downloads UI.** List/detail/add/actions/files/limits,
+      live updates, loading/empty/error states, component tests.
+- [ ] **M13.4 Fleet UI.** Nodes list/detail, labels, drain, placement in
+      the add dialog; graceful degradation when fleet is disabled.
+- [ ] **M13.5 Settings, events and polish.** Config page, event log,
+      responsive sweep, accessibility pass, Playwright E2E, packaging and
+      docs.
+
+Dependencies: M4 (auth) and M6 (downloads), both done; fleet views track
+M11 and degrade gracefully without it. MCP (M12) is not required — the
+dashboard and MCP are parallel clients.
+
+## 10. Acceptance
+
+- [ ] A user can log in, add a URL/torrent download, watch live progress,
+      pause/resume/remove, manage file priorities and limits, and edit
+      global config entirely through the UI.
+- [ ] The folder picker lists the selected node's directories within its
+      configured roots, defaults to that node's download dir, handles
+      offline nodes, and never constructs paths client-side.
+- [ ] Fleet views list nodes, show labels/capacity and drain/undrain when
+      M11 is enabled; the UI hides them cleanly on a standalone daemon.
+- [ ] Sessions are HttpOnly with CSRF-protected mutations; the edl token
+      never appears in browser storage, URLs, logs or the bundle.
+- [ ] SSE updates arrive without manual refresh; reconnect and recovery
+      work after upstream restarts; slow clients do not block others.
+- [ ] Responsive sweep at 1900/1440/1280/1024/768 passes on every page
+      with no horizontal overflow; cards share column tracks.
+- [ ] Backend contract tests, frontend component tests and Playwright E2E
+      pass; Docker images build; README/docs updated.
+
+Out of scope: download logic, MCP-based UI data, multi-user RBAC, native
+mobile apps, and bundling into the edl release.
+
+## 11. Decisions and open questions
+
+- **Separate repository.** Keeps edl's build OTP-only and matches how the
+  operator runs other consoles; the dashboard consumes only public
+  APIs.
+- **FastAPI BFF over a static SPA.** Justified by server-side token
+  custody, session/CSRF handling, SSE fan-out with bounded queues, and
+  fleet-aware aggregation; the BFF stays stateless and edl remains the
+  source of truth.
+- **React + TanStack + Tailwind v4.** Current stable stack at
+  implementation time, locked by lockfile; no UI framework churn.
+- **REST + SSE, not MCP.** MCP is a tool-calling protocol for LLMs; UI
+  data flows need bulk status and subscriptions.
+- Open: whether to add download history/analytics in the BFF (not in
+  M13); whether to serve the SPA from a separate static host for
+  scale-out (single container is the default).

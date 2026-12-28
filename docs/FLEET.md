@@ -1,0 +1,696 @@
+# edl fleet — design and delivery plan
+
+Milestone: **M11 — Distributed fleet: control plane + nodes** (⬜ planned).
+This is the working design behind the M11 contract in
+[ROADMAP.md](ROADMAP.md): the roadmap stays the acceptance contract, this
+document carries the protocol shapes, state machines, API changes and
+delivery order.
+
+## 1. Goals
+
+- **One fleet, many devices.** Every device runs the same edl release. A
+  control plane fronts the fleet; nodes join it and execute downloads
+  with their own storage and egress.
+- **Place tasks on devices.** A task targets a named node or a label
+  selector (OS, arch, region) — e.g. a Linux ISO on the desktop and a
+  Windows image on the PC — from one API.
+- **Every node is a full peer.** Nodes join public BitTorrent/ed2k swarms
+  with their own egress, and additionally exchange pieces with fleet peers
+  over an authenticated channel.
+- **Delegate egress.** A task whose source is blocked by local network
+  policy can run where egress is better: HTTP/HTTPS streams through a
+  fleet proxy node, BitTorrent/ed2k executes remotely and fetches back
+  verified pieces — the fleet acts as its own egress proxy.
+- **No regression.** A single-device install keeps today's behaviour; all
+  existing invariants (pure codecs, bounded resources, failure
+  containment, untrusted input, path safety) apply to fleet code.
+
+## 2. Non-goals (M11)
+
+- Multiple control planes / HA, leader election, cross-fleet federation.
+- Automatic re-delegation, cross-node retries, or fair scheduling beyond
+  explicit placement + least-loaded tie-break.
+- A fleet web UI (API-first; a dashboard is a later milestone).
+- OTP distribution as the control transport (rejected, see §16).
+- NAT traversal protocols (UPnP/ICE); the data plane is direct-first with
+  a control-relayed fallback, and a tailnet is recommended when available.
+
+## 3. Roles
+
+| Role | `EDL_ROLE` | Runs | API |
+|---|---|---|---|
+| standalone | `standalone` (default) | today's daemon; no fleet listener | as today |
+| control | `control` | control listener, node registry, placement, tokens, relay/proxy, plus a local engine for control-local tasks | full API + `/api/fleet/*` |
+| node | `node` | local engine + fleet agent; dials the control | loopback only, or disabled |
+
+`standalone` is today's behaviour unchanged: fleet routes answer
+`503 fleet_disabled` and `node`/`delegate_*` task fields are rejected with
+`400 fleet_disabled`. `control` and `node` require `edl_fleet.enabled =
+true`; boot refuses otherwise (loud, not silent). A control plane keeps a
+local engine so one device can be control + worker without a fleet.
+
+## 4. Control mesh
+
+### 4.1 Transport
+
+- A dedicated **mTLS control protocol**, not OTP distribution. The
+  control listens on `edl_fleet.control_listen` (default
+  `0.0.0.0:37879`); nodes dial `edl_fleet.control_addr` (`host:port`,
+  required). TLS uses the fleet CA plus per-node certificates from
+  `edl_fleet.tls_dir` (`ca.pem`, `node.pem`, `node-key.pem`, key 0640),
+  mutual verification, plaintext refused.
+- Why not distribution: dist is a full-trust mesh (any admitted node can
+  RPC anything on the control), which is acceptable for server-only
+  fleets but wrong for personal devices. The custom protocol carries only
+  the message types defined here — least privilege by construction — and
+  avoids epmd, cookies and long-name operations on every device.
+- Framing is `edl_fleet_wire` (pure): an 8-byte header (type `u16`,
+  flags `u16`, length `u32`, big-endian), JSON payloads for control frames
+  (64 KiB cap) and raw binary for data frames (1 MiB cap). Every decoded
+  field is validated; unknown frame types are rejected.
+
+### 4.2 Protocol and admission
+
+1. After the TLS handshake the node sends `hello`:
+   `#{proto => 1, token, node_id, name, labels, protocols, capacity,
+   version}`.
+2. The control validates the token (SHA-256 hash, single-use, TTL-bound),
+   the hello shape, and the fleet size cap. It replies
+   `admitted {session_id, heartbeat_interval}` or
+   `rejected {reason}` and closes. No anonymous joins.
+3. Heartbeats: `ping`/`pong` every 15 s, 45 s timeout. Reconnect uses
+   backoff 1 s → 60 s with jitter.
+4. The node starts task sync (§4.3) and snapshot publishing (§6).
+
+Control frames: `hello`, `admitted`, `rejected`, `ping`, `pong`,
+`task_start`, `task_stop`, `op`, `op_reply`, `snapshot`, `event`,
+`task_list`, `drain`, `undrain`, `peers`, `authorize`, `error`.
+
+Rejection reasons: `invalid_token | expired_token | used_token |
+invalid_hello | fleet_full`.
+
+### 4.3 Identity, reconnect, reconciliation
+
+- Node identity survives restarts and renames: a 16-byte random node id
+  created once in `<state_dir>/fleet.json`; the control key is the node
+  id, the display name is configurable (`EDL_FLEET_NAME`).
+- Both sides monitor the session process. On loss the node keeps running
+  its tasks locally, stops publishing and reconnects with backoff; the
+  control emits `node_lost` and marks that node's tasks `node_offline`
+  (stale, not failed).
+- On re-`hello` the node sends its persisted task list
+  (`{id, spec_digest, state, bytes}`) and the control reconciles:
+  - both know the task → resume snapshots;
+  - control knows it, node lost it → `error node_task_lost` (re-add);
+  - node knows it, control does not → adopt after spec validation and
+    emit `task_adopted`.
+- The control persists `fleet-nodes.json` and `fleet-tasks.json`; the
+  node persists `fleet-tasks.json` (specs + delegation records). Both are
+  untrusted input on read: validate shape, drop unknown fields.
+
+### 4.4 Drain
+
+`PATCH /api/fleet/nodes/:id {"drained": true}` marks the node, notifies
+it and removes it from placement; running tasks continue. `false`
+reverses it. Events `node_drained` / `node_undrained`. No auto-disconnect
+in M11.
+
+## 5. Task placement
+
+`POST /api/downloads` gains:
+
+| Field | Meaning |
+|---|---|
+| `node` | owner node id or name (explicit placement) |
+| `node_labels` | owner selector; all labels must match |
+| `delegate_to` | executor node id or name (explicit delegation) |
+| `delegate_labels` | executor selector |
+| `delegate_mode` | `proxy` (HTTP/HTTPS) or `transfer` (BT/ed2k); default by protocol |
+| `fetch_back` | transfer mode only; default `true` |
+
+Rules:
+
+- `node` xor `node_labels`; `delegate_to` xor `delegate_labels`. Owner
+  and delegation fields are independent: delegation picks an executor for
+  a task that still belongs to its owner.
+- No owner field → the task runs where the API accepted it
+  (control-local on the control plane; the node itself on a node's
+  loopback API). No delegation field → executor = owner.
+- Candidates must be online, not drained, protocol-capable and under
+  capacity. Tie-break: fewest active tasks relative to capacity, then
+  lowest node id.
+- Errors: unknown id → `404 node_not_found`; selector with no candidate →
+  `409 no_node_match`; drained/offline executor → `409 node_drained` /
+  `409 node_offline`; unsupported protocol → `400 protocol_unsupported`.
+- Rule-based delegation: when no delegation field is set,
+  `edl_fleet.egress_rules` (§8) may select an executor; the matched rule
+  is recorded on the task.
+
+### 5.1 Folder picker: browsing a node's filesystem
+
+Placement needs a `dir` on the target device, so the dashboard must list
+that node's directories without exposing arbitrary filesystem access.
+
+- **Endpoints.** `GET /api/fs` (local or control-local) and
+  `GET /api/fleet/nodes/:id/fs` (remote node). Without `path` they return
+  `{roots, default_dir}`; with `path` they return
+  `{path, parent, entries, truncated}` where an entry is
+  `{name, path, dir, size?, mtime?}`, directories first.
+- **Roots.** A node browses only within `edl_fleet.fs_roots`; the default
+  is `edl_engine.allowed_dirs` when set, otherwise the node's
+  `download_dir`. `path` must be absolute; it is canonicalized (symlinks
+  resolved) and rejected unless it stays inside a root. Traversal, symlink
+  escapes and non-existent paths are rejected (`400 invalid_path`,
+  `403 outside_roots`, `404 not_found`).
+- **Forwarding.** The control validates that the node is online and
+  forwards an `fs_list` operation over the control session with a 5 s
+  timeout; the node performs the listing and enforces the roots itself.
+  The control validates the response shape and never trusts a
+  node-supplied path outside the requested directory. `fs_max_entries`
+  (default 500) caps the listing and sets `truncated`.
+- **Privacy.** Entries expose names, types, sizes and mtimes only — never
+  file contents. Browse calls are rate-limited; denied traversal attempts
+  are logged without the full path. The dashboard keeps recent folders
+  per node in the operator's browser only.
+- **UI.** The picker is bound to a node (or the local daemon): roots and
+  the default folder first, breadcrumb/up navigation, directories first,
+  client-side filter, virtualized list, recent folders and an offline-node
+  state. Paths are opaque strings from the response; the client never
+  builds paths itself.
+
+A fleet task record is `{id, owner, executor, delegated, delegate_mode,
+fetch_back, delegation_rule, spec, created_at}`. `id` stays the
+protocol-derived id; the fleet key is `{owner, id}`.
+
+## 6. Status federation and forwarded operations
+
+- Nodes publish the same compact snapshots as today to the control over
+  the session: on state change and at most 2 Hz, as `snapshot` frames.
+- The control keeps an `edl_fleet_tasks` ETS table:
+  `{{Owner, Id}, #{task := ..., summary := ...}}`. `GET /api/downloads`
+  merges control-local and remote snapshots in one pure ETS read; every
+  item carries `node` (owner), `delegated_to`, `delegate_mode`, `origin`,
+  `fetch_back`.
+- `GET /api/downloads/:id?node=<id>`; without `node` the id must be
+  unique across the fleet, else `409 ambiguous_id`.
+- Pause/resume/remove/file-selection/limits are forwarded as `op` frames
+  with a 2 s timeout; the node applies them through its normal session
+  API and replies `op_reply`. Timeout or node down →
+  `503 node_unavailable`; the task is not modified.
+- Node-originated events are re-published with `node` set:
+  `state_changed`, `piece_completed`, `download_completed`,
+  `download_removed`, `error`. Fleet adds `node_joined`, `node_lost`,
+  `node_drained`, `node_undrained`, `task_delegated`, `task_adopted`.
+
+## 7. Fleet-private piece exchange
+
+- **Public swarms first.** Every node runs the normal protocol stacks
+  (trackers, DHT, PEX, ed2k servers/Kad) over its own egress and seeds
+  completed files publicly.
+- **Availability map.** The control derives `node → {hash_type, hash,
+  role}` from snapshots (`seeding | leeching`; hash = BT info-hash or
+  ed2k root hash) and answers `peers` requests with
+  `[{node_id, addr, data_port}]`.
+- **Direct first, relay fallback.** A node missing pieces connects
+  directly to a fleet peer's mTLS data listener. If direct connectivity
+  fails (the common home-NAT case), it asks the control for a relayed
+  peer; both endpoints connect to the control's data listener with
+  `role: relay` and a shared session id, and the control pipes bytes
+  between them. Relay is bounded (4 MiB window), rate-limited, never
+  persisted, and only between admitted members. `edl_fleet.relay_enabled`
+  (default true) controls it; a tailnet makes relay unnecessary.
+- **BT over the data channel.** A fleet peer speaks the standard
+  BitTorrent wire protocol with a fleet peer-ID prefix (`-EDFL01-`);
+  existing peer/torrent code performs handshake, requests, piece
+  verification and choking. No new piece logic.
+- **ed2k over the data channel.** Same shape with the ed2k client
+  protocol once M8 lands; until then the availability map omits ed2k.
+- **Generic artifacts.** HTTP/FTP results are shared and fetched with
+  `edl_fleet_wire`: a framed chunk protocol with a manifest (`size`,
+  `chunk_size` default 1 MiB, SHA-256 per chunk). Used for fetch-back (§8)
+  and, when `edl_fleet.seed_to_fleet` is true, for fleet sharing of
+  completed HTTP/FTP files.
+- **Authorization.** The data listener is mTLS (same fleet CA); the
+  handshake carries node id + task/hash id. The serving node checks the
+  requester is an admitted member and, for fetch-back, that it is the task
+  owner — via a short `authorize` frame to the control, cached for the
+  connection.
+- **Bounds.** `max_fleet_peers_per_torrent` (4), `max_transfers_per_node`
+  (4), transfer window 4 MiB, chunk 1 MiB, handshake timeout 10 s, all
+  through the existing rate limiter.
+- **Private torrents.** Never enter the availability map and are never
+  served over the fleet channel (BEP-27 semantics).
+
+## 8. Delegated egress
+
+**Rules.** `edl_fleet.egress_rules` is an ordered list; the first match
+wins:
+
+```
+#{match => #{host_suffix => "example.com"}, node => "overseas-1"}
+#{match => #{url_prefix => "https://mirror.example/"}, labels => #{region => "eu"}}
+#{match => #{tracker_host => "tracker.example"}, node => "overseas-1"}
+```
+
+`tracker_host` matches BitTorrent announce hosts (and `url-list` hosts);
+the other two match HTTP/FTP URLs. Rules apply only when no explicit
+delegation field is present. Configure via sys.config or
+`EDL_FLEET_EGRESS_RULES_FILE` (JSON). Every match is recorded
+(`delegation_rule`) and emitted in `task_delegated` — delegation is
+auditable, never silent.
+
+**Proxy mode (`delegate_mode: "proxy"`, default for HTTP/HTTPS).** The
+task stays on the owner; the executor serves a TCP tunnel over its data
+listener (`tunnel_open {host, port}` → executor dials the target →
+`tunnel_ready` → raw bytes). The owner's HTTP client connects through the
+tunnel, so storage, progress and resume stay local and the bytes cross
+the restricted leg exactly once. The tunnel uses the same direct-or-
+relayed data path as §7. Tunnels are member-authorized, capped per node,
+idle-timed out (60 s) and restricted to `edl_fleet.proxy_ports`
+(default 80, 443) in M11; FTP uses transfer mode until its data
+connections can be tunnelled safely.
+
+**Transfer mode (`delegate_mode: "transfer"`, default for BT/ed2k).** The
+executor downloads with its own egress and reports snapshots like any
+node. `fetch_back` (default `true`) delivers the artifact to the owner:
+
+- **BT/ed2k:** the owner runs its normal download and pulls pieces from
+  the executor over the fleet data channel (§7, direct or relayed);
+  piece/part hashes verify every block.
+- **HTTP/FTP:** the executor serves `edl_fleet_wire` chunks with a
+  manifest; the owner verifies each chunk (SHA-256) and the final size,
+  writes through its storage worker, and records `delegated_from` in its
+  state file. Progress is normal `downloading` with
+  `phase: "fetch_back"`.
+- Interruptions resume at chunk granularity; the manifest must match
+  (task id, size, chunk-hash digest) or the owner restarts the fetch.
+- Executor loss → owner task `error delegate_lost`; no automatic
+  re-delegation in M11.
+
+The control plane never originates or stores file bytes; it relays
+node-to-node data only as the bounded fallback in §7.
+
+## 9. API surface
+
+New routes (control role; bearer auth and CSRF rules unchanged):
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/fleet` | fleet summary: enabled, role, node/task counts |
+| GET | `/api/fleet/nodes` | node list |
+| GET | `/api/fleet/nodes/:id` | labels, protocols, capacity, state, tasks |
+| PATCH | `/api/fleet/nodes/:id` | labels, `drained` |
+| POST | `/api/fleet/tokens` | mint a single-use join token |
+| GET | `/api/fleet/tokens` | outstanding tokens (hashes only) |
+
+Download changes: new fields in §5; list/detail gain `node`,
+`delegated_to`, `delegate_mode`, `origin`, `fetch_back`; `?node=`
+disambiguation; forwarded actions. New error codes in the shared shape:
+`fleet_disabled` 503, `node_not_found` 404, `no_node_match` 409,
+`node_drained` 409, `node_offline` 409, `ambiguous_id` 409,
+`node_unavailable` 503, `protocol_unsupported` 400.
+
+**Fleet-mode transport requirement:** the control API leaves loopback, so
+it must be served over TLS — either `edl_api.tls_cert` / `tls_key`
+directly or an explicit `edl_api.trusted_proxy` (reverse proxy terminates
+TLS, API binds a private address). `edl_api.require_auth` is forced on in
+fleet mode; boot refuses plaintext or unauthenticated fleet control.
+
+OpenAPI is updated; eunit asserts every route/method served by
+`edl_api_http` appears in the document and vice versa (existing M4 rule).
+
+## 10. Configuration
+
+| Key | Default | Env | Description |
+|---|---|---|---|
+| `edl_fleet.enabled` | `false` | `EDL_FLEET_ENABLED` | fleet mode |
+| `edl_fleet.role` | `standalone` | `EDL_ROLE` | `standalone | control | node` |
+| `edl_fleet.control_addr` | — | `EDL_CONTROL_ADDR` | control `host:port` (node role) |
+| `edl_fleet.control_listen` | `0.0.0.0:37879` | `EDL_FLEET_CONTROL_LISTEN` | control listener bind |
+| `edl_fleet.data_port` | `37880` | `EDL_FLEET_DATA_PORT` | mTLS data listener |
+| `edl_fleet.tls_dir` | `./fleet` | `EDL_FLEET_TLS_DIR` | CA/cert/key directory |
+| `edl_fleet.labels` | `[]` | `EDL_FLEET_LABELS` | `k=v,k=v` |
+| `edl_fleet.name` | node name | `EDL_FLEET_NAME` | display name |
+| `edl_fleet.token_ttl` | `600` | `EDL_FLEET_TOKEN_TTL` | seconds |
+| `edl_fleet.max_nodes` | `64` | `EDL_FLEET_MAX_NODES` | fleet size cap |
+| `edl_fleet.max_tokens` | `100` | `EDL_FLEET_MAX_TOKENS` | outstanding tokens |
+| `edl_fleet.max_tasks_per_node` | `8` | `EDL_FLEET_MAX_TASKS_PER_NODE` | placement capacity |
+| `edl_fleet.max_fleet_peers_per_torrent` | `4` | `EDL_FLEET_MAX_FLEET_PEERS` | fleet peers per torrent |
+| `edl_fleet.max_transfers_per_node` | `4` | `EDL_FLEET_MAX_TRANSFERS` | concurrent data-channel transfers |
+| `edl_fleet.fs_roots` | `[]` | `EDL_FLEET_FS_ROOTS` | browsable roots; default `allowed_dirs`, else `download_dir` |
+| `edl_fleet.fs_max_entries` | `500` | `EDL_FLEET_FS_MAX_ENTRIES` | cap per directory listing |
+| `edl_fleet.relay_enabled` | `true` | `EDL_FLEET_RELAY` | control-relayed data fallback |
+| `edl_fleet.proxy_enabled` | `true` | `EDL_FLEET_PROXY` | HTTP/HTTPS tunnel proxy mode |
+| `edl_fleet.proxy_ports` | `[80, 443]` | `EDL_FLEET_PROXY_PORTS` | tunnel target ports |
+| `edl_fleet.seed_to_fleet` | `true` | `EDL_FLEET_SEED_TO_FLEET` | serve fleet peers |
+| `edl_fleet.fetch_back` | `true` | `EDL_FLEET_FETCH_BACK` | default for transfer delegation |
+| `edl_fleet.egress_rules` | `[]` | `EDL_FLEET_EGRESS_RULES_FILE` | ordered delegation rules |
+
+All keys get sys.config defaults, README config-table rows and `EDL_*`
+overrides per the M5 rule. Fleet mode also requires the `edl_api` TLS/auth
+settings described in §9.
+
+## 11. Module layout
+
+```
+apps/base/edl_fleet_core/    pure: edl_fleet_wire (frame encode/decode),
+                             token hash/TTL check, hello validation,
+                             label/selector and egress-rule matching,
+                             chunk manifest, fleet peer-ID prefix
+apps/base/edl_fleet/         behavior: edl_fleet_sup, edl_fleet_ctl
+                             (control listener + sessions),
+                             edl_fleet_node (dial/reconnect/task sync),
+                             edl_fleet_registry (node table + tokens),
+                             edl_fleet_dispatch (placement + forwarded
+                             ops), edl_fleet_data (mTLS listener),
+                             edl_fleet_relay (bounded pipe),
+                             edl_fleet_proxy (tunnel), edl_fleet_transfer
+                             (chunk fetch/serve)
+apps/base/edl_api/src/       edl_api_fleet.erl (+ fleet routes in
+                             edl_api_http)
+```
+
+`edl_engine` stays protocol-agnostic: `edl_fleet_node` drives it through
+the existing session API; fleet code never reaches into torrent/peer
+processes except by starting normal downloads. Pure modules carry golden
+vectors; behavior modules are tested on a loopback fleet.
+
+Join tooling ships with the release: `edl fleet init` (CA, control cert,
+first token), `edl fleet issue --name <node>` (node cert from the CA) and
+`edl fleet join --control <host:port> --token <t>` (write the node
+config/identity). Without it, per-device certificate bootstrapping is the
+main adoption blocker.
+
+## 12. Failure model and bounds
+
+| Failure | Behaviour |
+|---|---|
+| Node crash / session loss | `node_lost`; tasks `node_offline` (stale); local tasks keep running; re-hello reconciles |
+| Control crash | nodes reconnect with backoff; control reloads nodes/tasks from JSON; hello re-admits |
+| Direct data path blocked | relay fallback through the control, bounded and rate-limited; if relay is disabled the transfer waits for direct reachability |
+| Executor lost mid-fetch/tunnel | owner `error delegate_lost`; chunk progress kept for manual retry |
+| Token store lost | outstanding tokens invalid; mint new ones; admitted nodes stay |
+| Slow node | forwarded ops time out at 2 s → 503; snapshots bounded ≤ 2 Hz; no coordinator blocking |
+| Hostile hello / frame / task spec | rejected at the boundary; never crashes registry or node |
+| Data-channel abuse | mTLS + member/owner authorization; per-connection, per-node and relay caps; rate limiter; proxy ports allow-listed |
+| API exposure | fleet mode refuses plaintext or unauthenticated control API |
+
+No unbounded queues: task tables, token tables, snapshot maps, relay
+windows and transfer windows are capped; every monitor `DOWN` is handled;
+fire-and-forget workers are monitored.
+
+## 13. Delivery plan
+
+- [ ] **M11.1 Mesh, registry and tooling.** Roles, mTLS control protocol,
+      tokens, hello/heartbeat, reconnect, drain, `/api/fleet/*`,
+      persistence, `edl fleet init|issue|join`. Gate: a 3-node loopback
+      fleet joins/loses/rejoins with stable identity; bad/expired/used
+      tokens rejected; plaintext refused; a Windows node completes the
+      same join flow; tooling produces a working fleet from scratch.
+- [ ] **M11.2 Placement and federation.** Owner/executor resolution,
+      capacity tie-break, task records, snapshot merge, forwarded ops,
+      folder picker (`/api/fs` and `/api/fleet/nodes/:id/fs` with
+      root-confined `fs_list` forwarding), SSE events, error codes,
+      OpenAPI, control-API TLS + enforced auth. Gate: a task targeted at
+      node B runs there; a user can browse node B's directories within its
+      roots; control list/status/actions work; node loss isolated;
+      plaintext API refused.
+- [ ] **M11.3 Fleet-private exchange.** Availability map, mTLS data
+      listener, BT-over-fleet peers, generic chunk protocol + manifest,
+      relay fallback, seed_to_fleet, private-torrent exclusion. Gate:
+      node B completes a BT download from node A with no public peers;
+      pieces verified; the same works with direct connectivity blocked
+      via relay; private torrent never served.
+- [ ] **M11.4 Delegated egress.** Egress rules, explicit delegation,
+      proxy mode for HTTP/HTTPS, transfer/fetch-back for BT/ed2k,
+      resumable chunks, failure semantics. Gate: a rule-matched HTTPS task
+      streams through the executor tunnel with local storage/resume; a BT
+      task delegates and fetches back verified; interruption resumes;
+      executor loss → `delegate_lost`.
+- [ ] **M11.5 Hardening and docs.** Bounds/rate-limit review, security
+      pass, README fleet/config sections, operations guide, full
+      acceptance run, `rebar3 eunit` + `rebar3 xref` green.
+
+Dependencies: M11.1–M11.2 need only M4/M6 (both done) and can proceed in
+parallel with M7–M9; the fleet must not starve protocol completeness.
+M11.3's BT path is independent of M7–M9; its ed2k path waits for M8.
+M11.4 is independent of M7–M9.
+
+### 13.1 M11.1 work breakdown
+
+**Scope.** The control mesh only: roles, mTLS control protocol, token
+admission, heartbeat, reconnect, drain, node registry and persistence,
+`/api/fleet/*`, standalone rejection of placement fields, and join
+tooling. Placement, snapshots, the data channel, relay and proxy stay in
+M11.2–M11.4.
+
+**New code map**
+
+| App | Module | Responsibility |
+|---|---|---|
+| `edl_fleet_core` | `edl_fleet_wire` | frame codec: 8-byte header, type table, length caps |
+| | `edl_fleet_tokens` | token id/secret generation, SHA-256 hash, format/expiry checks |
+| | `edl_fleet_hello` | hello validation, normalization and bounds |
+| `edl_fleet` | `edl_fleet_app` / `edl_fleet_sup` | role-based startup; `standalone` starts no processes |
+| | `edl_fleet_config` | env parse/validate; `control`/`node` require `enabled` + `tls_dir` |
+| | `edl_fleet_tls` | server/client TLS options from CA/cert/key files |
+| | `edl_fleet_registry` | node ETS table, token store, admission, heartbeat, drain/labels, events, persistence |
+| | `edl_fleet_ctl` | ranch `ranch_ssl` listener (one per control) |
+| | `edl_fleet_ctl_session` | `ranch_protocol`: hello/admission, frame loop, ping/pong, drain delivery |
+| | `edl_fleet_node` | client: identity, dial, hello, heartbeat, reconnect/backoff, task-sync stub |
+| | `edl_fleet_store` | JSON persistence (`fleet-nodes.json`, node `fleet.json`), validated on read |
+| | `edl_fleet` | facade used by the API and tooling |
+| | `edl_fleet_cli` | `init`, `issue`, `join`, `token` commands |
+| `edl_api` | `edl_api_fleet*` | summary, nodes and tokens handlers, routes, OpenAPI |
+| `edl_daemon` | — | `sys.config` defaults, `edl_config` env mappings, release app list, CLI wiring |
+
+**Frame types (M11.1)**
+
+| Type | Value | Direction | Payload |
+|---|---|---|---|
+| `hello` | 1 | node → control | JSON hello (schema below) |
+| `admitted` | 2 | control → node | `{session_id, heartbeat_interval, heartbeat_timeout}` |
+| `rejected` | 3 | control → node | `{reason}` |
+| `ping` / `pong` | 4 / 5 | both | empty |
+| `task_list` | 12 | node → control | `[{id, spec_digest, state, bytes}]` (empty in M11.1) |
+| `drain` / `undrain` | 13 / 14 | control → node | empty |
+| `error` | 17 | both | `{code, message}` |
+
+Reserved for later stages: `task_start` 6, `task_stop` 7, `op` 8,
+`op_reply` 9, `snapshot` 10, `event` 11, `peers` 15, `authorize` 16,
+`data_hello` 18, `tunnel_open`/`tunnel_ready` 19–20, `chunk` 21,
+`manifest` 22, `data_error` 23, `relay_open`/`relay_ready` 24–25.
+
+**Hello schema**
+
+| Field | Type | Bounds |
+|---|---|---|
+| `proto` | integer | `1` |
+| `token` | string | 64 lowercase hex characters |
+| `node_id` | string | 32 lowercase hex characters |
+| `name` | string | 1–64 printable bytes |
+| `labels` | object | ≤ 32 entries, key/value 1–64 bytes |
+| `protocols` | array | subset of `bittorrent`, `http`, `https`, `ftp`, `ed2k` |
+| `capacity` | integer | 1–64 |
+| `version` | string | ≤ 32 bytes |
+
+**Session rules**
+
+- `hello` must be the first frame, within 10 s of TLS setup; control
+  frames are capped at 64 KiB.
+- Admission validates the token hash (single-use, TTL on the control
+  clock), the hello shape and the fleet cap; it replies `admitted` or
+  `rejected` and closes.
+- Heartbeat: the control sends `ping` every 15 s and closes after 45 s
+  without `pong`; interval and timeout travel in `admitted` so tests can
+  shorten them.
+- The node reconnects with 1 s → 60 s exponential backoff plus jitter;
+  identity persists in `<state_dir>/fleet.json` (16-byte random id,
+  created once).
+- Unknown frame types or malformed payloads produce an `error` frame and
+  a close; they never crash the listener or registry.
+- Drain is registry state plus a `drain` frame; it does not disconnect
+  the node.
+
+**Registry record** (public ETS `edl_fleet_nodes`):
+`#{id, name, labels, protocols, capacity, version, connected, drained,
+pid, connected_at, last_seen, tasks}`. Tokens live only in the registry
+state as `hash => {id, expires_at, used}`; they are never persisted or
+returned by the API.
+
+**Persistence**
+
+- `state_dir/fleet-nodes.json`: identity, labels, protocols, capacity and
+  drain flag per node; atomic write (temp file + rename), validated on
+  load, unknown fields dropped.
+- Node `state_dir/fleet.json`: node id + display name.
+- The token store is deliberately not persisted: a control restart
+  invalidates outstanding tokens, and admitted nodes re-hello.
+
+**API (M11.1)**
+
+| Method | Path | Success | Errors |
+|---|---|---|---|
+| GET | `/api/fleet` | `{enabled, role, nodes, connected_nodes, tokens}` | 503 `fleet_disabled` |
+| GET | `/api/fleet/nodes` | `{nodes: [...]}` | 503 `fleet_disabled` |
+| GET | `/api/fleet/nodes/:id` | node object | 404 `node_not_found`, 503 `fleet_disabled` |
+| PATCH | `/api/fleet/nodes/:id` | updated node (`labels`, `drained`) | 400 validation, 404, 503 |
+| POST | `/api/fleet/tokens` | `{id, token, expires_at}` | 503 `fleet_disabled` |
+| GET | `/api/fleet/tokens` | `{tokens: [{id, expires_at}]}` | 503 `fleet_disabled` |
+
+- Standalone role: every `/api/fleet*` route answers 503
+  `fleet_disabled`; `POST /api/downloads` carrying `node`, `node_labels`,
+  `delegate_to`, `delegate_labels`, `delegate_mode` or `fetch_back`
+  answers 400 `fleet_disabled`.
+- Control role refuses to boot unless the API is TLS-terminated
+  (`edl_api.tls_cert`/`tls_key` or `edl_api.trusted_proxy`) and auth is
+  enforced (`edl_api.require_auth` forced on).
+- OpenAPI gains `FleetSummary`, `FleetNode` and `FleetToken` schemas; the
+  API test asserts every fleet route/method is documented and vice versa.
+
+**Config (M11.1 keys)**
+
+| Key | Default | Env |
+|---|---|---|
+| `edl_fleet.enabled` | `false` | `EDL_FLEET_ENABLED` |
+| `edl_fleet.role` | `standalone` | `EDL_ROLE` |
+| `edl_fleet.control_addr` | — | `EDL_CONTROL_ADDR` |
+| `edl_fleet.control_listen` | `"0.0.0.0:37879"` | `EDL_FLEET_CONTROL_LISTEN` |
+| `edl_fleet.data_port` | `37880` | `EDL_FLEET_DATA_PORT` |
+| `edl_fleet.tls_dir` | `"./fleet"` | `EDL_FLEET_TLS_DIR` |
+| `edl_fleet.state_dir` | `"./state"` | `EDL_STATE_DIR` (shared) |
+| `edl_fleet.labels` | `[]` | `EDL_FLEET_LABELS` |
+| `edl_fleet.name` | node name | `EDL_FLEET_NAME` |
+| `edl_fleet.token_ttl` | `600` | `EDL_FLEET_TOKEN_TTL` |
+| `edl_fleet.max_nodes` | `64` | `EDL_FLEET_MAX_NODES` |
+| `edl_fleet.max_tokens` | `100` | `EDL_FLEET_MAX_TOKENS` |
+
+`data_port` is reserved in M11.1 (the data listener arrives in M11.3);
+`control_addr` is required for the node role.
+
+**Tooling**
+
+- `edl fleet init [--dir <tls_dir>]` — creates the CA, the control
+  certificate/key and the first token; writes the control identity;
+  refuses to overwrite existing key material.
+- `edl fleet issue --name <node>` — signs a node certificate from the CA
+  and prints the bundle path.
+- `edl fleet join --control <host:port> --token <token>` — checks
+  reachability and the token, writes the node identity/config, and does
+  not start the daemon.
+- Certificate generation uses the `openssl` binary; if it is absent the
+  command prints the equivalent commands and exits non-zero without
+  leaving partial state. No new Erlang dependency.
+
+**Test matrix**
+
+| Layer | Tests |
+|---|---|
+| Pure | frame golden vectors (encode/decode, split frames, oversize, unknown type); token hash/format/expiry; hello valid/invalid/bounds |
+| Mesh | loopback control + 2 nodes over mTLS with test-generated certs (no committed keys): join, labels/capacity, kill → offline, reconnect → same identity, heartbeat timeout, token single-use/expired, drain/undrain |
+| API | standalone 503s and placement-field 400; control-role GET/PATCH/POST over `httpc`; OpenAPI fleet parity |
+| Tooling | `init`/`issue`/`join` end-to-end against a test control; refusal to overwrite an existing CA |
+| Platform | manual Windows node join checklist (service account, paths, firewall) |
+
+**Sequencing**
+
+1. Apps/skeleton + config/env + `sys.config` + release wiring.
+2. `edl_fleet_core` codecs + golden vectors.
+3. Registry + persistence + events.
+4. Control listener/session (mTLS, admission, heartbeat) + node agent
+   (reconnect).
+5. API routes + OpenAPI + standalone rejection + API TLS/auth
+   enforcement.
+6. CLI `init|issue|join`.
+7. Loopback integration tests + tooling tests.
+8. Windows node checklist, README/operations docs, full
+   `rebar3 eunit`/`xref`/gitleaks run.
+
+**Exit criteria for M11.1.** A 3-node loopback fleet joins, is lost and
+rejoins with stable identity; the token lifecycle is enforced; plaintext
+is refused; `/api/fleet/*` works in control role and 503s in standalone;
+tooling produces a working fleet from scratch; a Windows node completes
+the join flow; compile, eunit and xref are green.
+
+### 13.2 Later-stage task lists
+
+- **M11.2 Placement and federation.** Owner/executor resolution with
+  capacity tie-break; task records keyed `{owner, id}`; snapshot merge in
+  ETS; forwarded ops with a 2 s timeout; SSE federation with `node` set;
+  new error codes; API TLS/auth enforcement verified end to end.
+- **M11.3 Fleet-private exchange.** Availability map; mTLS data
+  listener; BT-over-fleet peers with the fleet peer-ID prefix; generic
+  chunk protocol + SHA-256 manifest; bounded control relay; seed_to_fleet;
+  private-torrent exclusion.
+- **M11.4 Delegated egress.** Egress rules and `delegate_mode`; proxy
+  tunnel for HTTP/HTTPS; transfer + fetch-back for BT/ed2k; resumable
+  chunks; delegate-loss semantics.
+- **M11.5 Hardening and docs.** Bounds and rate-limit review; security
+  pass; README fleet/config sections; operations guide; full acceptance
+  run and secret scan.
+
+## 14. Test plan
+
+- **Mesh:** loopback fleet (control + 2 nodes) over the mTLS control
+  protocol with certs generated at test setup (no committed private
+  keys); token lifecycle; hello/frame validation; heartbeat timeout;
+  reconnect/reconciliation; drain; join tooling end-to-end.
+- **Placement:** selectors, tie-break, every error code; forwarded
+  actions; folder picker within roots (traversal, symlink escape,
+  missing path, entry cap); SSE events; node-down isolation.
+- **Exchange:** BT fleet-peer download with hash verification; relay
+  path exercised with direct connectivity disabled; generic chunk
+  transfer with manifest tamper detection; private-torrent exclusion;
+  bounds under churn.
+- **Delegation:** egress-rule matching (host suffix, URL prefix, tracker);
+  proxy tunnel for HTTPS (local storage/resume, port allow-list);
+  fetch-back verified and resumable; BT delegation; executor loss.
+- **Security:** unauthorized data-channel fetch/tunnel rejected; node API
+  loopback-only when fleet-managed; plaintext control/data refused;
+  plaintext or unauthenticated control API refused.
+- **Docs:** README config table matches code; OpenAPI route parity test.
+
+## 15. Security and privacy review
+
+- **Least privilege:** the control protocol carries only defined message
+  types — no remote code execution surface, unlike OTP distribution.
+- Fleet links are mTLS; admission needs a single-use token; the control
+  API keeps bearer auth, CSRF origin checks, body caps and, in fleet
+  mode, TLS.
+- The node-local API is loopback-only (or disabled) when fleet-managed.
+- Task specs, labels, selectors, rules, frames, snapshots and persisted
+  JSON are untrusted input: validate shape and ranges at both ends.
+- Relay and proxy surfaces are member-authorized, port-restricted,
+  time-bounded and rate-limited; the control stores no file bytes.
+- No machine-specific data is collected automatically beyond operator
+  labels; logs never contain tokens, cookies or private keys.
+- Delegation is explicit and audited (`delegation_rule`, `task_delegated`);
+  the feature stays neutral — no built-in blocklists or circumvention
+  specifics — so it remains a general "run this where egress is better"
+  capability.
+
+## 16. Decisions and open questions
+
+- **Control transport: custom mTLS protocol, not OTP distribution.**
+  Personal devices change the threat model: dist grants every admitted
+  node RPC over the whole control node, which is fine for a server-only
+  fleet but not for laptops and desktops. A framed, typed protocol gives
+  least privilege, one framing codec shared with the data channel, no
+  epmd/cookie/long-name operations, and the same behaviour on Windows.
+  Fleet semantics (roles, hello admission, drain, reconnect) are kept.
+- **Delegated results:** proxy mode for HTTP/HTTPS (task stays local,
+  bytes cross the restricted leg once, resume preserved); transfer +
+  fetch-back for BT/ed2k, where a remote swarm peer cannot be proxied
+  cleanly. `delegate_mode` overrides the default; `fetch_back: false`
+  keeps the artifact remote in transfer mode.
+- **Data plane:** direct-first with a bounded, rate-limited control relay
+  fallback; a tailnet is recommended when available and makes relay
+  unnecessary.
+- **Control API:** TLS and enforced auth are mandatory in fleet mode;
+  boot refuses otherwise.
+- **Prioritization:** M11 is a second product track; M11.1–M11.2 may run
+  in parallel with M7–M9 but must not displace DHT/magnet/ed2k/v2.
+- Open: FTP over the proxy (deferred until data connections can be
+  tunnelled safely); egress-rule precedence when both `tracker_host` and
+  `host_suffix` match (first rule wins today); whether drained nodes
+  should auto-exit after a grace period (no, in M11).

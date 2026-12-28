@@ -671,6 +671,373 @@ obfuscation, NAT traversal (M10).
 
 ---
 
+## M11 — Distributed fleet: control plane + nodes (⬜)
+
+**Goal:** one fleet of devices running the same release: a control plane
+places downloads on nodes, nodes join over an authenticated mTLS control
+mesh, contribute to public BitTorrent/ed2k swarms, exchange pieces with
+fleet peers (direct, with a control-relayed fallback), and execute
+delegated downloads for nodes whose local network policy blocks a source
+— proxying HTTP/HTTPS and fetching back verified BT/ed2k artifacts.
+
+Working design, message shapes and delivery order:
+[docs/FLEET.md](FLEET.md). Depends on M4 and M6 (both done); the ed2k
+fleet path tracks M8.
+
+### Spec
+
+**1. Roles**
+
+- One release, role from `EDL_ROLE`: `standalone` (default, today's
+  behaviour), `control` (control listener, fleet API, node registry,
+  placement, tokens, relay/proxy, plus a local engine for control-local
+  tasks) and `node` (local engine + fleet agent; local API loopback-only
+  or disabled). A single device runs control + node without a fleet.
+- New apps: `apps/base/edl_fleet_core` (pure: wire framing, tokens, hello
+  validation, selector/egress-rule matching, chunk manifest) and
+  `apps/base/edl_fleet` (behavior: control listener, node agent,
+  registry, dispatch, data listener, relay, proxy, transfers). Fleet API
+  handlers in `edl_api`.
+
+**2. Control mesh (authenticated mTLS, least privilege)**
+
+- A dedicated framed mTLS control protocol — not OTP distribution, which
+  grants every admitted node RPC over the control. The control listens on
+  `edl_fleet.control_listen` (default `0.0.0.0:37879`); nodes dial
+  `edl_fleet.control_addr`; fleet CA + per-node certs in
+  `edl_fleet.tls_dir`; plaintext refused.
+- Admission: the control mints single-use, TTL-bound join tokens
+  (`POST /api/fleet/tokens`, hashed at rest); a node's `hello` carries
+  token, persisted node id, labels, protocols, capacity and version.
+  Bad/expired/used token or invalid hello → reject + disconnect; no
+  anonymous joins.
+- Stable node identity across restarts; heartbeat 15 s with a 45 s
+  timeout; reconnect with 1 s → 60 s backoff; both sides monitor the
+  session. On loss the node keeps its tasks running and the control marks
+  them `node_offline` (stale); re-hello reconciles task lists and resumes
+  snapshots.
+- `PATCH /api/fleet/nodes/:id` supports labels and `drained` (drain
+  blocks placement, running tasks continue). Events: `node_joined`,
+  `node_lost`, `node_drained`, `node_undrained`, `task_adopted`.
+
+**3. Task placement**
+
+- `POST /api/downloads` gains `node` / `node_labels` (owner) and
+  `delegate_to` / `delegate_labels` (executor), plus `delegate_mode` and
+  `fetch_back`. Omitted owner → local; omitted delegation → executor =
+  owner.
+- Candidates must be online, not drained, protocol-capable and under
+  capacity; tie-break by load then node id. Errors: `node_not_found` 404,
+  `no_node_match` / `node_drained` / `node_offline` 409,
+  `protocol_unsupported` 400.
+- Fleet task key `{owner, id}`; task records and node identities persist
+  as JSON in the state dir and are validated on read.
+- Folder picker: `GET /api/fs` and `GET /api/fleet/nodes/:id/fs` list a
+  node's directories within `edl_fleet.fs_roots` (default `allowed_dirs`,
+  else `download_dir`); paths are canonicalized, traversal and symlink
+  escapes rejected, entries capped (`fs_max_entries`, default 500), and
+  remote listings are forwarded as `fs_list` operations with a 5 s
+  timeout. Entries expose names, types, sizes and mtimes only.
+
+**4. Status federation and forwarded operations**
+
+- Nodes publish the existing compact snapshots (≤ 2 Hz) over the control
+  session; the control merges them with control-local state in one ETS
+  read. `GET /api/downloads` items carry `node`, `delegated_to`,
+  `delegate_mode`, `origin`, `fetch_back`; `?node=` disambiguates ids,
+  else `409 ambiguous_id`.
+- Pause/resume/remove/file-selection/limits are forwarded with a 2 s
+  timeout; timeout or node down → `503 node_unavailable` without
+  modifying the task. Node events are re-published with `node` set;
+  fleet events added: `task_delegated`.
+
+**5. Fleet-private piece exchange**
+
+- Every node joins public swarms over its own egress (trackers, DHT, PEX,
+  ed2k servers/Kad) and seeds completed files publicly.
+- The control maintains an availability map (node → info-hash / ed2k root
+  hash) and answers peer queries. A node missing pieces connects to a
+  fleet peer's mTLS data listener and runs the standard BitTorrent wire
+  protocol with a fleet peer-ID prefix (`-EDFL01-`); existing peer code
+  verifies every piece. ed2k fleet exchange follows the same shape once
+  M8 lands.
+- Direct-first with a bounded, rate-limited **control relay fallback**
+  for NATed nodes (`edl_fleet.relay_enabled`); the control never
+  persists relayed bytes.
+- HTTP/FTP artifacts use a framed chunk protocol with a SHA-256 manifest
+  (1 MiB chunks, 4 MiB window); `edl_fleet.seed_to_fleet` (default true)
+  enables serving fleet peers. Private torrents never enter the map and
+  are never served over the fleet channel (BEP-27).
+- Bounds: max 4 fleet peers per torrent, 4 transfers per node, relay
+  window 4 MiB, handshake timeout 10 s, all transfers through the
+  existing rate limiter.
+
+**6. Delegated egress (proxy and transfer)**
+
+- Ordered `edl_fleet.egress_rules` (`host_suffix`, `url_prefix`,
+  `tracker_host` → node or labels) select an executor when no explicit
+  delegation is given; the matched rule is recorded and emitted in
+  `task_delegated`. Delegation is never silent.
+- **Proxy mode** (default for HTTP/HTTPS): the task stays on the owner
+  and streams through a member-authorized tunnel on the executor's data
+  listener (direct or control-relayed); storage, progress and resume stay
+  local; tunnel targets are port-restricted (`edl_fleet.proxy_ports`,
+  default 80/443).
+- **Transfer mode** (default for BT/ed2k): the executor downloads with
+  its own egress; `fetch_back` (default true) delivers pieces/artifacts
+  to the owner with normal hash/chunk verification and chunk-granularity
+  resume (`phase: "fetch_back"`). `fetch_back: false` keeps it remote.
+- Executor loss → `error delegate_lost`; no automatic re-delegation. The
+  control relays data only as the bounded fallback above.
+
+**7. Security and bounds**
+
+- Least-privilege control protocol (typed frames only, no RPC surface);
+  fleet traffic is mTLS-only; join tokens are single-use and expire.
+- In fleet mode the control API must be TLS (`edl_api.tls_*` or a trusted
+  reverse proxy) with auth enforced; boot refuses plaintext or
+  unauthenticated fleet control.
+- A fleet-managed node binds its local API to loopback or disables it.
+- Task specs, labels, selectors, rules, frames and persisted JSON are
+  validated at both ends; task, token, snapshot, relay and transfer
+  structures are capped; every monitor `DOWN` is handled.
+
+### Acceptance
+
+- [ ] Three-node loopback fleet over the mTLS control protocol: token
+      join, hello labels/capacity, kill → `node_lost`, restart → same
+      identity re-admitted; drain/undrain honoured by placement; join
+      tooling (`edl fleet init|issue|join`) produces a working fleet; a
+      Windows node completes the same join flow.
+- [ ] A task targeted at node B from the control API executes on B;
+      control list/status/actions work; node loss is isolated.
+- [ ] Folder picker: browsing a node's directories works within its
+      roots, defaults to its download dir, rejects traversal and symlink
+      escapes, caps entries, and falls back to the local daemon in
+      standalone mode.
+- [ ] Label-selector placement and load tie-break; unknown node → 404; no
+      match → 409; drained/offline nodes never selected.
+- [ ] Fleet-private exchange: node B completes a BT download from node A
+      with no public peers; pieces hash-verified; the same works with
+      direct connectivity blocked via the control relay; private torrents
+      never exchanged.
+- [ ] Delegation: a rule-matched HTTPS task streams through the executor
+      tunnel with local storage/resume; a BT task delegates and fetches
+      back verified, resumable chunks; `fetch_back: false` keeps it
+      remote; executor loss → `delegate_lost`.
+- [ ] Bad/expired/used tokens rejected; plaintext control/data refused;
+      unauthorized fetch/tunnel rejected; plaintext or unauthenticated
+      control API refused; node API loopback-only.
+- [ ] Golden vectors for framing, tokens, selectors, rule matching and
+      manifests; `rebar3 eunit`, `rebar3 xref` green; README fleet/config
+      sections and operations docs updated.
+
+Out of scope: multi-control-plane HA, cross-fleet federation, automatic
+re-delegation, NAT-traversal protocols (direct + relay only), and
+scheduling beyond explicit/selector placement.
+
+---
+
+## M12 — MCP server for agent management (⬜)
+
+**Goal:** expose edl to AI agents as a Model Context Protocol server
+(revision 2026-07-28, Streamable HTTP) with dual-era legacy support:
+tools for download, config and fleet management, `edl://` resources, and
+subscription streams for state changes — authenticated, loopback-bound
+and spec-exact.
+
+Working design and delivery order: [docs/MCP.md](MCP.md). Depends on M4
+and M6 (both done); fleet tools and resources track M11.
+
+### Spec
+
+**1. Transport and protocol**
+
+- A single `POST /mcp` endpoint on the existing Cowboy listener. Each
+  request is its own POST answered with one JSON object or a
+  request-scoped SSE stream; notification POST → `202 Accepted`;
+  `GET`/`DELETE` → `405`; modern requests have no session; SSE responses
+  set `X-Accel-Buffering: no`.
+- JSON-RPC 2.0 with non-null unique request IDs; every result carries
+  `resultType` (`"complete"` in M12).
+- Per-request `_meta`: `io.modelcontextprotocol/protocolVersion` and
+  `clientCapabilities` are required (missing → HTTP 400 + `-32602`); a
+  request needing an undeclared client capability → `-32021`.
+- Headers: `MCP-Protocol-Version` must match the body (mismatch → 400 +
+  `-32020`); `Mcp-Method` is required on every request and `Mcp-Name` on
+  `tools/call`/`resources/read`, with `=?base64?...?=` sentinel decoding;
+  mismatches → `-32020`.
+- Version negotiation: `supportedVersions` is
+  `["2026-07-28", "2025-11-25"]`; an unsupported version → `-32022` with
+  `supported`/`requested`; `server/discover` returns versions,
+  capabilities, `serverInfo` and `instructions`.
+- Dual-era: a legacy `initialize` request selects 2025-11-25 semantics for
+  that client (`Mcp-Session-Id`, `notifications/initialized`, legacy
+  `GET`/`DELETE` and standalone SSE stream); modern and legacy clients
+  coexist on the endpoint.
+
+**2. Server surface**
+
+- Capabilities: `tools` (static set, `listChanged: false`) and
+  `resources` (`listChanged: true`, `subscribe: true`); no prompts;
+  `serverInfo` is `{name: "edl", version}`.
+- Tools: `list_downloads`, `get_download`, `add_download` (URL or base64
+  torrent), `pause_download`, `resume_download`, `remove_download`,
+  `get_download_files`, `set_download_file_priorities`,
+  `set_download_limits`, `get_config`, `set_config`; fleet tools
+  (`list_fleet_nodes`, `get_fleet_node`, `drain_fleet_node`) appear when
+  the fleet is enabled, with admin operations gated. Every tool has a
+  JSON Schema 2020-12 input/output schema, annotations, and returns
+  `structuredContent` plus a text block.
+- Resources: `edl://downloads`, `edl://downloads/{id}`, `edl://config`,
+  `edl://fleet/nodes`; `resources/templates/list` advertises the download
+  template; a missing resource → `-32602` with `data.uri`, never an
+  empty `contents`.
+- Subscriptions: `subscriptions/listen` accepts `resourcesListChanged`
+  and `resourceSubscriptions`; the server sends
+  `notifications/subscriptions/acknowledged` first with the subscription
+  ID, then `notifications/resources/updated` and
+  `notifications/resources/list_changed` on that stream; closing the
+  stream cancels; graceful shutdown sends a final response. Streams are
+  bounded (count, URIs, mailbox).
+- Errors: unknown tool → `-32602`; engine/validation failures → tool
+  results with `isError: true`; unknown method → HTTP 404 + `-32601`.
+
+**3. Security**
+
+- Bearer-token auth on every request (custom strategy permitted by the
+  specification); missing/invalid → `401` with `WWW-Authenticate`; tokens
+  never travel in query strings.
+- `Origin` validation (invalid → `403`), loopback bind by default, MCP
+  body cap, per-token rate limit, bounded subscriptions, tool-call
+  timeouts.
+- Validate every tool argument against its schema; sanitize outputs;
+  treat annotations as untrusted; audit-log tool calls without argument
+  contents.
+
+**4. Config and modules**
+
+- `edl_mcp.*` keys with `EDL_MCP_*` overrides: `enabled` (default
+  `false`), `path`, `auth_token` (falls back to `edl_api.auth_token`),
+  `allowed_origins`, `max_body`, `rate_limit`, `max_subscriptions`,
+  `max_subscription_uris`, `fleet_admin`, `legacy_enabled`.
+- New apps: `apps/base/edl_mcp_core` (pure: JSON-RPC codec, `_meta`
+  validation, header codec with base64 sentinel, tool/resource
+  definitions) and `apps/base/edl_mcp` (behavior: `/mcp` handler,
+  dispatch, tools, resources, subscriptions, legacy era). The route is
+  mounted in `edl_api` after auth/CORS. No new dependencies.
+
+### Acceptance
+
+- [ ] A loopback modern client completes `server/discover`, `tools/list`
+      and `tools/call` for every tool, `resources/list`,
+      `resources/templates/list`, `resources/read` and
+      `subscriptions/listen` (acknowledged first, updates and list changes
+      delivered, cancellation works).
+- [ ] Header/body validation: missing or mismatched
+      `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` → 400 + `-32020`;
+      base64-sentinel names decode; missing `_meta` → `-32602`;
+      unsupported version → `-32022` with `supported`; unknown method →
+      404 + `-32601`.
+- [ ] Transport: notification POST → 202; GET/DELETE → 405; JSON and SSE
+      response modes both work; request-scoped streams end with the final
+      response.
+- [ ] A legacy `initialize` client gets a session and completes the
+      legacy tool/resource flows while a modern client works concurrently.
+- [ ] Auth, Origin validation, rate limit and body cap are enforced; fleet
+      tools appear only when the fleet is enabled and admin tools stay
+      gated.
+- [ ] Golden vectors for JSON-RPC, headers and `_meta`; `rebar3 eunit`,
+      `rebar3 xref` and gitleaks green; README and operations docs updated.
+
+Out of scope: prompts, sampling/elicitation/roots, logging, MCP
+extensions (Tasks/Skills/Apps), stdio transport, an OAuth 2.1
+authorization server, and the deprecated HTTP+SSE transport.
+
+---
+
+## M13 — Dashboard client: FastAPI + React (⬜)
+
+**Goal:** a separate client application for humans: a Python FastAPI
+backend-for-frontend (credential custody, session auth, SSE fan-out,
+fleet-aware aggregation) plus a React SPA (overview, downloads, fleet,
+settings, events) consuming only edl's public REST + SSE API. Not part of
+the daemon release; MCP is not used for UI data.
+
+Working design and delivery order: [docs/DASHBOARD.md](DASHBOARD.md).
+Depends on M4 and M6 (both done); fleet views track M11 and degrade
+gracefully without it; M12 is not required.
+
+### Spec
+
+**1. Architecture**
+
+- Browser (React SPA) → FastAPI BFF over HTTPS with an HttpOnly session
+  cookie and CSRF token → edl daemon or control plane over REST + SSE,
+  with the edl bearer token held server-side.
+- The BFF is stateless apart from signed sessions; it shapes UI-friendly
+  responses, maps upstream errors and fans out one shared upstream SSE
+  subscription to many browsers with bounded per-client queues. edl
+  remains the source of truth.
+- The SPA is served by the BFF in the default single-container
+  deployment; fleet endpoints 503 on a standalone daemon and the UI hides
+  fleet views cleanly.
+
+**2. Backend (FastAPI)**
+
+- Python 3.12+, FastAPI, Uvicorn, httpx, Pydantic v2, sse-starlette;
+  endpoints for session, downloads (list/add/status/actions/files/limits),
+  config, fleet nodes, SSE events, health and version.
+- Login with the edl token or a dashboard password; signed HttpOnly
+  `SameSite=Strict` sessions; CSRF on every mutation; reverse-proxy
+  authentication as an alternative mode.
+- Upstream errors mapped to 404/409/400/503, unexpected failures to a
+  sanitized 502; rate-limited login and mutations; no tokens in URLs,
+  logs or responses.
+
+**3. Frontend (React)**
+
+- React + TypeScript (strict) + Vite, TanStack Query/Router, Tailwind CSS
+  v4 + shadcn/ui, Recharts, Zustand, zod + react-hook-form, Vitest +
+  Testing Library, Playwright.
+- Pages: Overview, Downloads (list/detail/add/actions/files/limits),
+  Fleet (nodes, labels, drain/undrain), Settings, Events.
+- One SSE hook feeds query invalidation; optimistic pause/resume with
+  rollback; loading/empty/error states throughout.
+- Design standards: one shared column-track grid per page, equal-size
+  cards per row, tables scroll inside their container, drawers go
+  full-width on narrow screens, and a responsive sweep at
+  1900/1440/1280/1024/768 with no horizontal overflow.
+
+**4. Security and packaging**
+
+- Token custody server-side only; CSP, no inline scripts; loopback/private
+  bind by default with TLS at the reverse proxy.
+- Separate repository; multi-stage Docker image (Node build → Python
+  runtime serving the SPA and API); compose with edl for end-to-end
+  tests.
+
+### Acceptance
+
+- [ ] A user can log in, add a URL/torrent download, watch live progress,
+      pause/resume/remove, manage file priorities and limits, and edit
+      global config entirely through the UI.
+- [ ] Fleet views list nodes, labels and capacity and drain/undrain when
+      M11 is enabled; they are hidden cleanly on a standalone daemon.
+- [ ] Sessions are HttpOnly with CSRF-protected mutations; the edl token
+      never appears in browser storage, URLs, logs or the bundle.
+- [ ] SSE updates arrive without manual refresh; reconnect and recovery
+      work after upstream restarts; slow clients do not block others.
+- [ ] The responsive sweep passes on every page with no horizontal
+      overflow; cards share column tracks and equal heights.
+- [ ] Backend contract tests, frontend component tests and Playwright E2E
+      pass; Docker images build; README and docs updated.
+
+Out of scope: download logic, MCP-based UI data, multi-user RBAC, native
+mobile apps, and bundling into the edl release.
+
+---
+
 ## Spec coverage map
 
 | Spec | Stage |
@@ -687,3 +1054,6 @@ obfuscation, NAT traversal (M10).
 | BEP-6 fast extension | M9 (9.1) |
 | BEP-52 BitTorrent v2 / hybrid | M9 (9.2) |
 | BEP-29 uTP, MSE/PE, BEP-17/19 web seeds, IPv6 | M10 💤 |
+| Fleet distribution: control plane/nodes, placement, delegation | M11 |
+| MCP server for agent management (2026-07-28, dual-era) | M12 |
+| Dashboard client: FastAPI BFF + React SPA | M13 |
