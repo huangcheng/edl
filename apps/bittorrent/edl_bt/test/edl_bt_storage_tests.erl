@@ -129,9 +129,18 @@ unreadable_file_test() ->
         %% a missing file is an error when serving, zeros for the hash check
         ok = file:delete(filename:join(Dir, <<"g.bin">>)),
         {ok, Fresh} = edl_bt_storage:new(MI, Dir),
-        ?assertMatch({error, _}, edl_bt_storage:read_block(Fresh, 0, 0, 16)),
+        ?assertEqual({error, enoent}, edl_bt_storage:read_block(Fresh, 0, 0, 16)),
         ?assertEqual({ok, binary:copy(<<0>>, 16)}, edl_bt_storage:read_block_zero_fill(Fresh, 0, 0, 16)),
-        ok = edl_bt_storage:close(Fresh)
+        ok = edl_bt_storage:close(Fresh),
+        %% a file shorter than the piece: the tail is an error when serving
+        %% and zeros for the hash check
+        ok = file:write_file(filename:join(Dir, <<"g.bin">>), binary:copy(<<7>>, 8)),
+        {ok, Short} = edl_bt_storage:new(MI, Dir),
+        ?assertEqual({ok, binary:copy(<<7>>, 8)}, edl_bt_storage:read_block(Short, 0, 0, 8)),
+        ?assertMatch({error, eof}, edl_bt_storage:read_block(Short, 0, 0, 16)),
+        ?assertEqual({ok, <<(binary:copy(<<7>>, 8))/binary, 0:64>>},
+                     edl_bt_storage:read_block_zero_fill(Short, 0, 0, 16)),
+        ok = edl_bt_storage:close(Short)
     after
         edl_bt_test_support:rm_rf(Dir)
     end.

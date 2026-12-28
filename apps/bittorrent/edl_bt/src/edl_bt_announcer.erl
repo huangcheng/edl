@@ -34,9 +34,20 @@ http_announce(Url, Params0) ->
     end,
     Query = maps:with(Keys, Params#{compact => true}),
     Full = edl_bt_tracker:announce_url(Url, Query),
-    case edl_tls:opts() of
-        {ok, TlsOpts} ->
-            HTTPOpts = [{timeout, 15000}, {connect_timeout, 10000}, {ssl, TlsOpts}],
+    %% plain-http trackers need no TLS policy; HTTPS ones fail closed
+    %% without a CA store instead of running unverified
+    Tls = case scheme(Url) of
+              <<"https">> ->
+                  case edl_tls:opts() of
+                      {ok, TlsOpts} -> {ok, [{ssl, TlsOpts}]};
+                      {error, no_ca_store} -> {error, no_ca_store}
+                  end;
+              _ ->
+                  {ok, []}
+          end,
+    case Tls of
+        {ok, SslOpts} ->
+            HTTPOpts = [{timeout, 15000}, {connect_timeout, 10000} | SslOpts],
             case httpc:request(get, {binary_to_list(Full), []}, HTTPOpts, [{body_format, binary}]) of
                 {ok, {{_, 200, _}, _Headers, Body}} ->
                     edl_bt_tracker:parse_response(Body);
@@ -46,7 +57,6 @@ http_announce(Url, Params0) ->
                     {error, {http_error, Reason}}
             end;
         {error, no_ca_store} ->
-            %% fail closed: an unverified tracker is never contacted
             {error, {http_error, no_ca_store}}
     end.
 

@@ -55,3 +55,13 @@ backward_clock_never_yields_debt_test() ->
 
 tokens({_Rate, _Capacity, Tokens, _Last}) ->
     Tokens.
+
+refund_test() ->
+    %% grants that found no work go back, capped at the capacity
+    {true, S1} = edl_rate_limit:allow(edl_rate_limit:new(1000), 4000, 1000),
+    {1000, 4000, Tokens, _} = edl_rate_limit:refund(S1, 3000, 1000),
+    ?assert(Tokens == 3000),
+    {1000, 4000, Full, _} = edl_rate_limit:refund(S1, 9000, 1000),
+    ?assert(Full == 4000),
+    ?assertEqual(unlimited, edl_rate_limit:refund(unlimited, 10, 0)),
+    ok.

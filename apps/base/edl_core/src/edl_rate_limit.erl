@@ -10,9 +10,11 @@
 -module(edl_rate_limit).
 
 
--export([allow/3, new/1]).
+-export([allow/3, new/1, refund/3]).
 
 -type state() :: unlimited | {pos_integer(), pos_integer(), number(), integer() | undefined}.
+-type limiter() :: state().
+-export_type([limiter/0]).
 
 -spec new(non_neg_integer()) -> state().
 new(0) -> unlimited;
@@ -34,3 +36,11 @@ allow({Rate, Capacity, Tokens, Last}, Bytes, NowMs) ->
 elapsed_ms(undefined, _NowMs) -> 0;
 elapsed_ms(Last, NowMs) when NowMs > Last -> NowMs - Last;
 elapsed_ms(_Last, _NowMs) -> 0.
+
+%% Give back bytes that were granted but not used (a request batch that
+%% found less work than it asked for); never above the capacity.
+-spec refund(limiter(), non_neg_integer(), integer()) -> limiter().
+refund(unlimited, _Bytes, _NowMs) -> unlimited;
+refund({Rate, Capacity, Tokens, Last}, Bytes, NowMs) ->
+    Elapsed = elapsed_ms(Last, NowMs),
+    {Rate, Capacity, erlang:min(Capacity, Tokens + Bytes + Elapsed * Rate / 1000), NowMs}.

@@ -208,7 +208,17 @@ read_slices(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) ->
 %% Open descriptors are cached in a bounded LRU: a torrent with thousands
 %% of files must not keep every fd open.
 fd_rw(#{files := Entries, fds := Fds, fd_order := Order} = State, Idx) ->
-    case maps:find(Idx, Fds) of
+    %% a cached raw fd is only usable by the process that opened it
+    Cached = case maps:find(Idx, Fds) of
+                 {ok, CachedFd} ->
+                     case maps:get(owner, State, undefined) =:= self() of
+                         true -> {ok, CachedFd};
+                         false -> error
+                     end;
+                 error ->
+                     error
+             end,
+    case Cached of
         {ok, Fd} ->
             {ok, Fd, State#{fd_order := touch(Idx, Order)}};
         error ->
@@ -247,23 +257,18 @@ evict(State) ->
 %% process that opened it; any other caller opens a temporary one.
 %% Missing/short data is zero-filled for hash-checking (Missing = zeros)
 %% and reported as {error, eof} when serving (Missing = error).
-read_file_range(#{files := Entries, fds := Fds, owner := Owner}, Idx, FileOff, Len, Missing) ->
+read_file_range(#{files := Entries, fds := Fds, owner := Owner} = _State, Idx, FileOff, Len, Missing) ->
     Opened = case maps:find(Idx, Fds) of
-        {ok, Fd} when Owner =:= self() -> {ok, Fd, false};
-        _ ->
-            {Idx, Path, _, _} = element(Idx + 1, Entries),
-            case file:open(Path, [read, raw, binary]) of
-                {ok, Fd} -> {ok, Fd, true};
-                {error, _Reason} -> error
-            end
-    end,
+                 {ok, Fd} when Owner =:= self() -> {ok, Fd, false};
+                 _ -> open_temporary(Entries, Idx)
+             end,
     case Opened of
         {ok, ReadFd, IsTemporary} ->
             Read = case file:pread(ReadFd, FileOff, Len) of
-                {ok, Bin} -> {ok, pad(Bin, Len, Missing)};
-                eof -> missing(Len, Missing);
-                {error, Reason} -> missing(Len, Missing, Reason)
-            end,
+                       {ok, Bin} -> pad(Bin, Len, Missing);
+                       eof -> missing(Len, Missing);
+                       {error, Reason} -> missing(Len, Missing, Reason)
+                   end,
             case IsTemporary of
                 true -> _ = file:close(ReadFd);
                 false -> ok
@@ -273,8 +278,17 @@ read_file_range(#{files := Entries, fds := Fds, owner := Owner}, Idx, FileOff, L
             missing(Len, Missing, enoent)
     end.
 
-pad(Bin, Len, _Missing) when byte_size(Bin) >= Len -> Bin;
-pad(Bin, Len, zeros) -> <<Bin/binary, (zeros(Len - byte_size(Bin)))/binary>>;
+open_temporary(Entries, Idx) ->
+    {Idx, Path, _, _} = element(Idx + 1, Entries),
+    case file:open(Path, [read, raw, binary]) of
+        {ok, Fd} -> {ok, Fd, true};
+        {error, _Reason} -> error
+    end.
+
+%% A short read (fewer bytes than the piece expects) is zero-filled for
+%% hash-checking and an error when serving.
+pad(Bin, Len, _Missing) when byte_size(Bin) >= Len -> {ok, Bin};
+pad(Bin, Len, zeros) -> {ok, <<Bin/binary, (zeros(Len - byte_size(Bin)))/binary>>};
 pad(_Bin, _Len, error) -> {error, eof}.
 
 missing(Len, zeros) -> {ok, zeros(Len)};

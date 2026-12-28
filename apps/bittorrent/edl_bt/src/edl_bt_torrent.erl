@@ -978,7 +978,13 @@ piece_written(Index, {error, hash_mismatch}, #state{id = Id} = S) ->
              failed = maps:put(Index, {Failures, Now}, S1#state.failed)};
 piece_written(Index, {error, {write, Reason}}, #state{id = Id} = S) ->
     logger:warning("edl[~s] cannot write piece ~p: ~0p; will re-request", [Id, Index, Reason]),
-    S#state{contributors = maps:remove(Index, S#state.contributors)}.
+    %% a failing disk would otherwise be re-requested in a tight loop
+    {Failures, _} = case maps:find(Index, S#state.failed) of
+                        {ok, F} -> F;
+                        error -> {0, 0}
+                    end,
+    S#state{contributors = maps:remove(Index, S#state.contributors),
+            failed = maps:put(Index, {Failures + 1, now_ms()}, S#state.failed)}.
 
 %% Peers that supplied blocks of a corrupt piece are counted; a peer that
 %% keeps sending bad data is dropped instead of being asked again.
@@ -1014,15 +1020,26 @@ recently_failed(#state{failed = Failed}, Index, Now) ->
             false
     end.
 
-complete(#state{peers = _Peers} = S) ->
-    S1 = S#state{status = seeding},
-    ok = fire_announce(S1, completed),
+%% Every piece is verified. A download paused while its last piece was
+%% being written stays paused until resume (which then reports seeding).
+complete(#state{peers = _Peers, status = Status} = S) ->
+    S1 = case Status of
+             paused -> S;
+             _ -> S#state{status = seeding}
+         end,
+    case Status of
+        paused -> ok;
+        _ -> ok = fire_announce(S1, completed)
+    end,
     edl_events:notify(#{<<"type">> => <<"download_completed">>,
                        <<"id">> => S1#state.id,
                        <<"protocol">> => <<"bittorrent">>,
                        <<"info_hash">> => edl_hex:encode(S1#state.info_hash)}),
-    notify_state(S1),
-    run_choke_algorithm(update_interests(S1)).
+    S2 = notify_state(S1),
+    case Status of
+        paused -> S2;
+        _ -> run_choke_algorithm(update_interests(S2))
+    end.
 
 %%-----------------------------------------------------------------------------
 %% Request scheduling
@@ -1045,11 +1062,18 @@ need_work(Pid, #state{status = downloading} = S) ->
                             S0;
                         N ->
                             {Blocks, S1} = pick_blocks(Pid, N, S0),
+                            %% grants that found no work go back to the bucket
+                            Unused = (N - length(Blocks)) * ?BLOCK_SIZE,
+                            S2 = case Unused of
+                                     0 -> S1;
+                                     _ -> S1#state{down_limiter =
+                                         edl_rate_limit:refund(S1#state.down_limiter, Unused, now_ms())}
+                                 end,
                             case Blocks of
-                                [] -> S1;
+                                [] -> S2;
                                 _ ->
                                     edl_bt_peer:send(Pid, [{request, I, B, L} || {I, B, L} <- Blocks]),
-                                    S1
+                                    S2
                             end
                     end
             end;
