@@ -1,0 +1,353 @@
+-module(edl_bt_dht_node_tests).
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
+
+-define(IH, <<16#AB:160>>).
+-define(IH2, <<16#CD:160>>).
+%% Loopback addresses are exempt from BEP-42, so test nodes may use any ID.
+-define(ID(N), <<N:8, 0:152>>).
+
+%%---------------------------------------------------------------------------
+%% Helpers
+%%---------------------------------------------------------------------------
+
+mk_tmp_dir() ->
+    mk_tmp_dir(10).
+
+%% unique_integer restarts with the VM: the OS pid keeps names apart
+%% across runs, and a collision with a leftover directory is retried.
+mk_tmp_dir(0) ->
+    erlang:error(no_tmp_dir);
+mk_tmp_dir(Attempts) ->
+    Base = unicode:characters_to_binary(os:getenv("TEMP", "/tmp")),
+    Dir = filename:join(Base, <<"edl_dht_test_",
+                                (integer_to_binary(erlang:unique_integer([positive])))/binary, "_",
+                                (list_to_binary(os:getpid()))/binary>>),
+    case file:make_dir(Dir) of
+        ok -> Dir;
+        {error, eexist} -> mk_tmp_dir(Attempts - 1);
+        {error, Reason} -> erlang:error({make_tmp_dir, Reason})
+    end.
+
+rm_rf(Path) ->
+    case file:read_file_info(Path) of
+        {ok, #file_info{type = directory}} ->
+            {ok, Entries} = file:list_dir(Path),
+            lists:foreach(fun(E) -> rm_rf(filename:join(Path, E)) end, Entries),
+            _ = try file:del_dir(Path) catch _:_ -> ok end,
+            ok;
+        _ ->
+            _ = try file:delete(Path) catch _:_ -> ok end,
+            ok
+    end.
+
+opts(Name, Bootstrap, Dir) ->
+    #{name => Name, port => 0, bootstrap => Bootstrap, state_dir => Dir,
+      tx_timeout => 200, lookup_timeout => 3000}.
+
+%% Every started node gets its own state dir; the test process remembers
+%% them so cleanup/0 can remove them (eunit runs each test in its own process).
+start(Name, Bootstrap) ->
+    Dir = mk_tmp_dir(),
+    put(dht_dirs, [Dir | dirs()]),
+    {ok, Pid} = edl_bt_dht_node:start_link(opts(Name, Bootstrap, Dir)),
+    Pid.
+
+cleanup() ->
+    [rm_rf(D) || D <- dirs()],
+    erase(dht_dirs),
+    ok.
+
+dirs() ->
+    case get(dht_dirs) of
+        undefined -> [];
+        Ds -> Ds
+    end.
+
+status(P) ->
+    edl_bt_dht_node:status(P).
+
+%% Node A knows nobody; B and C bootstrap from A, so each ends up knowing
+%% the other two.
+cluster() ->
+    A = start(edl_dht_test_a, []),
+    PortA = maps:get(port, status(A)),
+    B = start(edl_dht_test_b, [{{127, 0, 0, 1}, PortA}]),
+    C = start(edl_dht_test_c, [{{127, 0, 0, 1}, PortA}]),
+    ok = wait(fun() ->
+                      Size = fun(P) -> maps:get(nodes, status(P)) end,
+                      Size(A) =:= 2 andalso Size(B) =:= 2 andalso Size(C) =:= 2
+              end, 5000),
+    {A, B, C}.
+
+wait(_Fun, 0) -> timeout;
+wait(Fun, Ms) ->
+    case Fun() of
+        true -> ok;
+        false ->
+            timer:sleep(20),
+            wait(Fun, Ms - 20)
+    end.
+
+%% A raw KRPC client bound to an ephemeral UDP port.
+raw() ->
+    {ok, Sock} = gen_udp:open(0, [binary, {active, true}]),
+    {ok, Port} = inet:port(Sock),
+    {Sock, Port}.
+
+ask(Sock, NodePort, Tid, Query) ->
+    ok = gen_udp:send(Sock, {127, 0, 0, 1}, NodePort, edl_bt_krpc:encode({query, Tid, Query})),
+    recv(Sock, Tid).
+
+%% The next decodable datagram, whatever its transaction id.
+recv_any(Sock) ->
+    receive
+        {udp, Sock, {127, 0, 0, 1}, FromPort, Bin} ->
+            case edl_bt_krpc:decode(Bin) of
+                {ok, Msg} -> {ok, FromPort, Msg};
+                {error, _} -> recv_any(Sock)
+            end
+    after 3000 ->
+            timeout
+    end.
+
+recv(Sock, Tid) ->
+    receive
+        {udp, Sock, _, _, Bin} ->
+            case edl_bt_krpc:decode(Bin) of
+                {ok, {_, Tid, _} = Msg} -> {ok, Msg};
+                {ok, {error, Tid, _, _} = Msg} -> {ok, Msg};
+                _ -> recv(Sock, Tid)
+            end
+    after 3000 ->
+            timeout
+    end.
+
+%%---------------------------------------------------------------------------
+%% Tests
+%%---------------------------------------------------------------------------
+
+%% Loopback networking with real timeouts: 20 s per test instead of eunit's 5.
+-define(NET_TEST(Name), {timeout, 20, [{??Name, [fun Name/0]}]}).
+
+node_test_() ->
+    [?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_token),
+     ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence), ?NET_TEST(t_busy),
+     ?NET_TEST(t_status)].
+
+%% Bootstrap, get_peers, announce_peer with the tokens the looked-up nodes
+%% handed out, and a later lookup that finds the announcing peer.
+t_announce() ->
+    {A, B, C} = cluster(),
+    try
+        ?assertEqual(2, maps:get(nodes, status(A))),
+        %% A announces on IH: its only known nodes B and C receive it
+        ok = edl_bt_dht_node:announce(A, ?IH, 6881, self()),
+        receive
+            {dht_peers, ?IH, []} -> ok
+        after 3000 ->
+            ?assert(false)
+        end,
+        ok = wait(fun() ->
+                          Count = fun(P) -> maps:get(?IH, maps:get(announced, status(P)), 0) end,
+                          Count(B) =:= 1 andalso Count(C) =:= 1
+                  end, 3000),
+        %% D bootstraps from A and looks IH up: B and C name A's announced port
+        D = start(edl_dht_test_d, [{{127, 0, 0, 1}, maps:get(port, status(A))}]),
+        try
+            ok = wait(fun() -> maps:get(nodes, status(D)) >= 1 end, 3000),
+            ok = edl_bt_dht_node:announce(D, ?IH, 7000, self()),
+            receive
+                {dht_peers, ?IH, [{{127, 0, 0, 1}, 6881}]} -> ok
+            after 3000 ->
+                ?assert(false)
+            end,
+            %% D announced as well: B now knows two peers for IH
+            ok = wait(fun() -> maps:get(?IH, maps:get(announced, status(B)), 0) =:= 2 end, 3000),
+            ok
+        after
+            gen_server:stop(D)
+        end
+    after
+        [gen_server:stop(P) || P <- [A, B, C]],
+        cleanup()
+    end.
+
+%% Peers of our own torrents (serving/2) are answered in get_peers before
+%% announced ones; an empty list clears the entry.
+t_serving() ->
+    A = start(edl_dht_test_a, []),
+    try
+        {Sock, _} = raw(),
+        try
+            ok = edl_bt_dht_node:serving(A, ?IH, [{{127, 0, 0, 1}, 7777}, {{10, 1, 2, 3}, 1}]),
+            ok = edl_bt_dht_node:serving(A, ?IH2, [{{127, 0, 0, 1}, 0}]),
+            ?assertEqual([?IH], maps:get(serving, status(A))),
+            PortA = maps:get(port, status(A)),
+            {ok, {response, <<"gp">>, {get_peers, _Id, _Token, Peers, []}}} =
+                ask(Sock, PortA, <<"gp">>, {get_peers, ?ID(1), ?IH}),
+            ?assertEqual([{{10, 1, 2, 3}, 1}, {{127, 0, 0, 1}, 7777}], Peers),
+            ok = edl_bt_dht_node:serving(A, ?IH, []),
+            ?assertEqual([], maps:get(serving, status(A))),
+            {ok, {response, <<"gp2">>, {get_peers, _, _, [], _}}} =
+                ask(Sock, PortA, <<"gp2">>, {get_peers, ?ID(1), ?IH}),
+            ok
+        after
+            gen_udp:close(Sock)
+        end
+    after
+        gen_server:stop(A),
+        cleanup()
+    end.
+
+%% get_peers hands out a token; announce_peer needs it (203 otherwise);
+%% implied_port stores the UDP source port; junk datagrams are ignored.
+t_token() ->
+    A = start(edl_dht_test_a, []),
+    try
+        {Sock, SockPort} = raw(),
+        try
+            PortA = maps:get(port, status(A)),
+            {ok, {response, <<"g1">>, {get_peers, AId, Token, [], _}}} =
+                ask(Sock, PortA, <<"g1">>, {get_peers, ?ID(1), ?IH}),
+            ?assertEqual(8, byte_size(Token)),
+            %% a token nobody issued is a protocol error
+            {ok, {error, <<"a1">>, 203, _}} =
+                ask(Sock, PortA, <<"a1">>, {announce_peer, ?ID(1), ?IH, 6881, <<"bogusbog">>, false}),
+            ?assertEqual(#{}, maps:get(announced, status(A))),
+            %% the issued token is accepted; implied_port announces the source port
+            {ok, {response, <<"a2">>, {ping, AId}}} =
+                ask(Sock, PortA, <<"a2">>, {announce_peer, ?ID(1), ?IH, 0, Token, true}),
+            ?assertEqual(#{?IH => 1}, maps:get(announced, status(A))),
+            {ok, {response, <<"g2">>, {get_peers, _, _, [{{127, 0, 0, 1}, SockPort}], _}}} =
+                ask(Sock, PortA, <<"g2">>, {get_peers, ?ID(1), ?IH}),
+            %% port 0 without implied_port is refused
+            {ok, {error, <<"a3">>, 203, _}} =
+                ask(Sock, PortA, <<"a3">>, {announce_peer, ?ID(1), ?IH, 0, Token, false}),
+            %% ping and find_node are answered (the requester is left out of the nodes)
+            {ok, {response, <<"p1">>, {ping, AId}}} = ask(Sock, PortA, <<"p1">>, {ping, ?ID(1)}),
+            {ok, {response, <<"f1">>, {find_node, AId, Nodes}}} =
+                ask(Sock, PortA, <<"f1">>, {find_node, ?ID(1), ?ID(1)}),
+            ?assertEqual([], [N || {N, _, _} <- Nodes, N =:= ?ID(1)]),
+            %% malformed datagrams, unknown transactions and bad ids are dropped
+            Junk = [<<"d1:y1:qe">>, <<"garbage">>,
+                    edl_bt_krpc:encode({response, <<"zz">>, {ping, ?ID(1)}}),
+                    edl_bt_krpc:encode({query, <<"zz">>, {ping, <<"short">>}})],
+            [ok = gen_udp:send(Sock, {127, 0, 0, 1}, PortA, J) || J <- Junk],
+            ?assertMatch({ok, {response, <<"p2">>, {ping, _}}}, ask(Sock, PortA, <<"p2">>, {ping, ?ID(1)})),
+            %% the requester's ID was learned from its queries
+            ?assert(lists:member(edl_hex:encode(?ID(1)), maps:get(node_ids, status(A)))),
+            ok
+        after
+            gen_udp:close(Sock)
+        end
+    after
+        gen_server:stop(A),
+        cleanup()
+    end.
+
+%% A full bucket pings its oldest entry: a live one keeps its slot (the
+%% newcomer is dropped), a silent one is replaced by the waiting newcomer.
+t_full_bucket() ->
+    A = start(edl_dht_test_a, []),
+    try
+        PortA = maps:get(port, status(A)),
+        {ok, Own} = edl_hex:decode(maps:get(id, status(A))),
+        %% IDs sharing Own's first 155 bits and differing in the next bit
+        %% all land in the same bucket (16 of them exist)
+        <<Prefix:155, NextBit:1, _Low:4>> = Own,
+        Id = fun(Rest) -> <<Prefix:155, (NextBit bxor 1):1, Rest:4>> end,
+        Nodes = [begin {S, _} = raw(), {Id(R), S} end || R <- lists:seq(1, 10)],
+        try
+            [{First, FirstSock} | _] = Nodes,
+            %% eight nodes fill the bucket
+            [begin
+                 {ok, {response, _, {ping, _}}} = ask(S, PortA, <<"f", R:8>>, {ping, I}),
+                 ok
+             end || {R, {I, S}} <- lists:zip(lists:seq(1, 8), lists:sublist(Nodes, 8))],
+            ok = wait(fun() -> maps:get(nodes, status(A)) =:= 8 end, 3000),
+            %% the ninth is refused while the oldest answers its ping
+            {Ninth, NinthSock} = lists:nth(9, Nodes),
+            {ok, {response, <<"n">>, {ping, _}}} = ask(NinthSock, PortA, <<"n">>, {ping, Ninth}),
+            {ok, PortA, {query, PTid, {ping, _}}} = recv_any(FirstSock),
+            ok = gen_udp:send(FirstSock, {127, 0, 0, 1}, PortA, edl_bt_krpc:encode({response, PTid, {ping, First}})),
+            ok = wait(fun() -> maps:get(transactions, status(A)) =:= 0 end, 3000),
+            ?assertEqual(8, maps:get(nodes, status(A))),
+            ?assertNot(lists:member(edl_hex:encode(Ninth), maps:get(node_ids, status(A)))),
+            %% the tenth: the oldest (now the second node) stays silent and is replaced
+            {_, SecondSock} = lists:nth(2, Nodes),
+            {Tenth, TenthSock} = lists:nth(10, Nodes),
+            {ok, {response, <<"t">>, {ping, _}}} = ask(TenthSock, PortA, <<"t">>, {ping, Tenth}),
+            {ok, _, {query, _, {ping, _}}} = recv_any(SecondSock),
+            ok = wait(fun() -> lists:member(edl_hex:encode(Tenth), maps:get(node_ids, status(A))) end, 3000),
+            ?assertEqual(8, maps:get(nodes, status(A))),
+            ?assertNot(lists:member(edl_hex:encode(element(1, lists:nth(2, Nodes))), maps:get(node_ids, status(A)))),
+            ok
+        after
+            [gen_udp:close(S) || {_, S} <- Nodes]
+        end
+    after
+        gen_server:stop(A),
+        cleanup()
+    end.
+
+%% The node ID is persisted; a changed external address yields a new
+%% BEP-42 ID, and without one the ID is random but still persisted.
+t_id_persistence() ->
+    Dir = mk_tmp_dir(),
+    try
+        Start = fun(Ip) ->
+                        Opts = opts(edl_dht_test_a, [], Dir),
+                        {ok, P} = edl_bt_dht_node:start_link(Opts#{external_ip => Ip}),
+                        Id = maps:get(id, status(P)),
+                        gen_server:stop(P),
+                        Id
+                end,
+        Id1 = Start({124, 31, 75, 21}),
+        {ok, Bin1} = edl_hex:decode(Id1),
+        ?assert(edl_bt_dht_id:valid(Bin1, {124, 31, 75, 21})),
+        ?assertEqual(Id1, Start({124, 31, 75, 21})),
+        Id2 = Start({21, 75, 31, 124}),
+        {ok, Bin2} = edl_hex:decode(Id2),
+        ?assertNotEqual(Id1, Id2),
+        ?assert(edl_bt_dht_id:valid(Bin2, {21, 75, 31, 124})),
+        Id3 = Start(undefined),
+        ?assertEqual(40, byte_size(Id3)),
+        ?assertEqual(Id3, Start(undefined)),
+        ok
+    after
+        rm_rf(Dir)
+    end.
+
+%% Lookups are bounded: a ninth concurrent one is refused.
+t_busy() ->
+    A = start(edl_dht_test_a, [{{127, 0, 0, 1}, 1}]),
+    try
+        %% the bootstrap lookup to the dead router drains first
+        ok = wait(fun() -> maps:get(lookups, status(A)) =:= 0 end, 5000),
+        [?assertEqual(ok, edl_bt_dht_node:announce(A, <<N:160>>, 6881, undefined)) || N <- lists:seq(1, 8)],
+        ?assertEqual({error, busy}, edl_bt_dht_node:announce(A, <<9:160>>, 6881, undefined)),
+        ?assertEqual(8, maps:get(lookups, status(A))),
+        %% nothing answers on port 1: the lookups drain once the transactions expire
+        ok = wait(fun() -> maps:get(lookups, status(A)) =:= 0 end, 5000),
+        ok
+    after
+        gen_server:stop(A),
+        cleanup()
+    end.
+
+t_status() ->
+    A = start(edl_dht_test_a, []),
+    try
+        S = status(A),
+        ?assertEqual([announced, bootstrap, id, lookups, node_ids, nodes, port, serving, transactions],
+                     lists:sort(maps:keys(S))),
+        ?assertEqual(40, byte_size(maps:get(id, S))),
+        ?assert(is_integer(maps:get(port, S)) andalso maps:get(port, S) > 0),
+        ?assertEqual([], maps:get(bootstrap, S)),
+        ?assertEqual(#{}, maps:get(announced, S)),
+        ok
+    after
+        gen_server:stop(A),
+        cleanup()
+    end.

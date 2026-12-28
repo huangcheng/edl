@@ -1,0 +1,807 @@
+%% Mainline DHT node (BEP-5) under the BEP-42 node-ID security model.
+%%
+%% One gen_server owns the UDP socket. It answers the four KRPC queries,
+%% feeds the routing table (`edl_bt_dht_table`) from every node seen
+%% alive (a full bucket gets its oldest entry pinged; a dead oldest is
+%% replaced), runs iterative lookups (α = 3 in flight, K = 8 closest) for
+%% get_peers/find_node, and sends announce_peer with the tokens the
+%% looked-up nodes handed out. Transactions time out after 2 s and are
+%% retried once. Every table, list and map in the state is bounded.
+%%
+%% Tokens are the first 8 bytes of SHA-1(secret ‖ IP); the secret rotates
+%% every 5 minutes and the previous one stays valid for one rotation.
+%% Announced peers are kept for 15 minutes.
+%%
+%% Every datagram is untrusted: malformed messages are dropped, a node ID
+%% must satisfy BEP-42 for the address it came from (local addresses are
+%% exempt), a response counts only when it arrives from the address the
+%% query was sent to, and values/nodes entries are validated before they
+%% are stored or dialled. The node ID is persisted in the state dir.
+%%
+%% Lookup clients (`announce/3,4`) receive `{dht_peers, InfoHash,
+%% [{Addr, Port}]}` when the lookup finishes, also when it found nothing.
+-module(edl_bt_dht_node).
+-behaviour(gen_server).
+
+-export([start_link/0, start_link/1]).
+-export([add_node/2, add_node/3, announce/2, announce/3, announce/4, serving/2, serving/3,
+         status/0, status/1]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+
+-define(ALPHA, 3).
+-define(K, 8).
+-define(TX_TIMEOUT, 2000).
+-define(LOOKUP_TIMEOUT, 30000).
+-define(MAX_TRANSACTIONS, 128).
+-define(MAX_LOOKUPS, 8).
+-define(MAX_HASHES, 256).
+-define(MAX_PEERS_PER_HASH, 64).
+-define(MAX_SERVING_PEERS, 50).
+-define(MAX_REPLY_PEERS, 50).
+-define(PEER_TTL, 15 * 60 * 1000).
+-define(SECRET_ROTATE, 5 * 60 * 1000).
+-define(REFRESH_INTERVAL, 15 * 60 * 1000).
+-define(BOOTSTRAP_INTERVAL, 60000).
+-define(TICK_INTERVAL, 60000).
+-define(DEFAULT_BOOTSTRAP, [{<<"router.bittorrent.com">>, 6881},
+                            {<<"router.utorrent.com">>, 6881},
+                            {<<"dht.transmissionbt.com">>, 6881}]).
+-define(ID_FILE, <<"dht.id">>).
+
+-type addr() :: inet:ip_address().
+-type peer() :: {addr(), inet:port_number()}.
+-type node_entry() :: {binary() | undefined, addr(), inet:port_number()}.
+
+-record(lookup, {
+    ref :: reference(),
+    kind :: find_node | get_peers,
+    target :: binary(),
+    info_hash = undefined :: binary() | undefined,
+    client = undefined :: pid() | undefined,
+    announce_port = undefined :: pos_integer() | undefined,
+    shortlist = [] :: [node_entry()],
+    queried = #{} :: #{peer() => true},
+    inflight = 0 :: non_neg_integer(),
+    peers = [] :: [peer()],
+    tokened = [] :: [{binary(), addr(), inet:port_number(), binary()}],
+    timer :: reference()
+}).
+
+-record(state, {
+    sock :: port(),
+    port :: inet:port_number(),
+    id :: binary(),
+    id_ip = undefined :: addr() | undefined,
+    state_dir :: binary(),
+    table :: edl_bt_dht_table:table(),
+    tx_timeout = ?TX_TIMEOUT :: pos_integer(),
+    lookup_timeout = ?LOOKUP_TIMEOUT :: pos_integer(),
+    bootstrap = [] :: [{binary() | addr(), inet:port_number()}],
+    bootstrap_addrs = [] :: [peer()],
+    resolver_ref :: reference() | undefined,
+    last_bootstrap = 0 :: integer(),
+    %% bucket index => the node waiting for the oldest entry's ping to fail
+    candidates = #{} :: #{non_neg_integer() => {binary(), addr(), inet:port_number()}},
+    transactions = #{} :: #{binary() => map()},
+    lookups = #{} :: #{reference() => #lookup{}},
+    %% info_hash => Peer => ExpiresMs (peers behind one IP differ by port)
+    announces = #{} :: #{binary() => #{peer() => integer()}},
+    %% info_hash => connected peers of our own torrents, answered in get_peers
+    serving = #{} :: #{binary() => [peer()]},
+    secrets :: {binary(), binary()},
+    secret_rotated :: integer(),
+    refreshed = #{} :: #{non_neg_integer() => integer()},
+    tick :: reference() | undefined
+}).
+
+%%-----------------------------------------------------------------------------
+%% API
+%%-----------------------------------------------------------------------------
+
+%% Opts: #{name => atom() | undefined (default edl_bt_dht_node),
+%%         port => 0..65535, bootstrap => [{Host, Port}], state_dir => binary(),
+%%         external_ip => ipv4() | undefined}. Unset keys fall back to the
+%%         `edl_dht` application environment, then to `edl_engine` defaults.
+-spec start_link() -> {ok, pid()} | {error, term()}.
+start_link() ->
+    start_link(#{}).
+
+-spec start_link(map()) -> {ok, pid()} | {error, term()}.
+start_link(Opts) when is_map(Opts) ->
+    case maps:get(name, Opts, edl_bt_dht_node) of
+        undefined -> gen_server:start_link(?MODULE, Opts, []);
+        Name -> gen_server:start_link({local, Name}, ?MODULE, Opts, [])
+    end.
+
+%% Ping a node so its ID is learned and it enters the routing table.
+-spec add_node(addr(), inet:port_number()) -> ok | {error, term()}.
+add_node(Addr, Port) ->
+    add_node(edl_bt_dht_node, Addr, Port).
+
+-spec add_node(gen_server:server_ref(), addr(), inet:port_number()) -> ok | {error, term()}.
+add_node(Server, Addr, Port) ->
+    gen_server:call(Server, {add_node, Addr, Port}).
+
+%% Look up peers for InfoHash. The lookup's peers are announced to the
+%% closest nodes that answered (Port is our BitTorrent listen port), and
+%% Client (a pid or undefined) receives `{dht_peers, InfoHash, Peers}`.
+-spec announce(binary(), pos_integer() | undefined) -> ok | {error, term()}.
+announce(InfoHash, Port) ->
+    announce(edl_bt_dht_node, InfoHash, Port, undefined).
+
+-spec announce(binary(), pos_integer() | undefined, pid() | undefined) -> ok | {error, term()}.
+announce(InfoHash, Port, Client) ->
+    announce(edl_bt_dht_node, InfoHash, Port, Client).
+
+-spec announce(gen_server:server_ref(), binary(), pos_integer() | undefined, pid() | undefined) ->
+          ok | {error, term()}.
+announce(Server, InfoHash, Port, Client) ->
+    gen_server:call(Server, {announce, InfoHash, Port, Client}).
+
+%% The peers currently connected to one of our torrents; get_peers for
+%% InfoHash returns them first. An empty list clears the entry.
+-spec serving(binary(), [peer()]) -> ok | {error, term()}.
+serving(InfoHash, Peers) ->
+    serving(edl_bt_dht_node, InfoHash, Peers).
+
+-spec serving(gen_server:server_ref(), binary(), [peer()]) -> ok | {error, term()}.
+serving(Server, InfoHash, Peers) ->
+    gen_server:call(Server, {serving, InfoHash, Peers}).
+
+-spec status() -> map().
+status() ->
+    status(edl_bt_dht_node).
+
+-spec status(gen_server:server_ref()) -> map().
+status(Server) ->
+    gen_server:call(Server, status).
+
+%%-----------------------------------------------------------------------------
+%% init
+%%-----------------------------------------------------------------------------
+
+init(Opts) ->
+    ConfigPort = maps:get(port, Opts,
+                          application:get_env(edl_dht, port,
+                                              application:get_env(edl_engine, listen_port, 6881))),
+    case open(ConfigPort) of
+        {ok, Sock, Actual} ->
+            StateDir = maps:get(state_dir, Opts, application:get_env(edl_engine, state_dir, <<"./state">>)),
+            ExternalIp = maps:get(external_ip, Opts, application:get_env(edl_dht, external_ip, undefined)),
+            {Id, Ip} = load_id(StateDir, ExternalIp),
+            Bootstrap = maps:get(bootstrap, Opts, application:get_env(edl_dht, bootstrap, ?DEFAULT_BOOTSTRAP)),
+            Now = now_ms(),
+            S = #state{sock = Sock, port = Actual, id = Id, id_ip = Ip, state_dir = StateDir,
+                       table = edl_bt_dht_table:new(Id),
+                       tx_timeout = maps:get(tx_timeout, Opts, ?TX_TIMEOUT),
+                       lookup_timeout = maps:get(lookup_timeout, Opts, ?LOOKUP_TIMEOUT),
+                       bootstrap = Bootstrap,
+                       bootstrap_addrs = [{A, P} || {A, P} <- Bootstrap, is_tuple(A)],
+                       secrets = {secret(), secret()}, secret_rotated = Now,
+                       tick = erlang:send_after(?TICK_INTERVAL, self(), tick)},
+            self() ! bootstrap,
+            {ok, S};
+        {error, Reason} ->
+            {stop, {udp_open, Reason}}
+    end.
+
+open(Port) ->
+    Opts = [binary, {active, true}, {reuseaddr, true}],
+    case gen_udp:open(Port, Opts) of
+        {ok, Sock} ->
+            {ok, Actual} = inet:port(Sock),
+            {ok, Sock, Actual};
+        {error, Reason} when Port =/= 0 ->
+            logger:warning("edl: DHT port ~p unavailable (~0p); using an ephemeral port", [Port, Reason]),
+            case gen_udp:open(0, Opts) of
+                {ok, Sock} ->
+                    {ok, Actual} = inet:port(Sock),
+                    {ok, Sock, Actual};
+                {error, Reason2} ->
+                    {error, Reason2}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% The node ID outlives restarts. A BEP-42 ID is bound to the address it
+%% was generated for: a configured external address that differs from the
+%% persisted one means a new ID; without any known external address the
+%% ID is random (public nodes may then ignore us until one is configured).
+load_id(StateDir, ExternalIp) ->
+    File = filename:join(StateDir, ?ID_FILE),
+    case file:read_file(File) of
+        {ok, Bin} ->
+            case persisted_id(Bin) of
+                {ok, Id, Ip} when ExternalIp =:= undefined; ExternalIp =:= Ip ->
+                    {Id, Ip};
+                _ ->
+                    create_id(File, ExternalIp)
+            end;
+        _ ->
+            create_id(File, ExternalIp)
+    end.
+
+persisted_id(Bin) ->
+    Parsed = try binary_to_term(Bin, [safe])
+             catch _:_ -> bad
+             end,
+    case Parsed of
+        {v1, Id, Ip} when is_binary(Id), byte_size(Id) =:= 20 ->
+            case Ip =:= undefined orelse is_ipv4(Ip) of
+                true -> {ok, Id, Ip};
+                false -> error
+            end;
+        _ ->
+            error
+    end.
+
+is_ipv4({A, B, C, D}) when is_integer(A), is_integer(B), is_integer(C), is_integer(D),
+                           A >= 0, A =< 255, B >= 0, B =< 255, C >= 0, C =< 255, D >= 0, D =< 255 ->
+    true;
+is_ipv4(_) ->
+    false.
+
+create_id(File, ExternalIp) ->
+    Id = case ExternalIp of
+             undefined -> crypto:strong_rand_bytes(20);
+             Ip -> edl_bt_dht_id:generate(Ip, rand:uniform(256) - 1, crypto:strong_rand_bytes(16))
+         end,
+    _ = filelib:ensure_dir(File),
+    case file:write_file(File, term_to_binary({v1, Id, ExternalIp})) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            logger:warning("edl: cannot persist the DHT node ID (~0p)", [Reason])
+    end,
+    {Id, ExternalIp}.
+
+%%-----------------------------------------------------------------------------
+%% Server callbacks
+%%-----------------------------------------------------------------------------
+
+handle_call(status, _From, S) ->
+    {reply, build_status(S), S};
+handle_call({announce, InfoHash, Port, Client}, _From, S)
+  when byte_size(InfoHash) =:= 20,
+       Port =:= undefined orelse (is_integer(Port) andalso Port > 0 andalso Port =< 65535),
+       Client =:= undefined orelse is_pid(Client) ->
+    Extra = #{info_hash => InfoHash, client => Client, announce_port => Port},
+    case start_lookup(get_peers, InfoHash, Extra, S) of
+        {ok, Ref, S2} -> {reply, ok, lookup_step(Ref, S2)};
+        {error, busy} -> {reply, {error, busy}, S}
+    end;
+handle_call({serving, InfoHash, Peers}, _From, #state{serving = Serving} = S)
+  when byte_size(InfoHash) =:= 20, is_list(Peers) ->
+    Valid = lists:usort([P || {{_, _, _, _} = A, Pt} = P <- Peers, is_ipv4(A), is_integer(Pt), Pt > 0, Pt =< 65535]),
+    Serving2 = case Valid of
+                   [] -> maps:remove(InfoHash, Serving);
+                   _ -> maps:put(InfoHash, lists:sublist(Valid, ?MAX_SERVING_PEERS), Serving)
+               end,
+    {reply, ok, S#state{serving = Serving2}};
+handle_call({add_node, Addr, Port}, _From, S) when is_tuple(Addr), is_integer(Port), Port > 0, Port =< 65535 ->
+    {reply, ok, ping(Addr, Port, S)};
+handle_call(_Other, _From, S) ->
+    {reply, {error, bad_request}, S}.
+
+handle_cast(_Msg, S) ->
+    {noreply, S}.
+
+handle_info({udp, Sock, Addr, Port, Data}, #state{sock = Sock} = S) ->
+    {noreply, on_datagram(Data, Addr, Port, S)};
+handle_info({udp, _Sock, _Addr, _Port, _Data}, S) ->
+    {noreply, S};
+handle_info({timeout, _Timer, {tx_timeout, Tid}}, S) ->
+    {noreply, on_tx_timeout(Tid, S)};
+handle_info({timeout, _Timer, {lookup_timeout, Ref}}, S) ->
+    {noreply, on_lookup_timeout(Ref, S)};
+handle_info(bootstrap, S) ->
+    {noreply, on_bootstrap(S)};
+handle_info({bootstrap_resolved, Results}, S) ->
+    {noreply, on_bootstrap_resolved(Results, S)};
+handle_info(tick, S) ->
+    {noreply, on_tick(S)};
+handle_info({'DOWN', Ref, process, _Pid, _Reason}, #state{resolver_ref = Ref} = S) ->
+    {noreply, S#state{resolver_ref = undefined}};
+handle_info({'DOWN', _Ref, process, _Pid, _Reason}, S) ->
+    {noreply, S};
+handle_info(_Other, S) ->
+    {noreply, S}.
+
+terminate(_Reason, #state{tick = Tick, sock = Sock}) ->
+    _ = erlang:cancel_timer(Tick),
+    gen_udp:close(Sock),
+    ok.
+
+code_change(_OldVsn, S, _Extra) ->
+    {ok, S}.
+
+%%-----------------------------------------------------------------------------
+%% Datagrams
+%%-----------------------------------------------------------------------------
+
+on_datagram(Data, Addr, Port, S) ->
+    case edl_bt_krpc:decode(Data) of
+        {ok, {response, Tid, Response}} -> handle_response(Tid, Response, Addr, Port, S);
+        {ok, {error, Tid, _Code, _Msg}} -> handle_remote_error(Tid, Addr, Port, S);
+        {ok, {query, Tid, Query}} -> handle_query(Tid, Query, Addr, Port, S);
+        {error, _Reason} -> S
+    end.
+
+%% A response counts only for the transaction it names and only from the
+%% address the query went to; anything else is spoofed or stale.
+handle_response(Tid, Response, Addr, Port, #state{transactions = Txs} = S) ->
+    case maps:find(Tid, Txs) of
+        {ok, #{to := To} = Tx} when To =:= {Addr, Port} ->
+            _ = erlang:cancel_timer(maps:get(timer, Tx)),
+            {Id, Token, Peers, Nodes} = response_parts(Response),
+            S1 = observe(Id, Addr, Port, S#state{transactions = maps:remove(Tid, Txs)}),
+            case maps:get(kind, Tx) of
+                lookup ->
+                    lookup_answer(maps:get(ref, Tx), {Id, Addr, Port}, Token, Peers, Nodes, S1);
+                ping_bucket ->
+                    %% the oldest entry is alive: the bucket stays full
+                    S1#state{candidates = maps:remove(maps:get(bucket, Tx), S1#state.candidates)};
+                _ ->
+                    S1
+            end;
+        _ ->
+            S
+    end.
+
+response_parts({ping, Id}) -> {Id, undefined, [], []};
+response_parts({find_node, Id, Nodes}) -> {Id, undefined, [], Nodes};
+response_parts({get_peers, Id, Token, Peers, Nodes}) -> {Id, Token, Peers, Nodes}.
+
+%% An error reply still resolves the transaction; its sender stays as
+%% unverified as before (no ID learned).
+handle_remote_error(Tid, Addr, Port, #state{transactions = Txs} = S) ->
+    case maps:find(Tid, Txs) of
+        {ok, #{to := {Addr, Port}} = Tx} ->
+            _ = erlang:cancel_timer(maps:get(timer, Tx)),
+            S1 = S#state{transactions = maps:remove(Tid, Txs)},
+            case Tx of
+                #{kind := lookup, ref := Ref} ->
+                    lookup_answer(Ref, {maps:get(id, Tx, undefined), Addr, Port}, undefined, [], [], S1);
+                _ ->
+                    S1
+            end;
+        _ ->
+            S
+    end.
+
+%% BEP-42: a query from an ID that does not belong to its address is
+%% ignored (and never enters the table); local addresses are exempt.
+handle_query(Tid, Query, Addr, Port, #state{id = OwnId} = S) ->
+    %% the sender's ID is the second element of every query shape
+    Id = element(2, Query),
+    case Id =/= OwnId andalso compliant(Id, Addr) of
+        true -> answer(Tid, Query, Addr, Port, S);
+        false -> S
+    end.
+
+answer(Tid, {ping, Id}, Addr, Port, S) ->
+    reply({response, Tid, {ping, S#state.id}}, Addr, Port, observe(Id, Addr, Port, S));
+answer(Tid, {find_node, Id, Target}, Addr, Port, S) ->
+    S1 = observe(Id, Addr, Port, S),
+    reply({response, Tid, {find_node, S1#state.id, closest_except(S1, Target, Id)}}, Addr, Port, S1);
+answer(Tid, {get_peers, Id, InfoHash}, Addr, Port, S) ->
+    S1 = observe(Id, Addr, Port, S),
+    {Current, _} = S1#state.secrets,
+    reply({response, Tid, {get_peers, S1#state.id, token(Addr, Current),
+                           known_peers(InfoHash, S1), closest_except(S1, InfoHash, Id)}},
+          Addr, Port, S1);
+answer(Tid, {announce_peer, Id, InfoHash, PortN, Token, Implied}, Addr, Port, S) ->
+    Announced = case Implied of true -> Port; false -> PortN end,
+    case token_valid(Token, Addr, S) andalso is_integer(Announced) andalso Announced > 0 andalso Announced =< 65535 of
+        true ->
+            S1 = observe(Id, Addr, Port, S),
+            reply({response, Tid, {ping, S1#state.id}}, Addr, Port,
+                  store_announce(InfoHash, Addr, Announced, S1));
+        false ->
+            reply({error, Tid, 203, <<"Protocol Error">>}, Addr, Port, S)
+    end.
+
+closest_except(#state{table = T}, Target, Except) ->
+    [{Id, A, P} || {Id, A, P, _} <- edl_bt_dht_table:closest(T, Target, ?K), Id =/= Except].
+
+reply(Msg, Addr, Port, #state{sock = Sock} = S) ->
+    case gen_udp:send(Sock, Addr, Port, edl_bt_krpc:encode(Msg)) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            logger:debug("edl: DHT reply failed (~0p)", [Reason])
+    end,
+    S.
+
+%%-----------------------------------------------------------------------------
+%% Transactions
+%%-----------------------------------------------------------------------------
+
+%% Sends Query to Addr:Port under a fresh transaction id and arms its
+%% timeout. {error, S} when the transaction table is full or the send
+%% failed; nothing is kept in either case.
+send_query(Query, Addr, Port, Meta, #state{sock = Sock, transactions = Txs, tx_timeout = TxTimeout} = S)
+  when map_size(Txs) < ?MAX_TRANSACTIONS ->
+    Tid = new_tid(Txs),
+    case gen_udp:send(Sock, Addr, Port, edl_bt_krpc:encode({query, Tid, Query})) of
+        ok ->
+            Timer = erlang:start_timer(TxTimeout, self(), {tx_timeout, Tid}),
+            Tx = Meta#{query => Query, to => {Addr, Port}, timer => Timer, retries => 0},
+            {Tid, S#state{transactions = maps:put(Tid, Tx, Txs)}};
+        {error, _Reason} ->
+            {error, S}
+    end;
+send_query(_Query, _Addr, _Port, _Meta, S) ->
+    {error, S}.
+
+new_tid(Txs) ->
+    Tid = crypto:strong_rand_bytes(2),
+    case maps:is_key(Tid, Txs) of
+        true -> new_tid(Txs);
+        false -> Tid
+    end.
+
+%% One retry under the same transaction id (BEP-5 transports are lossy);
+%% a second silence means the node is gone.
+on_tx_timeout(Tid, #state{transactions = Txs, sock = Sock, tx_timeout = TxTimeout} = S) ->
+    case maps:take(Tid, Txs) of
+        {#{retries := 0, to := {Addr, Port}, query := Query} = Tx, Txs2} ->
+            case gen_udp:send(Sock, Addr, Port, edl_bt_krpc:encode({query, Tid, Query})) of
+                ok ->
+                    Timer = erlang:start_timer(TxTimeout, self(), {tx_timeout, Tid}),
+                    S#state{transactions = maps:put(Tid, Tx#{retries => 1, timer => Timer}, Txs2)};
+                {error, _Reason} ->
+                    tx_failed(Tx, S#state{transactions = Txs2})
+            end;
+        {Tx, Txs2} ->
+            tx_failed(Tx, S#state{transactions = Txs2});
+        error ->
+            S
+    end.
+
+%% A node that never answered leaves the table; the transaction's owner
+%% (a lookup, or a bucket waiting for its oldest entry to be pinged)
+%% hears about it.
+tx_failed(#{kind := Kind, to := {Addr, Port}} = Tx, S) ->
+    S1 = case Tx of
+             #{id := Id} when Id =/= undefined -> S#state{table = edl_bt_dht_table:remove(S#state.table, Id)};
+             _ -> S
+         end,
+    case Kind of
+        lookup ->
+            lookup_answer(maps:get(ref, Tx), {maps:get(id, Tx, undefined), Addr, Port}, undefined, [], [], S1);
+        ping_bucket ->
+            ping_failed(maps:get(bucket, Tx), maps:get(id, Tx), S1);
+        _ ->
+            S1
+    end.
+
+ping(Addr, Port, S) ->
+    {_, S2} = send_query({ping, S#state.id}, Addr, Port, #{kind => ping}, S),
+    S2.
+
+%%-----------------------------------------------------------------------------
+%% Routing table
+%%-----------------------------------------------------------------------------
+
+%% A node proved alive from Addr: keep it. A full bucket answers with its
+%% oldest entry, which is pinged; the newcomer is held as the bucket's
+%% candidate until that ping fails (then it takes the slot) or succeeds.
+observe(Id, Addr, Port, #state{id = OwnId, table = T, candidates = Cands} = S) ->
+    case Id =/= OwnId andalso Port > 0 andalso compliant(Id, Addr) of
+        true ->
+            case edl_bt_dht_table:insert(T, {Id, Addr, Port}, now_ms()) of
+                {ok, T2} ->
+                    S#state{table = T2};
+                {full, Oldest, T2} ->
+                    Index = edl_bt_dht_table:bucket_index(T2, Id),
+                    case maps:is_key(Index, Cands) of
+                        true ->
+                            S#state{table = T2};
+                        false ->
+                            {OId, OAddr, OPort, _} = Oldest,
+                            case send_query({ping, OwnId}, OAddr, OPort,
+                                            #{kind => ping_bucket, bucket => Index, id => OId}, S) of
+                                {error, S3} ->
+                                    S3#state{table = T2};
+                                {_, S3} ->
+                                    S3#state{table = T2, candidates = maps:put(Index, {Id, Addr, Port}, Cands)}
+                            end
+                    end
+            end;
+        false ->
+            S
+    end.
+
+ping_failed(Index, OldestId, #state{table = T, candidates = Cands} = S) ->
+    T2 = edl_bt_dht_table:remove(T, OldestId),
+    case maps:take(Index, Cands) of
+        {Candidate, Cands2} ->
+            case edl_bt_dht_table:insert(T2, Candidate, now_ms()) of
+                {ok, T3} -> S#state{table = T3, candidates = Cands2};
+                {full, _Other, T3} -> S#state{table = T3, candidates = Cands2}
+            end;
+        error ->
+            S#state{table = T2}
+    end.
+
+compliant(Id, Addr) ->
+    edl_bt_dht_id:valid(Id, Addr) orelse edl_bt_dht_id:local(Addr).
+
+%%-----------------------------------------------------------------------------
+%% Lookups
+%%-----------------------------------------------------------------------------
+
+%% Extra: #{info_hash, client, announce_port} for get_peers.
+start_lookup(Kind, Target, Extra, #state{lookups = Lookups, table = T, bootstrap_addrs = Addrs,
+                                         lookup_timeout = LookupTimeout} = S) ->
+    case map_size(Lookups) < ?MAX_LOOKUPS of
+        false ->
+            {error, busy};
+        true ->
+            Ref = make_ref(),
+            %% table entries carry a timestamp; the shortlist wants {Id, Addr, Port}
+            Known = [{Id, A, P} || {Id, A, P, _} <- edl_bt_dht_table:closest(T, Target, ?K)],
+            %% with a thin table the bootstrap routers join the shortlist
+            %% as id-less entries, queried first
+            Routers = [{undefined, A, P} || {A, P} <- Addrs, not lists:keymember(A, 2, Known)],
+            Shortlist = case length(Known) < ?K of
+                            true -> Routers ++ Known;
+                            false -> Known
+                        end,
+            L = #lookup{ref = Ref, kind = Kind, target = Target,
+                        info_hash = maps:get(info_hash, Extra, undefined),
+                        client = maps:get(client, Extra, undefined),
+                        announce_port = maps:get(announce_port, Extra, undefined),
+                        shortlist = Shortlist,
+                        timer = erlang:start_timer(LookupTimeout, self(), {lookup_timeout, Ref})},
+            {ok, Ref, S#state{lookups = maps:put(Ref, L, Lookups)}}
+    end.
+
+%% Keeps α queries in flight to the closest unqueried entries; the lookup
+%% ends when every entry of the shortlist has been queried.
+lookup_step(Ref, #state{lookups = Lookups} = S) ->
+    case maps:find(Ref, Lookups) of
+        error ->
+            S;
+        {ok, #lookup{shortlist = SL, queried = Q, inflight = N} = L} ->
+            Unqueried = [E || {_, A, P} = E <- SL, not maps:is_key({A, P}, Q)],
+            {Send, _} = take(?ALPHA - N, Unqueried),
+            case Send =:= [] andalso N =:= 0 of
+                true ->
+                    finish_lookup(L, S);
+                false ->
+                    {L2, S2} = lists:foldl(fun(E, {Lx, Sx}) -> send_lookup_query(Lx, E, Sx) end, {L, S}, Send),
+                    S2#state{lookups = maps:put(Ref, L2, S2#state.lookups)}
+            end
+    end.
+
+take(0, List) -> {[], List};
+take(N, List) when is_integer(N), N > 0 -> safe_take(N, List);
+take(_N, List) -> {[], List}.
+
+safe_take(N, List) when N >= length(List) -> {List, []};
+safe_take(N, List) -> lists:split(N, List).
+
+send_lookup_query(#lookup{ref = Ref, kind = Kind, target = Target, info_hash = IH} = L,
+                  {EntryId, Addr, Port}, #state{id = OwnId} = S) ->
+    Query = case Kind of
+                find_node -> {find_node, OwnId, Target};
+                get_peers -> {get_peers, OwnId, IH}
+            end,
+    Queried = maps:put({Addr, Port}, true, L#lookup.queried),
+    case send_query(Query, Addr, Port, #{kind => lookup, ref => Ref, id => EntryId}, S) of
+        {error, S2} ->
+            {L#lookup{queried = Queried}, S2};
+        {_, S2} ->
+            {L#lookup{queried = Queried, inflight = L#lookup.inflight + 1}, S2}
+    end.
+
+%% One node answered (or went silent): its values, its token and its
+%% closer nodes merge into the lookup; the step continues.
+lookup_answer(Ref, {Id, Addr, Port}, Token, Peers, Nodes, #state{lookups = Lookups} = S) ->
+    case maps:find(Ref, Lookups) of
+        error ->
+            S;
+        {ok, #lookup{target = Target} = L} ->
+            Tokened = case Token of
+                          undefined -> L#lookup.tokened;
+                          _ -> lists:sublist(lists:usort([{Id, Addr, Port, Token} | L#lookup.tokened]), 2 * ?K)
+                      end,
+            L1 = L#lookup{inflight = L#lookup.inflight - 1,
+                          peers = merge_peers(L#lookup.peers, Peers),
+                          tokened = Tokened,
+                          shortlist = merge_nodes(L#lookup.shortlist, Nodes, Target, S#state.id, Addr, Port)},
+            lookup_step(Ref, S#state{lookups = maps:put(Ref, L1, Lookups)})
+    end.
+
+merge_peers(Existing, Peers) ->
+    Fresh = [P || {_, Pt} = P <- Peers, Pt > 0],
+    lists:sublist(lists:usort(Existing ++ Fresh), ?MAX_PEERS_PER_HASH).
+
+%% Untrusted node lists: our own ID, the responder, dead ports and IDs
+%% that do not belong to their address (BEP-42) are dropped; the K
+%% closest distinct addresses to the target survive.
+merge_nodes(Shortlist, Nodes, Target, OwnId, FromAddr, FromPort) ->
+    Fresh = [{Id, A, P} || {Id, A, P} <- Nodes, Id =/= OwnId, P > 0,
+                           {A, P} =/= {FromAddr, FromPort}, compliant(Id, A)],
+    Sorted = lists:sort([{distance(Id, Target), Id, A, P} || {Id, A, P} <- Shortlist ++ Fresh]),
+    [E || E <- uniq_addrs(Sorted, #{}, ?K)].
+
+distance(undefined, _Target) -> -1;
+distance(Id, Target) -> edl_bt_krpc:distance(Id, Target).
+
+uniq_addrs([], _Seen, _K) -> [];
+uniq_addrs(_Sorted, _Seen, 0) -> [];
+uniq_addrs([{_, Id, A, P} | Rest], Seen, K) ->
+    case maps:is_key({A, P}, Seen) of
+        true -> uniq_addrs(Rest, Seen, K);
+        false -> [{Id, A, P} | uniq_addrs(Rest, maps:put({A, P}, true, Seen), K - 1)]
+    end.
+
+on_lookup_timeout(Ref, #state{lookups = Lookups} = S) ->
+    case maps:take(Ref, Lookups) of
+        {L, Lookups2} -> finish_lookup(L, S#state{lookups = Lookups2});
+        error -> S
+    end.
+
+finish_lookup(#lookup{ref = Ref, timer = Timer, client = Client, info_hash = IH,
+                      peers = Peers, tokened = Tokened, announce_port = Port}, S) ->
+    _ = erlang:cancel_timer(Timer),
+    case Client of
+        undefined -> ok;
+        _ -> Client ! {dht_peers, IH, Peers}
+    end,
+    S1 = S#state{lookups = maps:remove(Ref, S#state.lookups)},
+    case Port of
+        undefined ->
+            S1;
+        _ ->
+            %% announce to the K closest nodes that handed out a token
+            Closest = lists:sublist(lists:keysort(1, [{edl_bt_krpc:distance(Id, IH), {Id, A, P, Token}}
+                                                     || {Id, A, P, Token} <- Tokened]), ?K),
+            lists:foldl(fun({_, {Id, A, P, Token}}, Acc) ->
+                                {_, Acc2} = send_query({announce_peer, S1#state.id, IH, Port, Token, false}, A, P,
+                                                       #{kind => announce, id => Id}, Acc),
+                                Acc2
+                        end, S1, Closest)
+    end.
+
+%%-----------------------------------------------------------------------------
+%% Tokens and the announce store
+%%-----------------------------------------------------------------------------
+
+token(Addr, Secret) ->
+    binary:part(crypto:hash(sha, [Secret, ip_bytes(Addr)]), 0, 8).
+
+ip_bytes({A, B, C, D}) -> <<A, B, C, D>>.
+
+token_valid(Token, Addr, #state{secrets = {Current, Previous}}) ->
+    Token =:= token(Addr, Current) orelse Token =:= token(Addr, Previous).
+
+secret() ->
+    crypto:strong_rand_bytes(16).
+
+store_announce(InfoHash, Addr, Port, #state{announces = A} = S)
+  when map_size(A) < ?MAX_HASHES; is_map_key(InfoHash, A) ->
+    Peers = maps:get(InfoHash, A, #{}),
+    case map_size(Peers) < ?MAX_PEERS_PER_HASH orelse is_map_key({Addr, Port}, Peers) of
+        true ->
+            Peers2 = maps:put({Addr, Port}, now_ms() + ?PEER_TTL, Peers),
+            S#state{announces = maps:put(InfoHash, Peers2, A)};
+        false ->
+            S
+    end;
+store_announce(_InfoHash, _Addr, _Port, S) ->
+    S.
+
+known_peers(InfoHash, #state{serving = Serving, announces = A}) ->
+    Now = now_ms(),
+    Announced = [P || {P, Expires} <- maps:to_list(maps:get(InfoHash, A, #{})), Expires > Now],
+    lists:sublist(lists:usort(maps:get(InfoHash, Serving, []) ++ Announced), ?MAX_REPLY_PEERS).
+
+expire_announces(A, Now) ->
+    Pruned = maps:map(fun(_IH, Peers) ->
+                              maps:filter(fun(_Peer, Expires) -> Expires > Now end, Peers)
+                      end, A),
+    maps:filter(fun(_IH, Peers) -> map_size(Peers) > 0 end, Pruned).
+
+%%-----------------------------------------------------------------------------
+%% Bootstrap and periodic maintenance
+%%-----------------------------------------------------------------------------
+
+%% Bootstrap routers are hostnames: resolving them blocks on the resolver,
+%% so it runs in a monitored worker. Address literals are pinged at once;
+%% a find_node for our own ID then spreads us through the neighbourhood.
+on_bootstrap(#state{bootstrap = Bootstrap, bootstrap_addrs = Addrs0, resolver_ref = Resolver} = S) ->
+    S1 = S#state{last_bootstrap = now_ms()},
+    Hosts = [H || {H, _} <- Bootstrap, is_binary(H)],
+    S2 = case Hosts =:= [] orelse Resolver =/= undefined of
+             true ->
+                 S1;
+             false ->
+                 Parent = self(),
+                 {_Pid, ResolverRef} = erlang:spawn_monitor(fun() ->
+                                                                Parent ! {bootstrap_resolved,
+                                                                          [{H, inet:getaddr(binary_to_list(H), inet)} || H <- Hosts]}
+                                                            end),
+                 S1#state{resolver_ref = ResolverRef}
+         end,
+    S3 = lists:foldl(fun({A, P}, Acc) -> ping(A, P, Acc) end, S2, Addrs0),
+    case start_lookup(find_node, S3#state.id, #{}, S3) of
+        {ok, Ref, S4} -> lookup_step(Ref, S4);
+        {error, busy} -> S3
+    end.
+
+on_bootstrap_resolved(Results, #state{resolver_ref = Ref, bootstrap = Bootstrap} = S) ->
+    _ = erlang:demonitor(Ref, [flush]),
+    {Found, S1} =
+        lists:foldl(fun({Host, {ok, Addr}}, {Acc, AccS}) when is_tuple(Addr) ->
+                            Port = case lists:keyfind(Host, 1, Bootstrap) of
+                                       {_, P} -> P;
+                                       false -> 6881
+                                   end,
+                            {[{Addr, Port} | Acc], ping(Addr, Port, AccS)};
+                       (_, Acc) ->
+                            Acc
+                    end, {[], S#state{resolver_ref = undefined}}, Results),
+    S1#state{bootstrap_addrs = lists:usort(Found ++ S1#state.bootstrap_addrs)}.
+
+%% Periodic maintenance: rotate the token secret (the previous one stays
+%% valid), expire announced peers, refresh one idle bucket and re-bootstrap
+%% when the table is thin.
+on_tick(S) ->
+    Now = now_ms(),
+    S1 = S#state{tick = erlang:send_after(?TICK_INTERVAL, self(), tick)},
+    S2 = case Now - S1#state.secret_rotated >= ?SECRET_ROTATE of
+             true ->
+                 {Current, _} = S1#state.secrets,
+                 S1#state{secrets = {secret(), Current}, secret_rotated = Now};
+             false ->
+                 S1
+         end,
+    S3 = S2#state{announces = expire_announces(S2#state.announces, Now)},
+    S4 = refresh_stale_bucket(S3, Now),
+    case edl_bt_dht_table:size(S4#state.table) < ?K andalso Now - S4#state.last_bootstrap >= ?BOOTSTRAP_INTERVAL of
+        true -> self() ! bootstrap;
+        false -> ok
+    end,
+    S4.
+
+%% One bucket idle for 15 minutes is refreshed per tick (BEP-5): a
+%% find_node for a random ID inside the bucket's range.
+refresh_stale_bucket(#state{table = T, id = OwnId, refreshed = Refreshed} = S, Now) ->
+    Stale = [I || I <- edl_bt_dht_table:stale(T, Now - ?REFRESH_INTERVAL),
+                  Now - maps:get(I, Refreshed, 0) >= ?REFRESH_INTERVAL],
+    case Stale of
+        [] ->
+            S;
+        [Index | _] ->
+            S1 = case start_lookup(find_node, random_in_bucket(OwnId, Index), #{}, S) of
+                     {ok, Ref, Sx} -> lookup_step(Ref, Sx);
+                     {error, busy} -> S
+                 end,
+            S1#state{refreshed = maps:put(Index, Now, Refreshed)}
+    end.
+
+%% Our ID's first Index bits, the next bit flipped, the rest random.
+random_in_bucket(OwnId, Index) ->
+    <<Keep:Index, Bit:1, _/bitstring>> = OwnId,
+    <<_:Index/bits, _:1, Rest/bits>> = crypto:strong_rand_bytes(20),
+    <<Keep:Index, (1 - Bit):1, Rest/bits>>.
+
+build_status(#state{id = Id, port = Port, table = T, transactions = Txs, lookups = Lookups,
+                    announces = A, serving = Serving, bootstrap_addrs = Addrs}) ->
+    #{id => edl_hex:encode(Id),
+      port => Port,
+      nodes => edl_bt_dht_table:size(T),
+      node_ids => lists:sort([edl_hex:encode(Nid) || {Nid, _, _, _} <- edl_bt_dht_table:closest(T, Id, 160 * ?K)]),
+      transactions => map_size(Txs),
+      lookups => map_size(Lookups),
+      announced => maps:map(fun(_IH, Peers) -> map_size(Peers) end, A),
+      serving => lists:sort(maps:keys(Serving)),
+      bootstrap => Addrs}.
+
+now_ms() ->
+    erlang:monotonic_time(millisecond).

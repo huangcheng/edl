@@ -480,14 +480,18 @@ M8 lands).
   nodes (default `router.bittorrent.com:6881`, `router.utorrent.com:6881`,
   `dht.transmissionbt.com:6881`).
 - Pure: `edl_bt_krpc` (bencode KRPC: ping, find_node, get_peers,
-  announce_peer, errors; compact node info 26 bytes) and
-  `edl_bt_dht_table` (160-bit XOR metric, bucket size 8, splitting,
-  closest-K, refresh).
+  announce_peer, errors; compact node info 26 bytes; a get_peers response
+  keeps both `values` and `nodes`) and `edl_bt_dht_table` (160-bit XOR
+  metric, bucket size 8, splitting, closest-K, refresh, stale buckets).
 - `edl_bt_dht_node`: routing table, transaction table (timeout 2 s with
-  one retry, α = 3, K = 8), iterative lookup, token = truncated
+  one retry, α = 3, K = 8), iterative lookup, token = first 8 bytes of
   SHA-1(secret ‖ IP) with secret rotation every 5 min (accept previous),
-  node ID per BEP-42 (IPv4: first 21 bits of SHA-1(ip) fixed + random;
-  IPv6: random), persisted in the state dir.
+  announced-peer store with a 15 min TTL, bootstrap through the routers
+  (hostnames resolved off the gen_server), BEP-42 enforcement on every
+  query and `nodes` entry (local addresses exempt), node ID per BEP-42
+  (CRC32C of the masked address, IPv4 and IPv6 alike; generated from the
+  configured `external_ip`, random until one is known), persisted in the
+  state dir.
 - Torrent integration: non-private torrents do periodic `get_peers`
   (start + before announces) and `announce_peer` with the listen port and
   token; answer `get_peers` for active torrents with connected peers and a
@@ -495,13 +499,24 @@ M8 lands).
   Private torrents perform no DHT lookups/announces; a magnet that turns
   out private stops DHT use.
 
+**DHT status (2026-12-29):** codec, table, IDs and the node process have
+landed with loopback tests (`edl_bt_dht_node_tests`: three-node bootstrap,
+announce with tokens, token enforcement, full-bucket ping). Still open:
+starting the node from `edl_engine_sup` behind `edl_dht.enabled` /
+`edl_dht.port` / `edl_dht.external_ip`, torrent integration (above), the
+BEP-5 `ip` field to learn the external address, and the handshake DHT bit
+with `dht_port` feeding `edl_bt_dht_node:add_node/2`.
+
 ### Acceptance
 
 - [x] Golden vectors: extended handshake, ut_metadata request/data/reject
-      (`edl_bt_ext_tests`); metadata piece math. [ ] PEX messages, KRPC
-      ping/find_node/get_peers/announce_peer, compact node info.
-- [ ] Loopback DHT cluster (3 nodes): bootstrap, get_peers finds the
-      announcing peer, announce_peer token enforced, table split/closest.
+      (`edl_bt_ext_tests`); metadata piece math; KRPC ping/find_node/
+      get_peers/announce_peer and compact node info (`edl_bt_krpc_tests`);
+      BEP-42 IDs (`edl_bt_dht_id_tests`). [ ] PEX messages.
+- [x] Loopback DHT cluster (3 nodes): bootstrap, get_peers finds the
+      announcing peer, announce_peer token enforced, full-bucket ping and
+      replacement, ID persistence (`edl_bt_dht_node_tests`). [ ] Started
+      by the engine; DHT peers reaching a torrent.
 - [x] In-test peer serving metadata: magnet → verified metadata →
       download completes; cache reused after remove + re-add
       (`edl_engine_tests:magnet_test_`, API `review_followups/1`).

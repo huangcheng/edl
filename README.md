@@ -37,7 +37,8 @@ apps/
 │   ├── edl_bt_core/   pure spec layer: bencode (BEP-3), metainfo v1, magnet,
 │   │                  wire codec, piece math, HTTP+UDP tracker codecs
 │   ├── edl_bt/        behavior: torrent + peer processes, announcer, storage
-│   └── edl_bt_dht/    BEP-5 Kademlia + BEP-42 (placeholder, M7)
+│   └── edl_bt_dht/    BEP-5 Kademlia + BEP-42: KRPC codec, routing table, node
+│                      process (not yet started by the session, M7)
 ├── http/          edl_http/   HTTP/HTTPS downloads: ranged segmented transfers
 ├── ftp/           edl_ftp/    FTP downloads: EPSV/PASV with REST resume
 └── ed2k/          edl_ed2k/   eDonkey2000 handler (placeholder, M8)

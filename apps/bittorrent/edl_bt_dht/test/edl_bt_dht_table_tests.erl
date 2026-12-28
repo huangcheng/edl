@@ -73,3 +73,15 @@ closest_test() ->
     ?assertEqual(4, length(edl_bt_dht_table:closest(T, ?OWN, 8))),
     ?assertEqual([], edl_bt_dht_table:closest(edl_bt_dht_table:new(?OWN), ?OWN, 8)),
     ok.
+
+%% A bucket is stale when even its newest entry was last seen before the
+%% cutoff; a bucket refreshed since is not.
+stale_test() ->
+    T0 = insert_many(edl_bt_dht_table:new(?OWN), [1, 2], 100),
+    {ok, T1} = edl_bt_dht_table:insert(T0, {<<16#4000:16, 1:144>>, {127, 0, 1, 1}, 1}, 100),
+    ?assertEqual([0, 1], lists:sort(edl_bt_dht_table:stale(T1, 1000))),
+    T2 = edl_bt_dht_table:touch(T1, id(1), 2000),
+    ?assertEqual([1], edl_bt_dht_table:stale(T2, 1000)),
+    ?assertEqual([], edl_bt_dht_table:stale(T2, 50)),
+    ?assertEqual([], edl_bt_dht_table:stale(edl_bt_dht_table:new(?OWN), 1000)),
+    ok.

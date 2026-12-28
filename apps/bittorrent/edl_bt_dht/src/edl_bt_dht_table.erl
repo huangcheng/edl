@@ -9,7 +9,8 @@
 %% Entry: {Id, Addr, Port, LastSeenMs}
 -module(edl_bt_dht_table).
 
--export([bucket_index/2, closest/3, contains/2, insert/3, new/1, oldest/2, remove/2, size/1, touch/3]).
+-export([bucket_index/2, closest/3, contains/2, insert/3, new/1, oldest/2, remove/2, size/1, stale/2, touch/3]).
+-export_type([entry/0, id/0, table/0]).
 
 -define(K, 8).
 
@@ -99,6 +100,13 @@ closest(Entries, Target, K) when byte_size(Target) =:= 20 ->
 -spec size(table()) -> non_neg_integer().
 size(#{buckets := Buckets}) ->
     lists:sum([length(B) || B <- maps:values(Buckets)]).
+
+%% Buckets whose newest entry was last seen before BeforeMs: candidates
+%% for a find_node refresh (BEP-5: buckets idle for 15 minutes).
+-spec stale(table(), integer()) -> [non_neg_integer()].
+stale(#{buckets := Buckets}, BeforeMs) ->
+    [Index || {Index, Entries} <- maps:to_list(Buckets),
+              lists:max([Seen || {_, _, _, Seen} <- Entries]) < BeforeMs].
 
 find(Id, #{buckets := Buckets}) ->
     case [E || Bucket <- maps:values(Buckets), {I, _, _, _} = E <- Bucket, I =:= Id] of
