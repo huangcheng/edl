@@ -377,6 +377,16 @@ t_spoofed_source() ->
 %% previous instance's late shutdown.
 t_port_publish() ->
     ?assertEqual(undefined, edl_bt_dht_node:port()),
+    %% a publisher that died without running terminate/2 counts as gone
+    Dead = spawn(fun() -> ok end),
+    Ref = monitor(process, Dead),
+    receive {'DOWN', Ref, process, Dead, _} -> ok end,
+    persistent_term:put({edl, dht_port}, {Dead, 6881}),
+    ?assertEqual(undefined, edl_bt_dht_node:port()),
+    %% an entry in an older format is ignored, not a crash
+    persistent_term:put({edl, dht_port}, 6881),
+    ?assertEqual(undefined, edl_bt_dht_node:port()),
+    persistent_term:erase({edl, dht_port}),
     Other = start(edl_dht_test_other, []),
     ?assertEqual(undefined, edl_bt_dht_node:port()),
     Registered = start(edl_bt_dht_node, []),
