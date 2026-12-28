@@ -61,6 +61,12 @@ cleanup() ->
     erase(dht_dirs),
     ok.
 
+%% gen_server:stop/1 that tolerates an already stopped node.
+stop(Pid) ->
+    try gen_server:stop(Pid)
+    catch _:_ -> ok
+    end.
+
 dirs() ->
     case get(dht_dirs) of
         undefined -> [];
@@ -366,24 +372,42 @@ t_spoofed_source() ->
     end.
 
 %% Only the registered node publishes its UDP port (for the BEP-5 port
-%% message), and only the process that published it withdraws it.
+%% message), and only the process that published it withdraws it: a node
+%% that republishes the same port after a restart is not undone by the
+%% previous instance's late shutdown.
 t_port_publish() ->
+    ?assertEqual(undefined, edl_bt_dht_node:port()),
     Other = start(edl_dht_test_other, []),
+    ?assertEqual(undefined, edl_bt_dht_node:port()),
+    Registered = start(edl_bt_dht_node, []),
     try
+        Port = maps:get(port, status(Registered)),
+        ?assertEqual(Port, edl_bt_dht_node:port()),
+        %% an unregistered instance stopping must not withdraw it
+        ok = gen_server:stop(Other),
+        ?assertEqual(Port, edl_bt_dht_node:port()),
+        %% a restart on the same port republishes; the old instance's
+        %% shutdown, replayed with its captured state, withdraws nothing
+        OldState = sys:get_state(Registered),
+        ok = gen_server:stop(Registered),
         ?assertEqual(undefined, edl_bt_dht_node:port()),
-        Registered = start(edl_bt_dht_node, []),
+        Dir = mk_tmp_dir(),
+        put(dht_dirs, [Dir | dirs()]),
+        {ok, Restarted} = edl_bt_dht_node:start_link(maps:merge(opts(edl_bt_dht_node, [], Dir), #{port => Port})),
         try
-            ?assertEqual(maps:get(port, status(Registered)), edl_bt_dht_node:port()),
-            ok = gen_server:stop(Other),
-            ?assertEqual(maps:get(port, status(Registered)), edl_bt_dht_node:port()),
-            ok = gen_server:stop(Registered),
-            ?assertEqual(undefined, edl_bt_dht_node:port()),
-            ok
+            ?assertEqual(Port, edl_bt_dht_node:port()),
+            ok = edl_bt_dht_node:terminate(shutdown, OldState),
+            ?assertEqual(Port, edl_bt_dht_node:port()),
+            stop(Restarted)
         after
-            catch gen_server:stop(Registered)
-        end
+            stop(Restarted)
+        end,
+        ?assertEqual(undefined, edl_bt_dht_node:port()),
+        ok
     after
-        catch gen_server:stop(Other)
+        stop(Registered),
+        stop(Other),
+        cleanup()
     end.
 
 %% Lookups are bounded: a ninth concurrent one is refused.

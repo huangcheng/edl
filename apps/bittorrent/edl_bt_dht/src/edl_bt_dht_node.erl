@@ -195,12 +195,19 @@ init(Opts) ->
             {stop, {udp_open, Reason}}
     end.
 
-%% The UDP port of the registered node, undefined when it is not running.
+%% The UDP port of the registered node, undefined when it is not running
+%% (a publisher that died without running terminate/2 counts as gone, and
+%% an entry in an older format is ignored rather than crashing callers).
 -spec port() -> inet:port_number() | undefined.
 port() ->
     case persistent_term:get({edl, dht_port}, undefined) of
-        {_Publisher, Port} -> Port;
-        undefined -> undefined
+        {Publisher, Port} when is_pid(Publisher) ->
+            case is_process_alive(Publisher) of
+                true -> Port;
+                false -> undefined
+            end;
+        _ ->
+            undefined
     end.
 
 open(Port) ->
