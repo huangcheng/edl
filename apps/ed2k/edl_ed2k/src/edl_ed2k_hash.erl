@@ -14,9 +14,16 @@ block_size() -> ?BLOCK_SIZE.
 part_hashes(Data) ->
     [edl_md4:hash(Part) || Part <- chunks(Data, ?PART_SIZE)].
 
+%% eDonkey2000 file hash. A file of at most one part is identified by the
+%% MD4 of its content (which is that single part hash); a larger file by the
+%% MD4 over the concatenated part hashes -- the rule eMule's
+%% KnownFile::CreateHash and aMule's KnownFile::CreateHash implement.
 -spec root_hash(binary()) -> binary().
 root_hash(Data) ->
-    edl_md4:hash(iolist_to_binary(part_hashes(Data))).
+    case part_hashes(Data) of
+        [Single] -> Single;
+        Parts -> edl_md4:hash(iolist_to_binary(Parts))
+    end.
 
 -spec aich_part_hashes(binary()) -> [binary()].
 aich_part_hashes(Data) ->

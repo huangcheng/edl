@@ -1,22 +1,36 @@
 %% Pure token-bucket rate limiter. Rate is bytes/second; 0 means unlimited.
-%% State: unlimited | {Rate, Capacity, Tokens, LastMs}.
+%%
+%% A new bucket starts full and has not yet observed the clock, so the first
+%% {@link allow/3} never invents elapsed time: {@link erlang:monotonic_time/1}
+%% may be negative or far from zero depending on the platform, and a bucket
+%% that assumed `Last = 0` would start with an unbounded token debt there.
+%% A clock that moves backwards never yields negative tokens either.
+%%
+%% State: unlimited | {Rate, Capacity, Tokens, LastMs | undefined}.
 -module(edl_rate_limit).
 
--export([new/1, allow/3]).
 
--type state() :: unlimited | {pos_integer(), pos_integer(), number(), integer()}.
+-export([allow/3, new/1]).
+
+-type state() :: unlimited | {pos_integer(), pos_integer(), number(), integer() | undefined}.
 
 -spec new(non_neg_integer()) -> state().
 new(0) -> unlimited;
-new(Rate) when is_integer(Rate), Rate > 0 -> {Rate, Rate * 4, 0, 0};
+new(Rate) when is_integer(Rate), Rate > 0 -> {Rate, Rate * 4, Rate * 4, undefined};
 new(_) -> unlimited.
 
 -spec allow(state(), non_neg_integer(), integer()) -> {boolean(), state()}.
 allow(unlimited, _Bytes, _NowMs) ->
     {true, unlimited};
 allow({Rate, Capacity, Tokens, Last}, Bytes, NowMs) ->
-    Refilled = erlang:min(Capacity, Tokens + (NowMs - Last) * Rate / 1000),
+    Elapsed = elapsed_ms(Last, NowMs),
+    Refilled = erlang:min(Capacity, Tokens + Elapsed * Rate / 1000),
     case Refilled >= Bytes of
         true -> {true, {Rate, Capacity, Refilled - Bytes, NowMs}};
         false -> {false, {Rate, Capacity, Refilled, NowMs}}
     end.
+
+-spec elapsed_ms(integer() | undefined, integer()) -> non_neg_integer().
+elapsed_ms(undefined, _NowMs) -> 0;
+elapsed_ms(Last, NowMs) when NowMs > Last -> NowMs - Last;
+elapsed_ms(_Last, _NowMs) -> 0.

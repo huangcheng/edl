@@ -1,0 +1,47 @@
+%% Pure URL helpers shared by the engine and the protocol handlers.
+-module(edl_url).
+
+-export([canonical/1, scheme/1]).
+
+%% Default ports per scheme; a canonical URL omits them.
+-define(DEFAULT_PORTS, #{<<"http">> => 80, <<"https">> => 443, <<"ftp">> => 21}).
+
+%% Lower-cased scheme of a URL ({ok, Scheme}) or `error` when the string has
+%% no parseable scheme. Schemes are case-insensitive (RFC 3986 §3.1).
+-spec scheme(binary()) -> {ok, binary()} | error.
+scheme(Url) when is_binary(Url) ->
+    try uri_string:parse(Url) of
+        #{scheme := Scheme} when is_binary(Scheme), Scheme =/= <<>> ->
+            {ok, string:lowercase(Scheme)};
+        _ ->
+            error
+    catch
+        _:_ -> error
+    end;
+scheme(_) ->
+    error.
+
+%% The canonical form of an http(s)/ftp URL: scheme and host lower-cased,
+%% default port and fragment removed; userinfo, path and query kept as-is.
+%% Download ids are derived from this form so that spellings of one
+%% resource share one id and cannot be added twice.
+-spec canonical(binary()) -> {ok, binary()} | error.
+canonical(Url) when is_binary(Url) ->
+    try uri_string:parse(Url) of
+        #{scheme := Scheme0, host := Host0} = Parsed when is_binary(Scheme0), is_binary(Host0), Host0 =/= <<>> ->
+            Scheme = string:lowercase(Scheme0),
+            Host = string:lowercase(Host0),
+            Parsed1 = Parsed#{scheme := Scheme, host := Host},
+            Parsed2 = maps:remove(fragment, Parsed1),
+            Parsed3 = case maps:find(port, Parsed2) of
+                {ok, Port} when map_get(Scheme, ?DEFAULT_PORTS) =:= Port -> maps:remove(port, Parsed2);
+                _ -> Parsed2
+            end,
+            {ok, unicode:characters_to_binary(uri_string:recompose(Parsed3))};
+        _ ->
+            error
+    catch
+        _:_ -> error
+    end;
+canonical(_) ->
+    error.

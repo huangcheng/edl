@@ -1,8 +1,8 @@
 {application, edl_core, [
-    {description, "edl shared core: hex helpers, event bus"},
+    {description, "edl shared core: hex helpers, event bus, rate limiter, path/url/TLS helpers"},
     {vsn, "0.1.0"},
     {registered, [edl_events]},
-    {applications, [kernel, stdlib]},
+    {applications, [kernel, stdlib, public_key]},
     {env, []},
     {modules, []},
     {links, []}

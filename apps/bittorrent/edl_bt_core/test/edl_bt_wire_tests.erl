@@ -74,3 +74,13 @@ take_protocol_violations_test() ->
     %% unknown ids with a complete body stay unknown
     ?assertMatch({error, {unknown_message, 20}}, edl_bt_wire:take(<<1:32, 20:8, 0:8>>)),
     ok.
+
+%% BEP-5 port message (id 9): a mainstream peer sends it right after the
+%% handshake; it must decode instead of dropping the peer as malformed.
+take_dht_port_test() ->
+    ?assertEqual({ok, {dht_port, 6881}, <<>>}, edl_bt_wire:take(<<3:32, 9:8, 6881:16>>)),
+    ?assertEqual({ok, {dht_port, 6881}, <<0:32>>}, edl_bt_wire:take(<<3:32, 9:8, 6881:16, 0:32>>)),
+    ?assertMatch(more, edl_bt_wire:take(<<3:32, 9:8, 6881:8>>)),
+    %% a wrong body length is still malformed
+    ?assertMatch({error, {malformed_message, 9}}, edl_bt_wire:take(<<2:32, 9:8, 68:8>>)),
+    ok.

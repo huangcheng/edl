@@ -716,6 +716,9 @@ do_peer_msg(_Pid, {reject, _Index, _Begin, _Length}, S) ->
     S;
 do_peer_msg(_Pid, {allowed_fast, _Index}, S) ->
     S;
+%% BEP-5 port announcement from a DHT-capable peer; no DHT yet (M7)
+do_peer_msg(_Pid, {dht_port, _Port}, S) ->
+    S;
 do_peer_msg(_Pid, {extended, _ExtId, _Payload}, S) ->
     S;
 do_peer_msg(Pid, {have, _Index}, S) ->

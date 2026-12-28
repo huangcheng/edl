@@ -18,7 +18,7 @@ start_link() ->
 
 init([]) ->
     ok = edl_config:apply(),
-    PeerId = edl_bt_peer_id:generate(),
+    PeerId = edl_bt_peer_id:encode(crypto:strong_rand_bytes(12)),
     Config = #{
         download_dir => ensure_bin(application:get_env(edl_engine, download_dir, <<"./downloads">>)),
         listen_port => application:get_env(edl_engine, listen_port, 6881),

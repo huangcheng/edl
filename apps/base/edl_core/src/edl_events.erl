@@ -6,13 +6,18 @@
 -module(edl_events).
 -behaviour(gen_server).
 
--export([start_link/0, notify/1, subscribe/0, unsubscribe/0]).
+-export([max_subscriber_queue/0, start_link/0, notify/1, subscribe/0, unsubscribe/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(MAX_SUBSCRIBER_QUEUE, 1000).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+
+%% The mailbox depth at which the bus stops delivering to a subscriber.
+-spec max_subscriber_queue() -> pos_integer().
+max_subscriber_queue() ->
+    ?MAX_SUBSCRIBER_QUEUE.
 
 -spec notify(map()) -> ok.
 notify(Event) ->

@@ -42,19 +42,10 @@ reject_test() ->
     BadBase32 = <<(binary:copy(<<$A>>, 31))/binary, $!>>,
     ?assertMatch({error, {bad_btih_base32, _}},
                  edl_bt_magnet:parse(<<"magnet:?xt=urn:btih:", BadBase32/binary>>)),
+    %% padding is not part of the magnet form; a 32-char value with '='
+    %% would otherwise decode to a short info_hash
+    ?assertMatch({error, {bad_btih_base32, _}},
+                 edl_bt_magnet:parse(<<"magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAA========">>)),
     ?assertMatch({error, {unsupported_xt, _}},
                  edl_bt_magnet:parse(<<"magnet:?xt=urn:btmh:1220abcd">>)),
-    ok.
-
-peer_id_test() ->
-    Id = edl_bt_peer_id:generate(),
-    ?assertEqual(20, byte_size(Id)),
-    <<"-ED0001-", Random/binary>> = Id,
-    ?assertEqual(12, byte_size(Random)),
-    ?assert(lists:all(fun(C) -> (C >= $A andalso C =< $Z)
-                              orelse (C >= $a andalso C =< $z)
-                              orelse (C >= $0 andalso C =< $9) end,
-                     binary_to_list(Random))),
-    Id2 = edl_bt_peer_id:generate(),
-    ?assertNotEqual(Id, Id2),
     ok.

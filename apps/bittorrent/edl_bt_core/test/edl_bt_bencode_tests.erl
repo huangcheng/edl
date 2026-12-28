@@ -40,6 +40,28 @@ decode_strict_errors_test() ->
                  edl_bt_bencode:decode(<<"d1:ai1e1:ai2ee">>)),
     ok.
 
+%% Untrusted input: every bound is refused before the parser pays for it.
+decode_bounds_untrusted_input_test() ->
+    %% 64-bit values decode; one more digit is refused without bignum growth
+    ?assertEqual({ok, 16#FFFFFFFFFFFFFFFF, <<>>},
+                 edl_bt_bencode:decode(<<"i18446744073709551615e">>)),
+    ?assertMatch({error, {integer_overflow, _}},
+                 edl_bt_bencode:decode(<<"i", (binary:copy(<<"1">>, 100000))/binary, "e">>)),
+    ?assertMatch({error, {integer_overflow, _}},
+                 edl_bt_bencode:decode(<<"i-", (binary:copy(<<"1">>, 21))/binary, "e">>)),
+    %% a string length beyond the input is refused as soon as it exceeds it
+    ?assertMatch({error, {string_overflow, _}},
+                 edl_bt_bencode:decode(<<"4", (binary:copy(<<"2">>, 100000))/binary, ":x">>)),
+    ?assertMatch({error, {string_overflow, _}}, edl_bt_bencode:decode(<<"5:ab">>)),
+    %% nesting is capped
+    ?assertMatch({error, {too_deep, _}}, edl_bt_bencode:decode(binary:copy(<<"l">>, 64))),
+    ?assertMatch({error, {too_deep, _}}, edl_bt_bencode:decode(binary:copy(<<"d1:a">>, 40))),
+    Deep32 = binary:copy(<<"l">>, 32),
+    Nested32 = lists:foldl(fun(_, Acc) -> [Acc] end, [], lists:seq(1, 31)),
+    ?assertEqual({ok, Nested32, <<>>},
+                 edl_bt_bencode:decode(<<Deep32/binary, (binary:copy(<<"e">>, 32))/binary>>)),
+    ok.
+
 decode_at_locates_info_span_test() ->
     Info = #{<<"name">> => <<"x">>, <<"piece length">> => 1024},
     Bin = edl_bt_bencode:encode_bin(#{<<"info">> => Info, <<"zz">> => 1}),

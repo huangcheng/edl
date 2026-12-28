@@ -132,3 +132,34 @@ piece_count_mismatch_test() ->
     ?assertMatch({error, {piece_count_mismatch, 2, 0}},
                  edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info}))),
     ok.
+
+%% A crafted piece length drives piece-sized allocations downstream; it is
+%% bounded at parse time so a 109-byte metafile cannot wedge the daemon.
+piece_length_bounded_test() ->
+    Huge = 1 bsl 40,
+    Info = #{<<"name">> => <<"x">>, <<"piece length">> => Huge,
+             <<"pieces">> => crypto:hash(sha, <<"p">>), <<"length">> => Huge},
+    ?assertMatch({error, {invalid_info, {piece_length, Huge}, _, _}},
+                 edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info}))),
+    Max = 128 bsl 20,
+    Info2 = Info#{<<"piece length">> => Max, <<"length">> => Max},
+    ?assertMatch({ok, _}, edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info2}))),
+    ok.
+
+windows_device_names_rejected_test() ->
+    %% reserved device names and alternate data streams resolve to something
+    %% other than a plain file on Windows (a supported target)
+    [?assertMatch({error, {invalid_info, _, _}},
+                  edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(
+                      #{<<"info">> => #{<<"name">> => Name, <<"piece length">> => 1024,
+                                        <<"pieces">> => crypto:hash(sha, <<"p">>),
+                                        <<"length">> => 1024}})))
+     || Name <- [<<"NUL">>, <<"nul.bin">>, <<"COM1">>, <<"data:hidden">>, <<"x.">>]],
+    [?assertMatch({error, {invalid_path, _}},
+                  edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(
+                      #{<<"info">> => #{<<"name">> => <<"dir">>, <<"piece length">> => 1024,
+                                        <<"pieces">> => crypto:hash(sha, <<"p">>),
+                                        <<"files">> => [#{<<"length">> => 1024,
+                                                          <<"path">> => [Comp]}]}})))
+     || Comp <- [<<"NUL">>, <<"con.txt">>, <<"lpt9">>, <<"a:b">>]],
+    ok.

@@ -66,13 +66,11 @@ info_hash_hex(MI) ->
     edl_hex:encode(maps:get(info_hash, MI)).
 
 %% A path component must be a non-empty plain name: no ".", "..",
-%% separators or NUL. Exported so storage can re-check untrusted names.
+%% separators or NUL (plus the Windows device/ADS rules in edl_path).
+%% Exported so storage can re-check untrusted names.
 -spec valid_component(binary()) -> boolean().
-valid_component(C) when is_binary(C), byte_size(C) > 0 ->
-    (not lists:member(C, [<<".">>, <<"..">>]))
-        andalso (not contains_any(C, [$/, $\\, 0]));
-valid_component(_) ->
-    false.
+valid_component(C) ->
+    edl_path:valid_component(C).
 
 %%-----------------------------------------------------------------------------
 %% Internal
@@ -141,8 +139,14 @@ build_v1(InfoHash, Info, Top) ->
         {error, _Reason} = Err -> Err
     end.
 
+%% Largest piece length accepted. Real metafiles use at most 16 MiB; the
+%% bound keeps a crafted value from driving piece-sized allocations in the
+%% behavior layer (zero-filled reads, piece buffers).
+-define(MAX_PIECE_LENGTH, (128 bsl 20)).
+
 valid_header(PL, Pieces, Name)
-    when is_integer(PL), PL > 0, is_binary(Pieces), is_binary(Name), Name =/= <<>> ->
+    when is_integer(PL), PL > 0, PL =< ?MAX_PIECE_LENGTH,
+         is_binary(Pieces), is_binary(Name), Name =/= <<>> ->
     case byte_size(Pieces) rem 20 =:= 0 andalso valid_component(Name) of
         true -> ok;
         false -> {error, {invalid_info, {name, Name}, {pieces, byte_size(Pieces)}}}
@@ -221,9 +225,6 @@ multi_files([Other | _], _Offset, _Acc, _Total) ->
 
 all_valid_components(Path) ->
     lists:all(fun valid_component/1, Path).
-
-contains_any(Bin, Chars) ->
-    lists:any(fun(C) -> binary:match(Bin, <<C>>) =/= nomatch end, Chars).
 
 announce_value(Top) ->
     case maps:get(<<"announce">>, Top, undefined) of

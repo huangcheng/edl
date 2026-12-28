@@ -1,9 +1,16 @@
 %% BitTorrent extension protocol codecs (BEP-10, BEP-9, BEP-11).
+%%
+%% Every payload decoded here arrives from a remote peer, so the decoders
+%% return {error, Reason} on anything but the exact expected shape (a
+%% bencoded dictionary with typed fields, no trailing bytes unless the
+%% message carries raw data) instead of raising.
 -module(edl_bt_ext).
 -export([encode_handshake/1, decode_handshake/1,
          encode_metadata_request/1, encode_metadata_data/3,
          encode_metadata_reject/1, decode_metadata/1,
          encode_pex/1, decode_pex/1]).
+
+-type error() :: {error, term()}.
 
 encode_handshake(#{m := M} = Hs) ->
     Dict = #{<<"m">> => M,
@@ -13,13 +20,19 @@ encode_handshake(#{m := M} = Hs) ->
              <<"metadata_size">> => maps:get(metadata_size, Hs, 0)},
     edl_bt_bencode:encode_bin(Dict).
 
+-spec decode_handshake(binary()) -> {ok, map()} | error().
 decode_handshake(Bin) ->
-    {ok, Dict, <<>>} = edl_bt_bencode:decode(Bin),
-    {ok, #{m => maps:get(<<"m">>, Dict, #{}),
-           p => maps:get(<<"p">>, Dict, 0),
-           v => maps:get(<<"v">>, Dict, <<>>),
-           reqq => maps:get(<<"reqq">>, Dict, 250),
-           metadata_size => maps:get(<<"metadata_size">>, Dict, 0)}}.
+    case decode_dict(Bin, <<>>) of
+        {ok, Dict, <<>>} ->
+            %% "m" is mandatory (BEP-10); the rest are optional
+            fields(Dict, [{m, fun m_map/1, required},
+                          {p, fun int_field/1, 0},
+                          {v, fun bin_field/1, <<>>},
+                          {reqq, fun int_field/1, 250},
+                          {metadata_size, fun int_field/1, 0}], #{});
+        Other ->
+            Other
+    end.
 
 encode_metadata_request(Piece) ->
     edl_bt_bencode:encode_bin(#{<<"msg_type">> => 0, <<"piece">> => Piece}).
@@ -33,17 +46,107 @@ encode_metadata_data(Piece, TotalSize, Data) ->
 encode_metadata_reject(Piece) ->
     edl_bt_bencode:encode_bin(#{<<"msg_type">> => 2, <<"piece">> => Piece}).
 
+%% BEP-9 metadata message: {ok, MsgType, Piece, RawData}; 0 = request,
+%% 1 = data (raw bytes follow the dictionary), 2 = reject.
+-spec decode_metadata(binary()) -> {ok, 0 | 1 | 2, non_neg_integer(), binary()} | error().
 decode_metadata(Bin) ->
-    {ok, Dict, Data} = edl_bt_bencode:decode(Bin),
-    {ok, maps:get(<<"msg_type">>, Dict), maps:get(<<"piece">>, Dict), Data}.
+    case decode_dict(Bin, tail) of
+        {ok, Dict, Data} ->
+            case {field(Dict, <<"msg_type">>, fun int_field/1), field(Dict, <<"piece">>, fun int_field/1)} of
+                {{ok, MsgType}, {ok, Piece}} when MsgType >= 0, MsgType =< 2 ->
+                    {ok, MsgType, Piece, Data};
+                {{ok, _}, {ok, _}} ->
+                    {error, {bad_ext, <<"msg_type">>, maps:get(<<"msg_type">>, Dict)}};
+                {Err, _} when element(1, Err) =:= error -> Err;
+                {_, Err} -> Err
+            end;
+        _ ->
+            {error, {bad_ext, metadata, Bin}}
+    end.
 
-encode_pex(#{added := Added, dropped := Dropped}) ->
-    Dict = #{<<"added">> => Added, <<"dropped">> => Dropped,
-             <<"added.f">> => <<0:8>>},
+%% BEP-11 PEX: one flag byte per 6-byte compact peer in `added`.
+encode_pex(#{added := Added} = Pex) ->
+    Dict = #{<<"added">> => Added,
+             <<"dropped">> => maps:get(dropped, Pex, <<>>),
+             <<"added.f">> => binary:copy(<<0>>, byte_size(Added) div 6)},
     edl_bt_bencode:encode_bin(Dict).
 
+-spec decode_pex(binary()) -> {ok, map()} | error().
 decode_pex(Bin) ->
-    {ok, Dict, <<>>} = edl_bt_bencode:decode(Bin),
-    {ok, #{added => maps:get(<<"added">>, Dict, <<>>),
-           dropped => maps:get(<<"dropped">>, Dict, <<>>),
-           flags => maps:get(<<"added.f">>, Dict, <<>>)}}.
+    case decode_dict(Bin, <<>>) of
+        {ok, Dict, <<>>} ->
+            Fields = [{added, fun compact_field/1, <<>>},
+                      {dropped, fun compact_field/1, <<>>},
+                      {flags, fun bin_field/1, <<>>, <<"added.f">>}],
+            case fields(Dict, Fields, #{}) of
+                {ok, #{added := Added, flags := Flags} = Pex} ->
+                    case byte_size(Flags) =:= byte_size(Added) div 6 of
+                        true -> {ok, Pex};
+                        false -> {error, {bad_ext, <<"added.f">>, Flags}}
+                    end;
+                Err ->
+                    Err
+            end;
+        _ ->
+            {error, {bad_ext, pex, Bin}}
+    end.
+
+%%-----------------------------------------------------------------------------
+%% Internal
+%%-----------------------------------------------------------------------------
+
+decode_dict(Bin, Tail) ->
+    case edl_bt_bencode:decode(Bin) of
+        {ok, Dict, Rest} when is_map(Dict), Tail =:= tail ->
+            {ok, Dict, Rest};
+        {ok, Dict, <<>>} when is_map(Dict), Tail =:= <<>> ->
+            {ok, Dict, <<>>};
+        {ok, _, _} ->
+            {error, {bad_ext, not_a_single_dict, Bin}};
+        {error, Reason} ->
+            {error, {bad_ext, Reason, Bin}}
+    end.
+
+fields(_Dict, [], Acc) ->
+    {ok, Acc};
+fields(Dict, [{Key, Fun, Default} | Rest], Acc) ->
+    case field(Dict, atom_to_binary(Key), Fun, Default) of
+        {ok, Value} -> fields(Dict, Rest, Acc#{Key => Value});
+        {error, _} = Err -> Err
+    end;
+fields(Dict, [{Key, Fun, Default, Name} | Rest], Acc) ->
+    case field(Dict, Name, Fun, Default) of
+        {ok, Value} -> fields(Dict, Rest, Acc#{Key => Value});
+        {error, _} = Err -> Err
+    end.
+
+field(Dict, Name, Fun) ->
+    field(Dict, Name, Fun, required).
+
+field(Dict, Name, _Fun, required) when not is_map_key(Name, Dict) ->
+    {error, {bad_ext, missing, Name}};
+field(Dict, Name, Fun, Default) ->
+    Fun(maps:get(Name, Dict, Default)).
+
+m_map(M) when is_map(M) ->
+    case maps:fold(fun(K, V, Acc) ->
+                          case is_binary(K) andalso is_integer(V) andalso V >= 0 andalso V =< 255 of
+                              true -> Acc;
+                              false -> {error, {bad_ext, <<"m">>, {K, V}}}
+                          end
+                  end, ok, M) of
+        ok -> {ok, M};
+        Err -> Err
+    end;
+m_map(Other) ->
+    {error, {bad_ext, <<"m">>, Other}}.
+
+int_field(V) when is_integer(V), V >= 0 -> {ok, V};
+int_field(Other) -> {error, {bad_ext, integer, Other}}.
+
+bin_field(V) when is_binary(V) -> {ok, V};
+bin_field(Other) -> {error, {bad_ext, binary, Other}}.
+
+%% compact peer lists are 6 (IPv4) or 18 (IPv6) bytes per entry
+compact_field(V) when is_binary(V), byte_size(V) rem 6 =:= 0 -> {ok, V};
+compact_field(Other) -> {error, {bad_ext, compact_peers, Other}}.

@@ -84,6 +84,9 @@ take(<<Len:32, Body:Len/binary, Rest/binary>>) when Len >= 1 ->
         <<7:8, Index:32, Begin:32, Data/binary>> when byte_size(Data) >= 1 ->
             {ok, {piece, Index, Begin, Data}, Rest};
         <<8:8, Index:32, Begin:32, Length:32>> -> {ok, {cancel, Index, Begin, Length}, Rest};
+        %% BEP-5: <len=3><0x09><listen port>; sent after the handshake by
+        %% DHT-capable peers (we do not run a DHT yet, so the caller ignores it)
+        <<9:8, Port:16>> -> {ok, {dht_port, Port}, Rest};
         <<13:8, Index:32>> -> {ok, {suggest, Index}, Rest};
         <<14:8>> -> {ok, have_all, Rest};
         <<15:8>> -> {ok, have_none, Rest};

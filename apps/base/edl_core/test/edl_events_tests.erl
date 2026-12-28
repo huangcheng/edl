@@ -54,6 +54,7 @@ slow_subscriber() ->
     [edl_events:notify(#{<<"n">> => N}) || N <- lists:seq(1, 2000)],
     timer:sleep(200),
     {message_queue_len, QueueLen} = process_info(Subscriber, message_queue_len),
-    %% the bus stops delivering before the mailbox can grow without bound
-    ?assert(QueueLen < 2000),
+    %% the bus stops delivering at the subscriber queue cap (plus the
+    %% notifications already in flight when the cap was reached)
+    ?assert(QueueLen =< edl_events:max_subscriber_queue() + 5),
     exit(Subscriber, kill).

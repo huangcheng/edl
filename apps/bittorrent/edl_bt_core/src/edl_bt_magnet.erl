@@ -1,7 +1,7 @@
 %% Magnet URI parsing (v1 info_hash only; v2/btmh xt is rejected).
-%% Metadata exchange (BEP-9) is a later milestone, so magnets alone
-%% cannot start a download yet -- the engine accepts them only together
-%% with explicit seed peers for testing.
+%% Metadata exchange (BEP-9) is a later milestone: the codec is complete
+%% and tested, but nothing wires it into the engine yet, and the API
+%% rejects magnet links until then.
 -module(edl_bt_magnet).
 
 -export([parse/1]).
@@ -78,16 +78,19 @@ xt_value(Xt) ->
             {error, {unsupported_xt, Xt}}
     end.
 
-%% RFC 4648 base32 without padding (the magnet form is exactly 32 chars).
+%% RFC 4648 base32 without padding (the magnet form is exactly 32 chars,
+%% decoding to the 20-byte v1 info_hash; anything else is refused).
 base32_decode(Bin) ->
-    Stripped = binary:replace(Bin, <<"=">>, <<>>, [global]),
-    case byte_size(Stripped) rem 8 =:= 0 andalso byte_size(Stripped) > 0 of
+    case byte_size(Bin) rem 8 =:= 0 andalso byte_size(Bin) > 0 of
         true ->
             try
-                Bits = << <<(b32_val(C)):5>> || <<C:8>> <= Stripped >>,
+                Bits = << <<(b32_val(C)):5>> || <<C:8>> <= Bin >>,
                 ByteCount = bit_size(Bits) div 8,
                 <<Out:ByteCount/binary, _Pad/bits>> = Bits,
-                {ok, Out}
+                case byte_size(Out) of
+                    20 -> {ok, Out};
+                    _ -> error
+                end
             catch
                 _:_ -> error
             end;
