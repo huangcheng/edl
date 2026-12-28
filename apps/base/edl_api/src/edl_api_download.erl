@@ -19,7 +19,7 @@ resource_exists(Req, State) ->
         {error, not_found} ->
             {false, Req, State};
         {error, Reason} ->
-            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason))
+            edl_api_json:reply_error(Req, State, Reason)
     end.
 
 content_types_provided(Req, State) ->
@@ -33,28 +33,34 @@ to_json(Req, #{torrent := T} = State) ->
 
 from_json(Req0, #{torrent := _} = State) ->
     Id = cowboy_req:binding(id, Req0),
-    case read_body(Req0, 20_000_000) of
+    case edl_api_json:read_body(Req0, edl_api_json:max_body()) of
         {ok, Body, Req} ->
-            case decode_json(Body) of
+            case edl_api_json:decode_json(Body) of
                 {ok, Map} when is_map(Map) ->
-                    Down = maps:get(<<"download_limit">>, Map, 0),
-                    Up = maps:get(<<"upload_limit">>, Map, 0),
-                    case is_integer(Down) andalso Down >= 0 andalso
-                         is_integer(Up) andalso Up >= 0 of
+                    %% only the keys present are sent: an omitted limit keeps
+                    %% its current value instead of being reset to unlimited
+                    Limits = maps:fold(
+                               fun(<<"download_limit">>, V, Acc) -> Acc#{down => V};
+                                  (<<"upload_limit">>, V, Acc) -> Acc#{up => V};
+                                  (_K, _V, Acc) -> Acc
+                               end, #{}, Map),
+                    case maps:size(Limits) =:= 0 orelse valid_limits(Limits) of
                         true ->
-                            case edl_engine:set_limits(Id, #{down => Down, up => Up}) of
+                            case edl_engine:set_limits(Id, Limits) of
                                 ok ->
                                     case edl_engine:status(Id) of
                                         #{} = Status ->
                                             edl_api_json:reply(Req, State, 200,
                                                                edl_api_json:download(Status));
                                         {error, Reason} ->
-                                            edl_api_json:reply(Req, State, 400,
-                                                               edl_api_json:error(Reason))
+                                            edl_api_json:reply_error(Req, State, Reason)
                                     end;
-                                {error, Reason} ->
+                                {error, unsupported} ->
                                     edl_api_json:reply(Req, State, 400,
-                                                       edl_api_json:error(Reason))
+                                                       edl_api_json:error(<<"bandwidth limits apply to "
+                                                                            "BitTorrent downloads only">>));
+                                {error, Reason} ->
+                                    edl_api_json:reply_error(Req, State, Reason)
                             end;
                         false ->
                             edl_api_json:reply(Req, State, 400,
@@ -69,18 +75,10 @@ from_json(Req0, #{torrent := _} = State) ->
                                edl_api_json:error(<<"request body too large">>))
     end.
 
-read_body(Req0, Max) ->
-    case cowboy_req:read_body(Req0, #{length => Max, period => 1000}) of
-        {ok, Data, Req} -> {ok, Data, Req};
-        {more, _Data, _Req} -> {error, too_large}
-    end.
+valid_limits(Limits) ->
+    lists:all(fun(K) -> V = maps:get(K, Limits), is_integer(V) andalso V >= 0 end,
+              maps:keys(Limits)).
 
-decode_json(Body) ->
-    try
-        {ok, json:decode(Body)}
-    catch
-        _:_ -> error
-    end.
 
 delete_resource(Req, State) ->
     Id = cowboy_req:binding(id, Req),
@@ -90,5 +88,5 @@ delete_resource(Req, State) ->
         {error, not_found} ->
             edl_api_json:reply(Req, State, 404, edl_api_json:error(not_found));
         {error, Reason} ->
-            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason))
+            edl_api_json:reply_error(Req, State, Reason)
     end.

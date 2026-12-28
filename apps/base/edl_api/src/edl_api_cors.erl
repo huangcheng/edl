@@ -1,10 +1,12 @@
 %% CORS middleware. Disabled (no headers) when `edl_api.cors_origins` is
-%% empty. Exact origin matching; preflight requests are answered before
-%% authentication.
+%% empty. Exact origin matching (or "*"); preflight requests are answered
+%% before authentication. An allow-listed origin is operator trust: the
+%% CSRF middleware (edl_api_default_ct) lets its mutating requests through
+%% as well, so a browser app on such an origin can use the whole API.
 -module(edl_api_cors).
 -behaviour(cowboy_middleware).
 
--export([execute/2]).
+-export([allowed/2, execute/2]).
 
 execute(Req, Env) ->
     case cowboy_req:header(<<"origin">>, Req) of

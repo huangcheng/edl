@@ -1,4 +1,4 @@
--module(edl_api_tests).
+-module(edl_api_http_tests).
 -include_lib("eunit/include/eunit.hrl").
 
 -define(MAX_BODY, 4096).
@@ -9,23 +9,35 @@ api_test_() ->
          application:set_env(edl_engine, listen_port, 0),
          application:set_env(edl_api, port, 0),
          application:set_env(edl_api, max_body, ?MAX_BODY),
+         Dir = edl_api_test_support:mk_tmp_dir(),
+         %% resume metadata never lands in the working directory
+         application:set_env(edl_engine, state_dir, filename:join(Dir, <<"state">>)),
          {ok, _} = application:ensure_all_started(inets),
          {ok, _} = application:ensure_all_started(edl_api),
-         Dir = edl_bt_test_lib:mk_tmp_dir(),
          {Dir, edl_api_http:port()}
      end,
      fun({Dir, _Port}) ->
          application:stop(edl_api),
          application:stop(edl_engine),
-         application:unset_env(edl_api, max_body),
-         application:unset_env(edl_api, port),
-         application:unset_env(edl_engine, listen_port),
-         edl_bt_test_lib:rm_rf(Dir)
+         [application:unset_env(edl_api, K) || K <- [max_body, port, cors_origins, auth_token, allowed_hosts]],
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir, max_download_rate, max_upload_rate]],
+         edl_api_test_support:rm_rf(Dir)
      end,
-     fun({_Dir, Port}) ->
+     fun({Dir, Port}) ->
          [{"add, list, pause, resume, delete", {timeout, 30, fun() -> lifecycle(Port) end}},
           {"error responses", {timeout, 30, fun() -> errors(Port) end}},
           {"cross-origin mutation is rejected", {timeout, 30, fun() -> csrf(Port) end}},
+          {"errors use the documented status codes", {timeout, 30, fun() -> status_codes(Port) end}},
+          {"an unavailable engine is a 503, not an empty list", {timeout, 30, fun() -> engine_unavailable(Port) end}},
+          {"CORS allow-listed origins may mutate; other cross-site pages may not",
+           {timeout, 30, fun() -> cors_vs_csrf(Port) end}},
+          {"a slow request body is not mistaken for a too-large one", {timeout, 30, fun() -> slow_body(Port) end}},
+          {"a browser request with a foreign Host is refused (DNS rebinding)",
+           {timeout, 30, fun() -> host_allowlist(Port) end}},
+          {"auth token types: strings are accepted, other types fail closed",
+           {timeout, 30, fun() -> auth_token_types(Port) end}},
+          {"a session restart keeps URL downloads visible", {timeout, 30, fun() -> session_restart_url(Port) end}},
+          {"remove drops a URL download's resume state", {timeout, 30, fun() -> remove_drops_state(Port, Dir) end}},
           {"auth, CORS, OpenAPI, files, config, limits",
            {timeout, 30, fun() -> api_features(Port) end}},
           {"download folder choice and remembered default",
@@ -282,7 +294,7 @@ http_reply(Sock, Method, Code, {Body, Start, End, Total}) ->
                         end]).
 
 folder_behavior(Port) ->
-    Base = edl_bt_test_lib:mk_tmp_dir(),
+    Base = edl_api_test_support:mk_tmp_dir(),
     try
         Chosen = filename:join(Base, <<"chosen">>),
         ok = file:make_dir(Chosen),
@@ -317,7 +329,7 @@ folder_behavior(Port) ->
         {200, #{<<"download_dir">> := Chosen}} = get(Port, "/api/config"),
         {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id3))
     after
-        edl_bt_test_lib:rm_rf(Base)
+        edl_api_test_support:rm_rf(Base)
     end.
 
 api_features(Port) ->
@@ -331,8 +343,11 @@ api_features(Port) ->
     {200, #{<<"max_download_rate">> := 10}} =
         patch(Port, "/api/config", #{<<"max_download_rate">> => 10,
                                      <<"max_upload_rate">> => 20}),
-    application:set_env(edl_engine, max_download_rate, 0),
-    application:set_env(edl_engine, max_upload_rate, 0),
+    %% restore through the API: the session's config (not only the app env)
+    %% is what downloads added later inherit
+    {200, #{<<"max_download_rate">> := 0, <<"max_upload_rate">> := 0}} =
+        patch(Port, "/api/config", #{<<"max_download_rate">> => 0,
+                                     <<"max_upload_rate">> => 0}),
 
     %% Multi-file selection.
     TorrentBin = multi_torrent(),
@@ -411,6 +426,197 @@ csrf(Port) ->
     {200, #{<<"ok">> := true}} = post(Port, Url, "text/plain", <<>>, []),
     {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)).
 
+status_codes(Port) ->
+    %% a duplicate add is a conflict, not a bad request
+    Same = torrent(),
+    {201, #{<<"id">> := Id}} = post(Port, "/api/downloads",
+                                     "application/x-bittorrent", Same, []),
+    {409, #{<<"error">> := <<"already_exists">>}} =
+        post(Port, "/api/downloads", "application/x-bittorrent", Same, []),
+    {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)),
+    %% an unsupported sub-resource on a URL download is a 404
+    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}, {reuseaddr, true}]),
+    {ok, HPort} = inet:port(LSock),
+    try
+        Url = <<"http://127.0.0.1:", (integer_to_binary(HPort))/binary, "/x.bin">>,
+        {201, #{<<"id">> := UrlId}} =
+            post(Port, "/api/downloads", "application/json",
+                 json:encode(#{<<"url">> => Url}), []),
+        {404, _} = get(Port, "/api/downloads/" ++ binary_to_list(UrlId) ++ "/files"),
+        %% per-download limits apply to URL downloads too (download only)
+        {200, #{<<"download_limit">> := 10}} =
+            patch(Port, "/api/downloads/" ++ binary_to_list(UrlId),
+                  #{<<"download_limit">> => 10}),
+        {400, #{<<"error">> := Msg}} =
+            patch(Port, "/api/downloads/" ++ binary_to_list(UrlId),
+                  #{<<"download_limit">> => -1}),
+        ?assertNotEqual(<<"bad_request">>, Msg),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(UrlId))
+    after
+        gen_tcp:close(LSock)
+    end,
+    %% a torrent with a non-UTF-8 name never turns a response into a bare 500
+    Bad = edl_api_test_support:make_torrent(1024, crypto:strong_rand_bytes(1024),
+                                            <<255, 254, 228, 184, 173>>),
+    {201, #{<<"id">> := BadId}} = post(Port, "/api/downloads",
+                                        "application/x-bittorrent", Bad, []),
+    {200, Status} = get(Port, "/api/downloads/" ++ binary_to_list(BadId)),
+    ?assert(lists:member(maps:get(<<"state">>, Status), [<<"error">>, <<"downloading">>, <<"checking">>])),
+    {200, #{<<"downloads">> := List}} = get(Port, "/api/downloads"),
+    ?assert(lists:any(fun(#{<<"id">> := I}) -> I =:= BadId end, List)),
+    {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(BadId)).
+
+engine_unavailable(Port) ->
+    {ok, _} = application:ensure_all_started(edl_engine),
+    Session = whereis(edl_engine_session),
+    true = is_pid(Session),
+    try
+        exit(Session, kill),
+        wait_down(Session, 100),
+        %% the supervisor restarts the session at once; stop it properly so the
+        %% suite observes a real outage rather than a restart race
+        ok = application:stop(edl_engine),
+        {503, #{<<"error">> := _}} = get(Port, "/api/downloads"),
+        {503, _} = post(Port, "/api/downloads", "application/x-bittorrent", torrent(), []),
+        {503, _} = patch(Port, "/api/config", #{<<"max_download_rate">> => 1}),
+        {503, _} = get(Port, "/api/downloads/deadbeef")
+    after
+        {ok, _} = application:ensure_all_started(edl_engine)
+    end.
+
+wait_down(_Pid, 0) ->
+    erlang:error(session_did_not_stop);
+wait_down(Pid, Tries) ->
+    case is_process_alive(Pid) of
+        false -> ok;
+        true -> timer:sleep(20), wait_down(Pid, Tries - 1)
+    end.
+
+cors_vs_csrf(Port) ->
+    application:set_env(edl_api, cors_origins, [<<"http://app.example">>]),
+    %% the allow-listed origin is operator trust: its mutations pass CSRF
+    {200, _} = patch(Port, "/api/config", #{<<"max_upload_rate">> => 3},
+                     [{"origin", "http://app.example"}]),
+    application:set_env(edl_engine, max_upload_rate, 0),
+    %% any other origin is still rejected
+    {403, _} = patch(Port, "/api/config", #{<<"max_upload_rate">> => 3},
+                     [{"origin", "http://evil.example"}]),
+    %% and so is a browser that says cross-site without an Origin header
+    {403, _} = patch(Port, "/api/config", #{<<"max_upload_rate">> => 3},
+                     [{"sec-fetch-site", "cross-site"}]),
+    %% the request's own origin is always fine
+    Self = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)]),
+    {200, _} = patch(Port, "/api/config", #{<<"max_upload_rate">> => 0},
+                     [{"origin", Self}]),
+    application:unset_env(edl_api, cors_origins),
+    %% unit level: IPv6 literals compare without brackets
+    Req = #{host => <<"[::1]">>, port => 37878, scheme => <<"http">>},
+    ?assert(edl_api_default_ct:origin_allowed(<<"http://[::1]:37878">>, Req)),
+    ?assertNot(edl_api_default_ct:origin_allowed(<<"http://[::1]:37879">>, Req)),
+    ?assertNot(edl_api_default_ct:origin_allowed(<<"http://evil.example:37878">>, Req)).
+
+slow_body(Port) ->
+    %% Cowboy reports {more, ...} when the read period elapses; a small body
+    %% arriving late must still be read to the end
+    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {packet, raw}, {active, false}]),
+    try
+        Body = <<"{\"remember_last_dir\":true}">>,
+        ok = gen_tcp:send(Sock,
+                          ["PATCH /api/config HTTP/1.1\r\nhost: 127.0.0.1:", integer_to_list(Port),
+                           "\r\ncontent-type: application/json\r\ncontent-length: ",
+                           integer_to_list(byte_size(Body)), "\r\n\r\n"]),
+        timer:sleep(1300),
+        ok = gen_tcp:send(Sock, Body),
+        {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+        [StatusLine | _] = binary:split(Data, <<"\r\n">>),
+        ?assertMatch(<<"HTTP/1.1 200">>, binary:part(StatusLine, 0, 12))
+    after
+        gen_tcp:close(Sock)
+    end.
+
+host_allowlist(Port) ->
+    %% the listener is loopback: a browser request whose Host is some other
+    %% name is a DNS-rebinding attempt even if Origin matches it
+    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {packet, raw}, {active, false}]),
+    try
+        ok = gen_tcp:send(Sock,
+                          ["POST /api/downloads HTTP/1.1\r\nhost: rebind.example:", integer_to_list(Port),
+                           "\r\norigin: http://rebind.example:", integer_to_list(Port),
+                           "\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"]),
+        {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+        ?assertMatch(<<"HTTP/1.1 403">>, binary:part(Data, 0, 12))
+    after
+        gen_tcp:close(Sock)
+    end,
+    %% a declared proxy host is trusted
+    application:set_env(edl_api, allowed_hosts, [<<"proxy.example">>]),
+    {ok, Sock2} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {packet, raw}, {active, false}]),
+    try
+        ok = gen_tcp:send(Sock2,
+                          ["POST /api/downloads HTTP/1.1\r\nhost: proxy.example:",
+                           "\r\norigin: http://proxy.example",
+                           "\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"]),
+        {ok, Data2} = gen_tcp:recv(Sock2, 0, 5000),
+        ?assertMatch(<<"HTTP/1.1 400">>, binary:part(Data2, 0, 12))
+    after
+        gen_tcp:close(Sock2)
+    end,
+    application:unset_env(edl_api, allowed_hosts).
+
+auth_token_types(Port) ->
+    try
+        %% a string token (sys.config style) is accepted and enforced
+        application:set_env(edl_api, auth_token, "secret"),
+        {401, _} = get(Port, "/api/downloads"),
+        {200, _} = get(Port, "/api/downloads", [{"authorization", "Bearer secret"}]),
+        %% an unsupported type fails closed instead of disabling
+        %% authentication; the health probe stays open
+        application:set_env(edl_api, auth_token, 123),
+        {401, _} = get(Port, "/api/downloads"),
+        {200, _} = get(Port, "/api/health")
+    after
+        application:unset_env(edl_api, auth_token)
+    end,
+    {200, _} = get(Port, "/api/downloads").
+
+session_restart_url(Port) ->
+    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}, {reuseaddr, true}]),
+    {ok, HPort} = inet:port(LSock),
+    try
+        %% a server that never answers keeps the download alive in `connecting`
+        Url = <<"http://127.0.0.1:", (integer_to_binary(HPort))/binary, "/later.bin">>,
+        {201, #{<<"id">> := Id}} =
+            post(Port, "/api/downloads", "application/json", json:encode(#{<<"url">> => Url}), []),
+        Session = whereis(edl_engine_session),
+        exit(Session, kill),
+        timer:sleep(500),
+        {200, #{<<"protocol">> := <<"http">>, <<"id">> := Id}} =
+            get(Port, "/api/downloads/" ++ binary_to_list(Id)),
+        {200, #{<<"downloads">> := List}} = get(Port, "/api/downloads"),
+        ?assert(lists:any(fun(#{<<"id">> := I}) -> I =:= Id end, List)),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id))
+    after
+        gen_tcp:close(LSock)
+    end.
+
+remove_drops_state(Port, Dir) ->
+    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}, {reuseaddr, true}]),
+    {ok, HPort} = inet:port(LSock),
+    try
+        Url = <<"http://127.0.0.1:", (integer_to_binary(HPort))/binary, "/resume.bin">>,
+        {201, #{<<"id">> := Id}} =
+            post(Port, "/api/downloads", "application/json", json:encode(#{<<"url">> => Url}), []),
+        %% pausing persists resume metadata (<state_dir>/<id>.json)
+        {200, _} = post(Port, "/api/downloads/" ++ binary_to_list(Id) ++ "/pause",
+                        "application/json", <<"{}">>, []),
+        StateFile = filename:join([Dir, <<"state">>, <<Id/binary, ".json">>]),
+        ?assert(filelib:is_regular(StateFile)),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)),
+        ?assertNot(filelib:is_regular(StateFile))
+    after
+        gen_tcp:close(LSock)
+    end.
+
 %%-----------------------------------------------------------------------------
 %% Helpers
 %%-----------------------------------------------------------------------------
@@ -418,7 +624,7 @@ csrf(Port) ->
 torrent() ->
     PieceLength = 1024,
     Data = crypto:strong_rand_bytes(1024),
-    edl_bt_test_lib:make_torrent(PieceLength, Data).
+    edl_api_test_support:make_torrent(PieceLength, Data).
 
 multi_torrent() ->
     D1 = crypto:strong_rand_bytes(1024),
@@ -440,10 +646,13 @@ get(Port, Path, Headers) ->
     {Status, decode(Status, Body)}.
 
 patch(Port, Path, Map) ->
+    patch(Port, Path, Map, []).
+
+patch(Port, Path, Map, Headers) ->
     Url = "http://127.0.0.1:" ++ integer_to_list(Port) ++ Path,
     Body = json:encode(Map),
     {ok, {{_, Status, _}, _, RespBody}} =
-        httpc:request(patch, {Url, [], "application/json", Body}, [],
+        httpc:request(patch, {Url, Headers, "application/json", Body}, [],
                       [{body_format, binary}]),
     {Status, decode(Status, RespBody)}.
 

@@ -15,7 +15,7 @@ resource_exists(Req, State) ->
     case edl_engine:status(Id) of
         #{} -> {true, Req, State#{id => Id}};
         {error, not_found} -> {false, Req, State};
-        {error, Reason} -> edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason))
+        {error, Reason} -> edl_api_json:reply_error(Req, State, Reason)
     end.
 
 content_types_provided(Req, State) ->
@@ -28,14 +28,17 @@ to_json(Req, #{id := Id} = State) ->
     case edl_engine:get_files(Id) of
         {ok, Files} ->
             {json:encode(#{<<"files">> => [file_json(F) || F <- Files]}), Req, State};
+        {error, unsupported} ->
+            %% file selection exists for BitTorrent downloads only
+            edl_api_json:reply(Req, State, 404, edl_api_json:error(<<"no file selection for this download">>));
         {error, Reason} ->
-            edl_api_json:reply(Req, State, 400, edl_api_json:error(Reason))
+            edl_api_json:reply_error(Req, State, Reason)
     end.
 
 from_json(Req0, #{id := Id} = State) ->
-    case read_body(Req0, max_body()) of
+    case edl_api_json:read_body(Req0, edl_api_json:max_body()) of
         {ok, Body, Req} ->
-            case decode_json(Body) of
+            case edl_api_json:decode_json(Body) of
                 {ok, #{<<"files">> := List}} when is_list(List) ->
                     case changes(List, []) of
                         {ok, Changes} ->
@@ -44,8 +47,7 @@ from_json(Req0, #{id := Id} = State) ->
                                     edl_api_json:reply(Req, State, 200,
                                                        #{<<"files">> => [file_json(F) || F <- Files]});
                                 {error, Reason} ->
-                                    edl_api_json:reply(Req, State, 400,
-                                                       edl_api_json:error(Reason))
+                                    edl_api_json:reply_error(Req, State, Reason)
                             end;
                         {error, Reason} ->
                             edl_api_json:reply(Req, State, 400, edl_api_json:error(Reason))
@@ -85,39 +87,3 @@ priority(<<"low">>) -> {ok, low};
 priority(<<"normal">>) -> {ok, normal};
 priority(<<"high">>) -> {ok, high};
 priority(_) -> error.
-
-max_body() ->
-    case application:get_env(edl_api, max_body, 20_000_000) of
-        N when is_integer(N), N > 0 -> N;
-        _ -> 20_000_000
-    end.
-
-read_body(Req0, Max) ->
-    read_body(Req0, Max, 0, []).
-
-read_body(Req0, Max, Got, Acc) ->
-    Remaining = erlang:max(1, Max - Got),
-    case cowboy_req:read_body(Req0, #{length => Remaining, period => 1000}) of
-        {ok, Data, Req} ->
-            Got2 = Got + byte_size(Data),
-            case Got2 > Max of
-                true -> {error, too_large};
-                false -> {ok, iolist_to_binary(lists:reverse([Data | Acc])), Req}
-            end;
-        {more, Data, Req} ->
-            Got2 = Got + byte_size(Data),
-            case Got2 > Max of
-                true -> {error, too_large};
-                false -> read_body(Req, Max, Got2, [Data | Acc])
-            end
-    end.
-
-decode_json(Body) ->
-    try
-        case json:decode(Body) of
-            Map when is_map(Map) -> {ok, Map};
-            _ -> error
-        end
-    catch
-        _:_ -> error
-    end.

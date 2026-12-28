@@ -1,5 +1,7 @@
-%% Cowboy listener owner. Binds 127.0.0.1 by default -- the API has no
-%% authentication yet, so it must not be exposed to untrusted networks.
+%% Cowboy listener owner. Binds 127.0.0.1 by default: the API runs without
+%% authentication unless `edl_api.auth_token` is set, and browser requests
+%% are CSRF/host checked, so it must not be exposed to untrusted networks
+%% as-is.
 -module(edl_api_http).
 -behaviour(gen_server).
 

@@ -101,6 +101,7 @@
       },
       "Limits": {
         "type": "object",
+        "description": "Per-download limits in KiB/s (0 = unlimited). Omitted fields keep their current value. BitTorrent downloads only.",
         "properties": {
           "download_limit": {"type": "integer", "minimum": 0},
           "upload_limit": {"type": "integer", "minimum": 0}
@@ -108,11 +109,11 @@
       },
       "AddDownload": {
         "type": "object",
-        "required": ["torrent"],
+        "oneOf": [{"required": ["torrent"]}, {"required": ["url"]}],
         "properties": {
           "torrent": {"type": "string", "format": "byte", "description": "Base64 .torrent"},
           "url": {"type": "string", "description": "http/https/ftp URL"},
-          "dir": {"type": "string"},
+          "dir": {"type": "string", "description": "Target directory (must be inside edl_engine.allowed_dirs when set)"},
           "peers": {"type": "array", "items": {"type": "array", "items": {}}}
         }
       },
@@ -137,11 +138,11 @@
         "type": "object",
         "properties": {
           "id": {"type": "string"},
-          "protocol": {"type": "string"},
+          "protocol": {"type": "string", "enum": ["bittorrent", "http", "ftp"]},
           "name": {"type": "string"},
           "dir": {"type": "string"},
           "info_hash": {"type": "string"},
-          "state": {"type": "string", "enum": ["checking", "downloading", "seeding", "paused", "completed", "metadata", "error"]},
+          "state": {"type": "string", "enum": ["checking", "connecting", "downloading", "seeding", "paused", "completed", "metadata", "error"]},
           "progress": {"type": "number"},
           "pieces": {"type": "integer"},
           "have": {"type": "integer"},
@@ -150,8 +151,12 @@
           "left": {"type": "integer"},
           "total_size": {"type": "integer"},
           "peers": {"type": "integer"},
-          "announce_interval": {"type": "integer"},
-          "announce_error": {}
+          "url": {"type": "string", "description": "Source URL (HTTP/FTP; credentials removed)"},
+          "download_limit": {"type": "integer"},
+          "upload_limit": {"type": "integer"},
+          "error": {"type": ["string", "null"]},
+          "announce_interval": {"type": ["integer", "null"]},
+          "announce_error": {"type": ["string", "null"]}
         }
       },
       "Error": {"type": "object", "properties": {"error": {}}}

@@ -21,19 +21,19 @@ to_json(Req, State) ->
         #{} = Config ->
             {json:encode(config_json(Config)), Req, State};
         {error, Reason} ->
-            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason))
+            edl_api_json:reply_error(Req, State, Reason)
     end.
 
 from_json(Req0, State) ->
-    case read_body(Req0, 20_000_000) of
+    case edl_api_json:read_body(Req0, edl_api_json:max_body()) of
         {ok, Body, Req} ->
-            case decode_json(Body) of
+            case edl_api_json:decode_json(Body) of
                 {ok, Map} when is_map(Map) ->
                     case edl_engine:set_config(changes(Map)) of
                         #{} = Config ->
                             edl_api_json:reply(Req, State, 200, config_json(Config));
                         {error, Reason} ->
-                            edl_api_json:reply(Req, State, 400, edl_api_json:error(Reason))
+                            edl_api_json:reply_error(Req, State, Reason)
                     end;
                 _ ->
                     edl_api_json:reply(Req, State, 400, edl_api_json:error(<<"invalid JSON">>))
@@ -58,16 +58,3 @@ changes(Map) ->
          (<<"max_upload_rate">>, V, Acc) -> maps:put(max_upload_rate, V, Acc);
          (_K, _V, Acc) -> Acc
       end, #{}, Map).
-
-read_body(Req0, Max) ->
-    case cowboy_req:read_body(Req0, #{length => Max, period => 1000}) of
-        {ok, Data, Req} -> {ok, Data, Req};
-        {more, _Data, _Req} -> {error, too_large}
-    end.
-
-decode_json(Body) ->
-    try
-        {ok, json:decode(Body)}
-    catch
-        _:_ -> error
-    end.

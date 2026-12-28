@@ -20,7 +20,7 @@ resource_exists(Req, State) ->
         {error, not_found} ->
             {false, Req, State};
         {error, Reason} ->
-            edl_api_json:reply(Req, State, 503, edl_api_json:error(Reason));
+            edl_api_json:reply_error(Req, State, Reason);
         _ ->
             {false, Req, State}
     end.
@@ -41,7 +41,7 @@ from_json(Req, State) ->
                 ok ->
                     edl_api_json:reply(Req, State, 200, #{<<"ok">> => true});
                 {error, Reason} ->
-                    edl_api_json:reply(Req, State, 400, edl_api_json:error(Reason))
+                    edl_api_json:reply_error(Req, State, Reason)
             end;
         _ ->
             %% Defensive: Cowboy runs resource_exists before the content

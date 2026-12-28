@@ -3,7 +3,7 @@
     {vsn, "0.1.0"},
     {registered, [edl_api_http]},
     {mod, {edl_api_app, []}},
-    {applications, [kernel, stdlib, cowboy, edl_engine]},
+    {applications, [kernel, stdlib, crypto, cowboy, edl_engine]},
     {env, []},
     {modules, []},
     {links, []}

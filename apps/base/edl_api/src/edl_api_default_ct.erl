@@ -1,19 +1,31 @@
-%% Middleware: rejects cross-site mutating requests (CSRF hardening for the
-%% currently unauthenticated loopback API) and injects a default JSON
-%% content type for POST/PUT/PATCH requests that carry no Content-Type, so
-%% simple clients like `fetch(url, {method: "POST"})` or `curl -X POST` work.
+%% Middleware: browser-originated mutating requests must be same-origin or
+%% come from an origin the operator allow-listed for CORS (CSRF hardening
+%% for an API that may run without authentication), the Host header must be
+%% one this listener expects (DNS-rebinding defence: a page on a hostname
+%% rebound to 127.0.0.1 would otherwise look same-origin), and POST/PUT/
+%% PATCH requests carrying no Content-Type get JSON so simple clients like
+%% `fetch(url, {method: "POST"})` or `curl -X POST` work.
+%%
+%% CLI clients (curl) send neither Origin nor Sec-Fetch-Site and pass both
+%% checks untouched.
 -module(edl_api_default_ct).
 -behaviour(cowboy_middleware).
 
--export([execute/2]).
+-export([execute/2, origin_allowed/2]).
 
 execute(Req, Env) ->
     Method = cowboy_req:method(Req),
-    case is_mutating(Method) of
+    case is_mutating(Method) andalso cross_site(Req) of
         true ->
-            case cross_site(Req) of
+            Body = json:encode(edl_api_json:error(<<"cross-origin request rejected">>)),
+            Req2 = cowboy_req:reply(403,
+                                    #{<<"content-type">> => <<"application/json">>},
+                                    Body, Req),
+            {stop, Req2};
+        false ->
+            case browser_request(Req) andalso not host_allowed(Req) of
                 true ->
-                    Body = json:encode(edl_api_json:error(<<"cross-origin request rejected">>)),
+                    Body = json:encode(edl_api_json:error(<<"host not allowed">>)),
                     Req2 = cowboy_req:reply(403,
                                             #{<<"content-type">> => <<"application/json">>},
                                             Body, Req),
@@ -21,9 +33,7 @@ execute(Req, Env) ->
                 false ->
                     Req2 = maybe_inject_content_type(Method, Req),
                     {ok, Req2, Env}
-            end;
-        false ->
-            {ok, Req, Env}
+            end
     end.
 
 is_mutating(<<"POST">>) -> true;
@@ -41,34 +51,76 @@ maybe_inject_content_type(Method, Req) ->
             Req
     end.
 
-%% Reject browser-originated cross-site requests. CLI clients (curl) send
-%% neither Origin nor Sec-Fetch-Site and are unaffected.
+%% A mutating request is cross-site when the browser says so and the origin
+%% is neither the request's own origin nor allow-listed for CORS.
 cross_site(Req) ->
-    case cowboy_req:header(<<"sec-fetch-site">>, Req) of
-        <<"cross-site">> -> true;
-        _ ->
-            case cowboy_req:header(<<"origin">>, Req) of
-                undefined -> false;
-                <<"null">> -> true;
-                Origin -> not origin_allowed(Origin, Req)
+    case cowboy_req:header(<<"origin">>, Req) of
+        undefined ->
+            %% no Origin (old browsers, redirects): trust Sec-Fetch-Site alone
+            cowboy_req:header(<<"sec-fetch-site">>, Req) =:= <<"cross-site">>;
+        <<"null">> ->
+            true;
+        Origin ->
+            not origin_allowed(Origin, Req)
+    end.
+
+%% Same origin (host, port and scheme equal to the request's own), or an
+%% origin the operator allow-listed in edl_api.cors_origins. IPv6 literals
+%% compare without their brackets (uri_string strips them, Cowboy keeps
+%% them).
+origin_allowed(Origin, Req) ->
+    CorsOk = edl_api_cors:allowed(Origin, application:get_env(edl_api, cors_origins, [])),
+    CorsOk orelse
+        try uri_string:parse(Origin) of
+            #{host := Host, scheme := Scheme} = Parsed ->
+                OriginPort = case maps:get(port, Parsed, undefined) of
+                    undefined -> default_port(Scheme);
+                    P -> P
+                end,
+                unbracket(Host) =:= unbracket(cowboy_req:host(Req))
+                    andalso OriginPort =:= cowboy_req:port(Req)
+                    andalso Scheme =:= cowboy_req:scheme(Req);
+            _ ->
+                false
+        catch
+            _:_ -> false
+        end.
+
+unbracket(<<$[, Rest/binary>>) ->
+    binary:replace(Rest, <<"]">>, <<>>, [global]);
+unbracket(Host) ->
+    Host.
+
+browser_request(Req) ->
+    cowboy_req:header(<<"origin">>, Req) =/= undefined
+        orelse cowboy_req:header(<<"sec-fetch-site">>, Req) =/= undefined.
+
+%% When the listener binds a loopback address, a browser request whose Host
+%% is not a loopback name is a DNS-rebinding attempt (or a reverse proxy
+%% the operator has not declared in edl_api.allowed_hosts). A listener on
+%% a non-loopback address is a deliberate remote deployment: its Hosts are
+%% trusted unless allowed_hosts narrows them.
+host_allowed(Req) ->
+    Allowed = application:get_env(edl_api, allowed_hosts, []),
+    Host = unbracket(cowboy_req:host(Req)),
+    case Allowed =:= [] andalso not loopback_listener() of
+        true -> true;
+        false ->
+            case Allowed of
+                [] -> lists:member(Host, [<<"localhost">>, <<"127.0.0.1">>, <<"::1">>]);
+                _ -> lists:any(fun(A) -> unbracket(to_bin(A)) =:= Host end, Allowed)
             end
     end.
 
-origin_allowed(Origin, Req) ->
-    try uri_string:parse(Origin) of
-        #{host := Host, scheme := Scheme} = Parsed ->
-            OriginPort = case maps:get(port, Parsed, undefined) of
-                undefined -> default_port(Scheme);
-                P -> P
-            end,
-            Host =:= cowboy_req:host(Req)
-                andalso OriginPort =:= cowboy_req:port(Req)
-                andalso Scheme =:= atom_to_binary(cowboy_req:scheme(Req));
-        _ ->
-            false
-    catch
-        _:_ -> false
+loopback_listener() ->
+    case application:get_env(edl_api, ip, {127, 0, 0, 1}) of
+        {127, _, _, _} -> true;
+        {0, 0, 0, 0, 0, 0, 0, 1} -> true;
+        _ -> false
     end.
+
+to_bin(B) when is_binary(B) -> B;
+to_bin(L) when is_list(L) -> unicode:characters_to_binary(L).
 
 default_port(<<"http">>) -> 80;
 default_port(<<"https">>) -> 443;

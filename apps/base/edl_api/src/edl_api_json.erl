@@ -1,15 +1,26 @@
-%% JSON shaping for the REST API (atom-keyed engine maps -> binary-keyed JSON).
+%% JSON shaping for the REST API (atom-keyed engine maps -> binary-keyed
+%% JSON), the shared error/status mapping, and the body reader every
+%% handler uses.
+%%
+%% Error -> status mapping (AGENTS.md "API rules"): not_found -> 404,
+%% already_exists -> 409, engine (or event bus) unavailability -> 503, a
+%% sub-resource that does not exist for this download's protocol -> 404,
+%% everything else -> 400.
 -module(edl_api_json).
 
--export([download/1, error/1, reply/4]).
+%% error/1 builds the JSON error body; it is not erlang:error/1.
+-compile({no_auto_import, [error/1]}).
+
+-export([decode_json/1, download/1, error/1, max_body/0, read_body/2, reply/4,
+         reply_error/3, status_for/1, utf8/1]).
 
 download(#{} = D) ->
     #{
         <<"id">> => maps:get(id, D),
         <<"protocol">> => atom_to_binary(maps:get(protocol, D, bittorrent)),
-        <<"name">> => maps:get(name, D, <<>>),
-        <<"dir">> => maps:get(dir, D, <<>>),
-        <<"info_hash">> => maps:get(info_hash, D, <<>>),
+        <<"name">> => utf8(maps:get(name, D, <<>>)),
+        <<"dir">> => utf8(maps:get(dir, D, <<>>)),
+        <<"info_hash">> => utf8(maps:get(info_hash, D, <<>>)),
         <<"state">> => atom_to_binary(maps:get(state, D)),
         <<"progress">> => maps:get(progress, D, 0.0),
         <<"pieces">> => maps:get(pieces, D, 0),
@@ -18,15 +29,49 @@ download(#{} = D) ->
         <<"uploaded">> => maps:get(uploaded, D, 0),
         <<"left">> => maps:get(left, D, maps:get(total_size, D, 0) - maps:get(downloaded, D, 0)),
         <<"total_size">> => maps:get(total_size, D, 0),
-        <<"peers">> => maps:get(peers, D, 0)
+        <<"peers">> => maps:get(peers, D, 0),
+        <<"url">> => utf8(maps:get(url, D, <<>>)),
+        <<"download_limit">> => maps:get(download_limit, D, 0),
+        <<"upload_limit">> => maps:get(upload_limit, D, 0),
+        <<"error">> => optional(fun error_text/1, maps:get(error, D, undefined)),
+        <<"announce_interval">> => optional(fun(V) -> V end, maps:get(announce_interval, D, undefined)),
+        <<"announce_error">> => optional(fun error_text/1, maps:get(announce_error, D, undefined))
     };
 download(_) ->
     #{}.
 
+optional(_Fun, undefined) -> null;
+optional(Fun, V) -> Fun(V).
+
+%% Error reasons are rendered as UTF-8 text so the response can always be
+%% encoded: a raw Latin-1 byte from a torrent name would otherwise make
+%% json:encode raise and turn a 400 into a bare 500.
 error(Reason) when is_binary(Reason) ->
-    #{<<"error">> => Reason};
+    #{<<"error">> => utf8(Reason)};
 error(Reason) ->
-    #{<<"error">> => iolist_to_binary(io_lib:format("~0p", [Reason]))}.
+    #{<<"error">> => error_text(Reason)}.
+
+error_text(Reason) ->
+    utf8(iolist_to_binary(io_lib:format("~0p", [Reason]))).
+
+utf8(Bin) when is_binary(Bin) ->
+    case unicode:characters_to_binary(Bin, utf8) of
+        Valid when is_binary(Valid) -> Valid;
+        _ ->
+            %% legacy torrents carry non-UTF-8 names; re-encode losslessly
+            %% from Latin-1 so the JSON stays valid
+            unicode:characters_to_binary(Bin, latin1)
+    end;
+utf8(Other) ->
+    unicode:characters_to_binary(io_lib:format("~0p", [Other])).
+
+status_for(not_found) -> 404;
+status_for(already_exists) -> 409;
+status_for(unsupported) -> 404;
+status_for({engine_unavailable, _}) -> 503;
+status_for({event_bus_unavailable, _}) -> 503;
+status_for(supervisor_unavailable) -> 503;
+status_for(_) -> 400.
 
 %% Reply from a REST content callback: sends the response and stops.
 reply(Req, State, Status, Body) ->
@@ -34,3 +79,53 @@ reply(Req, State, Status, Body) ->
                             #{<<"content-type">> => <<"application/json">>},
                             json:encode(Body), Req),
     {stop, Req2, State}.
+
+%% Error reply with the shared status mapping.
+reply_error(Req, State, Reason) ->
+    reply(Req, State, status_for(Reason), error(Reason)).
+
+-define(DEFAULT_MAX_BODY, 20_000_000).
+
+max_body() ->
+    case application:get_env(edl_api, max_body, ?DEFAULT_MAX_BODY) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> ?DEFAULT_MAX_BODY
+    end.
+
+%% Cowboy's read_body/2 returns {more, Data, Req} both when the body exceeds
+%% the per-call length and when the read period elapses on a slow link, so
+%% keep accumulating until the body is complete or the cap is exceeded
+%% (then the caller answers 413).
+-spec read_body(cowboy_req:req(), pos_integer()) ->
+    {ok, binary(), cowboy_req:req()} | {error, too_large}.
+read_body(Req0, Max) ->
+    read_body(Req0, Max, 0, []).
+
+read_body(Req0, Max, Got, Acc) ->
+    Remaining = erlang:max(1, Max - Got),
+    case cowboy_req:read_body(Req0, #{length => Remaining, period => 1000}) of
+        {ok, Data, Req} ->
+            Got2 = Got + byte_size(Data),
+            case Got2 > Max of
+                true -> {error, too_large};
+                false -> {ok, iolist_to_binary(lists:reverse([Data | Acc])), Req}
+            end;
+        {more, Data, Req} ->
+            Got2 = Got + byte_size(Data),
+            case Got2 > Max of
+                true -> {error, too_large};
+                false -> read_body(Req, Max, Got2, [Data | Acc])
+            end
+    end.
+
+%% A JSON body that is not an object is rejected like invalid JSON.
+-spec decode_json(binary()) -> {ok, map()} | error.
+decode_json(Body) ->
+    try
+        case json:decode(Body) of
+            Map when is_map(Map) -> {ok, Map};
+            _ -> error
+        end
+    catch
+        _:_ -> error
+    end.
