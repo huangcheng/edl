@@ -152,16 +152,14 @@ handle_info({seg_done, Index, Bytes}, #state{done = Done, downloaded = D} = S) -
         false -> persist(S1)
     end,
     {noreply, publish(S2)};
-handle_info({seg_error, _Index, stopped}, S) ->
-    %% only our own stop message produces this: pause, fail and terminate
-    %% all stop workers, and none of them may change the state again
-    {noreply, S};
-handle_info({seg_error, _Index, _Reason}, #state{status = paused} = S) ->
-    %% a real error already queued when pause stopped the worker must not
-    %% fail the download or drop its resume state
-    {noreply, S};
-handle_info({seg_error, _Index, Reason}, S) ->
-    {noreply, publish(fail(S, Reason))};
+handle_info({seg_error, Worker, _Index, _Reason}, #state{workers = Workers} = S) ->
+    %% a report from a worker that is no longer ours (stopped by pause,
+    %% fail or a fast pause-resume) is stale whatever it says; it must not
+    %% change the state or drop resume progress
+    case maps:is_key(Worker, Workers) of
+        true -> {noreply, publish(fail(S#state{workers = maps:remove(Worker, Workers)}, seg_error_reason(_Reason)))};
+        false -> {noreply, S}
+    end;
 handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
     Downloaded = Offset + Bytes,
     S1 = S#state{downloaded = Downloaded},
@@ -170,12 +168,11 @@ handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
         false -> persist(S1)
     end,
     {noreply, publish(S2)};
-handle_info({single_error, stopped}, S) ->
-    {noreply, S};
-handle_info({single_error, _Reason}, #state{status = paused} = S) ->
-    {noreply, S};
-handle_info({single_error, Reason}, S) ->
-    {noreply, publish(fail(S, Reason))};
+handle_info({single_error, Worker, _Reason}, #state{workers = Workers} = S) ->
+    case maps:is_key(Worker, Workers) of
+        true -> {noreply, publish(fail(S#state{workers = maps:remove(Worker, Workers)}, seg_error_reason(_Reason)))};
+        false -> {noreply, S}
+    end;
 handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{prober = {Ref, _Token}} = S) ->
     %% the prober died before reporting
     logger:warning("edl[~s] HTTP probe worker crashed: ~0p", [S#state.id, Reason]),
@@ -340,7 +337,7 @@ spawn_segment(#state{url = Url, file = File, validator = Validator,
         Result = stream_to_file(Url, Headers, File, Start, End - Start, error, Parent),
         case Result of
             {ok, _Bytes} -> Parent ! {seg_done, Index, End - Start};
-            {error, Reason} -> Parent ! {seg_error, Index, Reason}
+            {error, Reason} -> Parent ! {seg_error, self(), Index, Reason}
         end
     end),
     S#state{workers = maps:put(Worker, Index, Workers)}.
@@ -363,7 +360,7 @@ spawn_single(#state{url = Url, file = File, validator = Validator,
         Result = stream_to_file(Url, Headers, File, Offset, Expected, restart, Parent),
         case Result of
             {ok, Bytes} -> Parent ! {single_done, Bytes, Offset};
-            {error, Reason} -> Parent ! {single_error, Reason}
+            {error, Reason} -> Parent ! {single_error, self(), Reason}
         end
     end),
     S#state{workers = maps:put(Worker, 0, Workers)}.
@@ -488,6 +485,11 @@ await_grant(Parent, Bytes) ->
         0 ->
             receive stop -> stopped after ?GRANT_WAIT_MS -> await_grant(Parent, Bytes) end
     end.
+
+%% `stopped` is only ever reported by a worker we stopped ourselves; it
+%% is not an error of the download.
+seg_error_reason(stopped) -> stopped;
+seg_error_reason(Reason) -> Reason.
 
 stop_workers(#state{workers = Workers} = S) ->
     %% a graceful stop lets the worker cancel its streaming request; an

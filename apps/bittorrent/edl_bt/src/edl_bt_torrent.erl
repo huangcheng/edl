@@ -413,9 +413,13 @@ accept_metadata(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
                  false -> 0
              end,
     case Piece >= Pieces of
-        true ->
-            %% out-of-range data is ignored: it must not grow any map
+        true when Pieces =:= 0, TotalSize =< 0 ->
+            %% unsolicited junk: ignored
             S;
+        true ->
+            %% in-range for us, but the peer sent junk: exclude the peer
+            %% for this piece so it is not picked again
+            refuse(Pid, Piece, S);
         false when is_integer(Known), Known =/= TotalSize ->
             %% a peer we asked disagrees with the announced size: the
             %% first size was wrong or a peer is lying; start over
