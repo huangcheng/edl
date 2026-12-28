@@ -612,9 +612,10 @@ handle_call(resume, _From, S) ->
         false -> S1
     end,
     self() ! connect_seeds,
-    ChokeTimer = arm_choke_timer(schedule_dht(0, S2)),
+    S2a = schedule_dht(0, S2),
+    ChokeTimer = arm_choke_timer(S2a),
     S3 = publish_status(maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end,
-                                  S2#state{choke_timer = ChokeTimer}, S2#state.peers)),
+                                  S2a#state{choke_timer = ChokeTimer}, S2a#state.peers)),
     {reply, ok, notify_state(run_choke_algorithm(S3))};
 handle_call(_Other, _From, S) ->
     {reply, {error, bad_request}, S}.
@@ -664,14 +665,16 @@ handle_info({announce_result, Result}, #state{announce_ref = Ref} = S) ->
 handle_info({announce_result, _Result}, S) ->
     {noreply, S#state{announce_in_flight = false}};
 %% BEP-5: one get_peers lookup, which also announces us to every node that
-%% answers; the peers it finds are connected like tracker peers.
+%% answers; the peers it finds are connected like tracker peers. Only while
+%% DHT use is on: a lookup that was already running when a magnet turned out
+%% private has its answer dropped (BEP-27).
 handle_info(dht_tick, #state{dht = true, status = Status} = S)
   when Status =/= paused, Status =/= checking, Status =/= error ->
     _ = dht_call(fun() -> edl_bt_dht_node:announce(S#state.info_hash, edl_bt_listener:port(), self()) end),
-    {noreply, S#state{dht_timer = erlang:send_after(?DHT_INTERVAL, self(), dht_tick)}};
+    {noreply, schedule_dht(?DHT_INTERVAL, S)};
 handle_info(dht_tick, S) ->
     {noreply, S#state{dht_timer = undefined}};
-handle_info({dht_peers, InfoHash, Peers}, #state{info_hash = InfoHash} = S) ->
+handle_info({dht_peers, InfoHash, Peers}, #state{dht = true, info_hash = InfoHash} = S) ->
     {noreply, maybe_connect(Peers, S)};
 handle_info({dht_peers, _OtherHash, _Peers}, S) ->
     {noreply, S};
@@ -840,6 +843,17 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
                      false ->
                          S1
                  end,
+            %% BEP-5: both sides set the DHT bit, so the peer expects our
+            %% node's UDP port (which may differ from the listen port)
+            case S2#state.dht andalso supports_dht(Handshake) of
+                true ->
+                    case edl_bt_dht_node:port() of
+                        undefined -> ok;
+                        DhtPort -> edl_bt_peer:send(Pid, {dht_port, DhtPort})
+                    end;
+                false ->
+                    ok
+            end,
             S3 = case S1#state.status of
                      metadata -> request_metadata(S2);
                      _ -> S2
@@ -851,6 +865,11 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
 
 supports_ltep(#{reserved := <<_:5/binary, Byte5, _/binary>>}) when Byte5 band 16#10 =/= 0 -> true;
 supports_ltep(_) ->
+    false.
+
+%% BEP-5 DHT bit: the last reserved byte's low bit.
+supports_dht(#{reserved := <<_:7/binary, Last>>}) when Last band 1 =/= 0 -> true;
+supports_dht(_) ->
     false.
 
 %% Our extension handshake (BEP-10): we speak ut_metadata (id 1) and tell

@@ -80,11 +80,29 @@ to_ip(V) ->
 to_bin_list(V) ->
     [unicode:characters_to_binary(P) || P <- string:split(V, ",", all), P =/= ""].
 
-%% Bootstrap routers as host:port pairs, comma-separated (the routers are
-%% hostnames; an IP literal also works).
+%% Bootstrap routers as host:port pairs, comma-separated (IPv4 literals or
+%% hostnames; IPv6 literals are not supported). Entries are trimmed; a bad
+%% entry is skipped with a warning instead of discarding the whole list,
+%% which would silently fall back to the public routers.
 to_bootstrap(V) ->
-    [begin
-         [Host, Port] = string:split(Entry, ":", all),
-         {unicode:characters_to_binary(Host), binary_to_integer(unicode:characters_to_binary(Port))}
-     end
-     || Entry <- string:split(V, ",", all), Entry =/= ""].
+    [Entry || Entry <- [bootstrap_entry(string:trim(P)) || P <- string:split(V, ",", all)],
+              Entry =/= skip].
+
+bootstrap_entry("") ->
+    skip;
+bootstrap_entry(Entry) ->
+    case string:split(Entry, ":", leading) of
+        [Host, Port] when Host =/= "" ->
+            try binary_to_integer(unicode:characters_to_binary(Port)) of
+                N when N >= 1, N =< 65535 -> {unicode:characters_to_binary(Host), N};
+                _ -> skipped(Entry)
+            catch
+                _:_ -> skipped(Entry)
+            end;
+        _ ->
+            skipped(Entry)
+    end.
+
+skipped(Entry) ->
+    logger:warning("edl: ignoring invalid EDL_DHT_BOOTSTRAP entry \"~s\"", [Entry]),
+    skip.

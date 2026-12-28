@@ -285,29 +285,33 @@ dht_test_() ->
          application:set_env(edl_engine, listen_port, 0),
          application:set_env(edl_engine, state_dir, StateDir),
          ok = edl_bt_test_lib:start_engine(),
-         {ok, Node} = dht_node(#{}),
-         {StateDir, edl_bt_test_lib:mk_tmp_dir(), Node}
+         Base = edl_bt_test_lib:mk_tmp_dir(),
+         {ok, Node} = dht_node(#{}, Base),
+         {Base, StateDir, edl_bt_test_lib:mk_tmp_dir(), Node}
      end,
-     fun({StateDir, Dir, Node}) ->
+     fun({Base, StateDir, Dir, Node}) ->
          gen_server:stop(Node),
          application:stop(edl_engine),
          [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
          edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Base),
          edl_bt_test_lib:rm_rf(Dir)
      end,
-     fun({_StateDir, Dir, Node}) ->
+     fun({Base, _StateDir, Dir, Node}) ->
          [{"trackerless magnet through a loopback DHT",
-           {timeout, 90, fun() -> dht_download(Dir, Node) end}}]
+           {timeout, 90, fun() -> dht_download(Dir, Node, Base) end}}]
      end}.
 
 %% The engine's node, started by hand (the fixtures disable the supervised
-%% one) on an ephemeral port with no bootstrap routers; Opts name it.
-dht_node(Opts) ->
-    Dir = edl_bt_test_lib:mk_tmp_dir(),
+%% one) on an ephemeral port with no bootstrap routers; Opts name it and
+%% Base holds its state dir so the fixture's cleanup covers it.
+dht_node(Opts, Base) ->
+    Name = maps:get(name, Opts, edl_bt_dht_node),
+    Dir = filename:join(Base, atom_to_list(Name)),
     edl_bt_dht_node:start_link(Opts#{port => 0, bootstrap => maps:get(bootstrap, Opts, []),
                                      state_dir => Dir, tx_timeout => 200, lookup_timeout => 3000}).
 
-dht_download(Dir, Node) ->
+dht_download(Dir, Node, Base) ->
     PieceLength = 32768,
     Data = crypto:strong_rand_bytes(65536),
     TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
@@ -317,12 +321,15 @@ dht_download(Dir, Node) ->
                                           #{info_raw => maps:get(info_raw, MI)}),
     try
         NodePort = maps:get(port, edl_bt_dht_node:status(Node)),
-        {ok, Holder} = dht_node(#{name => edl_test_dht_holder, bootstrap => [{{127, 0, 0, 1}, NodePort}]}),
-        {ok, Announcer} = dht_node(#{name => edl_test_dht_announcer, bootstrap => [{{127, 0, 0, 1}, NodePort}]}),
+        {ok, Holder} = dht_node(#{name => edl_test_dht_holder, bootstrap => [{{127, 0, 0, 1}, NodePort}]}, Base),
+        %% the engine's node must know the holder before the announcer's
+        %% bootstrap lookup asks it for neighbours
+        ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Node)) >= 1 end, 100),
+        {ok, Announcer} = dht_node(#{name => edl_test_dht_announcer, bootstrap => [{{127, 0, 0, 1}, NodePort}]}, Base),
         try
+            ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Announcer)) >= 2 end, 100),
             %% the announcer learns the holder through the engine's node,
             %% then announces the seeder's address to both of them
-            ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Announcer)) >= 2 end, 100),
             {_, SeederPort} = edl_bt_test_peer:addr(Seeder),
             ok = edl_bt_dht_node:announce(Announcer, InfoHash, SeederPort, self()),
             receive
@@ -344,6 +351,50 @@ dht_download(Dir, Node) ->
     after
         edl_bt_test_peer:stop(Seeder)
     end.
+
+%% The supervised node follows edl_dht.enabled, including the
+%% EDL_DHT_ENABLED override, which the session's init applies after the
+%% supervisor's own init has run.
+dht_supervised_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         %% no bootstrap routers: nothing may leave the machine
+         application:set_env(edl_dht, bootstrap, []),
+         application:set_env(edl_dht, port, 0),
+         StateDir
+     end,
+     fun(StateDir) ->
+         application:stop(edl_engine),
+         os:unsetenv("EDL_DHT_ENABLED"),
+         [application:unset_env(App, K) || {App, K} <- [{edl_engine, listen_port}, {edl_engine, state_dir},
+                                                        {edl_dht, enabled}, {edl_dht, bootstrap},
+                                                        {edl_dht, port}]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir))
+     end,
+     fun(StateDir) ->
+         [{"supervised DHT node follows EDL_DHT_ENABLED and edl_dht.enabled",
+           {timeout, 30, fun() -> dht_supervised(StateDir) end}}]
+     end}.
+
+dht_supervised(_StateDir) ->
+     os:putenv("EDL_DHT_ENABLED", "false"),
+     application:set_env(edl_dht, enabled, true),
+     {ok, _} = application:ensure_all_started(edl_engine),
+     ?assertEqual(undefined, whereis(edl_bt_dht_node)),
+     ?assertEqual(0, binary:last(edl_bt_listener:reserved()) band 1),
+     ok = application:stop(edl_engine),
+     os:unsetenv("EDL_DHT_ENABLED"),
+     application:set_env(edl_dht, enabled, true),
+     {ok, _} = application:ensure_all_started(edl_engine),
+     ?assert(is_pid(whereis(edl_bt_dht_node))),
+     ?assertEqual(1, binary:last(edl_bt_listener:reserved()) band 1),
+     ?assert(is_integer(edl_bt_dht_node:port())),
+     ok = application:stop(edl_engine),
+     ?assertEqual(undefined, edl_bt_dht_node:port()),
+     ok.
 
 wait_until(_Fun, 0) ->
     erlang:error(timeout_waiting_for_dht);

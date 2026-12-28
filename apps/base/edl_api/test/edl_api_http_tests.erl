@@ -22,6 +22,7 @@ api_test_() ->
          application:stop(edl_engine),
          [application:unset_env(edl_api, K) || K <- [max_body, port, cors_origins, auth_token, allowed_hosts]],
          [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir, max_download_rate, max_upload_rate]],
+         application:unset_env(edl_dht, enabled),
          edl_api_test_support:rm_rf(Dir)
      end,
      fun({Dir, Port}) ->
@@ -470,7 +471,6 @@ status_codes(Port) ->
     {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(BadId)).
 
 engine_unavailable(Port) ->
-    application:set_env(edl_dht, enabled, false),
     {ok, _} = application:ensure_all_started(edl_engine),
     Session = whereis(edl_engine_session),
     true = is_pid(Session),
