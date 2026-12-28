@@ -141,6 +141,10 @@ max_response_size_test() ->
     ?assert(byte_size(Legal) =< 1400),
     ?assertMatch({ok, {response, <<"t">>, {find_node, _, LegalNodes}}} when length(LegalNodes) =:= 51,
                  edl_bt_krpc:decode(Legal)),
+    %% with no nodes to trim, a message that cannot fit is a caller bug
+    ManyPeers = [{{10, 0, P div 256, P rem 256}, 6881} || P <- lists:seq(1, 240)],
+    ?assertError({message_too_large, _},
+                 edl_bt_krpc:encode({response, LongTid, {get_peers, ?ID1, <<"tok">>, ManyPeers, []}})),
     %% compact_nodes rejects a malformed entry instead of encoding nothing
     ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 6881, 0}])),
     ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 70000}])),

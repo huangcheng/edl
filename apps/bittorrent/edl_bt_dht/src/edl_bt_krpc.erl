@@ -60,18 +60,23 @@ encode({error, Tid, Code, Message}) ->
                                 <<"t">> => Tid, <<"y">> => <<"e">>}).
 
 fit_message(Msg) ->
-    case byte_size(edl_bt_bencode:encode_bin(Msg)) =< ?MAX_MESSAGE of
+    Bin = edl_bt_bencode:encode_bin(Msg),
+    case byte_size(Bin) =< ?MAX_MESSAGE of
         true ->
-            edl_bt_bencode:encode_bin(Msg);
+            Bin;
         false ->
             trim_nodes(Msg)
     end.
 
-%% Drop whole 26-byte entries from the end of the nodes string.
+%% Drop whole 26-byte entries from the end of the nodes string. The other
+%% fields of a response are bounded by the node (at most 50 six-byte
+%% values, an 8-byte token); a message that is still too large without any
+%% nodes is a caller bug and raises rather than emitting an undecodable
+%% datagram.
 trim_nodes(#{<<"r">> := #{<<"nodes">> := Nodes} = R} = Msg) when byte_size(Nodes) >= 26 ->
     fit_message(Msg#{<<"r">> := R#{<<"nodes">> => binary:part(Nodes, 0, byte_size(Nodes) - 26)}});
 trim_nodes(Msg) ->
-    edl_bt_bencode:encode_bin(Msg).
+    erlang:error({message_too_large, byte_size(edl_bt_bencode:encode_bin(Msg))}).
 
 encode_query({ping, Id}) ->
     {<<"ping">>, #{<<"id">> => Id}};

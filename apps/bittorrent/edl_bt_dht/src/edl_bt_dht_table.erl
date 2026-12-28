@@ -72,11 +72,11 @@ touch(#{buckets := Buckets} = T, Id, Now) ->
                         end
                 end, T, Buckets).
 
+%% An emptied bucket leaves the map (an absent bucket is an empty one).
 -spec remove(table(), id()) -> table().
 remove(#{buckets := Buckets} = T, Id) ->
-    T#{buckets := maps:map(fun(_Index, Bucket) ->
-                                   [E || {I, _, _, _} = E <- Bucket, I =/= Id]
-                           end, Buckets)}.
+    Pruned = maps:map(fun(_Index, Bucket) -> [E || {I, _, _, _} = E <- Bucket, I =/= Id] end, Buckets),
+    T#{buckets := maps:filter(fun(_Index, Bucket) -> Bucket =/= [] end, Pruned)}.
 
 -spec contains(table(), id()) -> boolean().
 contains(T, Id) ->
@@ -105,7 +105,7 @@ size(#{buckets := Buckets}) ->
 %% for a find_node refresh (BEP-5: buckets idle for 15 minutes).
 -spec stale(table(), integer()) -> [non_neg_integer()].
 stale(#{buckets := Buckets}, BeforeMs) ->
-    [Index || {Index, Entries} <- maps:to_list(Buckets),
+    [Index || {Index, [_ | _] = Entries} <- maps:to_list(Buckets),
               lists:max([Seen || {_, _, _, Seen} <- Entries]) < BeforeMs].
 
 find(Id, #{buckets := Buckets}) ->

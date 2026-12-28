@@ -80,7 +80,7 @@ cluster() ->
               end, 5000),
     {A, B, C}.
 
-wait(_Fun, 0) -> timeout;
+wait(_Fun, Ms) when Ms =< 0 -> timeout;
 wait(Fun, Ms) ->
     case Fun() of
         true -> ok;
@@ -132,8 +132,8 @@ recv(Sock, Tid) ->
 
 node_test_() ->
     [?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_token),
-     ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence), ?NET_TEST(t_busy),
-     ?NET_TEST(t_status)].
+     ?NET_TEST(t_spoofed_source), ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence),
+     ?NET_TEST(t_busy), ?NET_TEST(t_status)].
 
 %% Bootstrap, get_peers, announce_peer with the tokens the looked-up nodes
 %% handed out, and a later lookup that finds the announcing peer.
@@ -292,31 +292,71 @@ t_full_bucket() ->
     end.
 
 %% The node ID is persisted; a changed external address yields a new
-%% BEP-42 ID, and without one the ID is random but still persisted.
+%% BEP-42 ID, a configured address arriving later replaces a random one,
+%% and without any address the ID is random but still persisted.
 t_id_persistence() ->
     Dir = mk_tmp_dir(),
+    RandomDir = mk_tmp_dir(),
     try
-        Start = fun(Ip) ->
-                        Opts = opts(edl_dht_test_a, [], Dir),
+        Start = fun(StateDir, Ip) ->
+                        Opts = opts(edl_dht_test_a, [], StateDir),
                         {ok, P} = edl_bt_dht_node:start_link(Opts#{external_ip => Ip}),
                         Id = maps:get(id, status(P)),
                         gen_server:stop(P),
                         Id
                 end,
-        Id1 = Start({124, 31, 75, 21}),
+        Start1 = fun(Ip) -> Start(Dir, Ip) end,
+        Id1 = Start1({124, 31, 75, 21}),
         {ok, Bin1} = edl_hex:decode(Id1),
         ?assert(edl_bt_dht_id:valid(Bin1, {124, 31, 75, 21})),
-        ?assertEqual(Id1, Start({124, 31, 75, 21})),
-        Id2 = Start({21, 75, 31, 124}),
+        ?assertEqual(Id1, Start1({124, 31, 75, 21})),
+        Id2 = Start1({21, 75, 31, 124}),
         {ok, Bin2} = edl_hex:decode(Id2),
         ?assertNotEqual(Id1, Id2),
         ?assert(edl_bt_dht_id:valid(Bin2, {21, 75, 31, 124})),
-        Id3 = Start(undefined),
+        %% no address known: random, persisted, and replaced by a compliant
+        %% ID once an address is configured
+        Id3 = Start(RandomDir, undefined),
         ?assertEqual(40, byte_size(Id3)),
-        ?assertEqual(Id3, Start(undefined)),
+        ?assertEqual(Id3, Start(RandomDir, undefined)),
+        {ok, Bin3} = edl_hex:decode(Id3),
+        ?assertNot(edl_bt_dht_id:valid(Bin3, {124, 31, 75, 21})),
+        ?assertNotEqual(Id3, Start(RandomDir, {124, 31, 75, 21})),
+        %% a compliant ID survives a later start without the address configured
+        {ok, Bin4} = edl_hex:decode(Start(RandomDir, undefined)),
+        ?assertNotEqual(Bin4, Bin3),
+        ?assert(edl_bt_dht_id:valid(Bin4, {124, 31, 75, 21})),
         ok
     after
-        rm_rf(Dir)
+        rm_rf(Dir),
+        rm_rf(RandomDir)
+    end.
+
+%% A response counts only when it comes from the address the query went
+%% to: a reply from another socket is dropped and the transaction stays
+%% open for the real one.
+t_spoofed_source() ->
+    A = start(edl_dht_test_a, []),
+    try
+        {Sock1, Port1} = raw(),
+        {Sock2, _} = raw(),
+        try
+            ok = edl_bt_dht_node:add_node(A, {127, 0, 0, 1}, Port1),
+            {ok, PortA, {query, Tid, {ping, _}}} = recv_any(Sock1),
+            Spoof = edl_bt_krpc:encode({response, Tid, {ping, ?ID(5)}}),
+            ok = gen_udp:send(Sock2, {127, 0, 0, 1}, PortA, Spoof),
+            timer:sleep(100),
+            ?assertEqual([], maps:get(node_ids, status(A))),
+            ok = gen_udp:send(Sock1, {127, 0, 0, 1}, PortA, Spoof),
+            ok = wait(fun() -> maps:get(node_ids, status(A)) =:= [edl_hex:encode(?ID(5))] end, 3000),
+            ok
+        after
+            gen_udp:close(Sock1),
+            gen_udp:close(Sock2)
+        end
+    after
+        gen_server:stop(A),
+        cleanup()
     end.
 
 %% Lookups are bounded: a ninth concurrent one is refused.

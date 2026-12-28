@@ -24,7 +24,7 @@
 -behaviour(gen_server).
 
 -export([start_link/0, start_link/1]).
--export([add_node/2, add_node/3, announce/2, announce/3, announce/4, serving/2, serving/3,
+-export([add_node/2, add_node/3, announce/2, announce/3, announce/4, port/0, serving/2, serving/3,
          status/0, status/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
@@ -161,6 +161,8 @@ status(Server) ->
 %%-----------------------------------------------------------------------------
 
 init(Opts) ->
+    %% terminate/2 must run on supervisor shutdown: it unpublishes the port
+    process_flag(trap_exit, true),
     ConfigPort = maps:get(port, Opts,
                           application:get_env(edl_dht, port,
                                               application:get_env(edl_engine, listen_port, 6881))),
@@ -177,13 +179,21 @@ init(Opts) ->
                        lookup_timeout = maps:get(lookup_timeout, Opts, ?LOOKUP_TIMEOUT),
                        bootstrap = Bootstrap,
                        bootstrap_addrs = [{A, P} || {A, P} <- Bootstrap, is_tuple(A)],
+                       last_bootstrap = Now,
                        secrets = {secret(), secret()}, secret_rotated = Now,
                        tick = erlang:send_after(?TICK_INTERVAL, self(), tick)},
             self() ! bootstrap,
+            %% read by peers of any torrent without a call (BEP-5 port message)
+            _ = persistent_term:put({edl, dht_port}, Actual),
             {ok, S};
         {error, Reason} ->
             {stop, {udp_open, Reason}}
     end.
+
+%% The UDP port of the running node, undefined when it is not running.
+-spec port() -> inet:port_number() | undefined.
+port() ->
+    persistent_term:get({edl, dht_port}, undefined).
 
 open(Port) ->
     Opts = [binary, {active, true}, {reuseaddr, true}],
@@ -311,6 +321,7 @@ handle_info(_Other, S) ->
 terminate(_Reason, #state{tick = Tick, sock = Sock}) ->
     _ = erlang:cancel_timer(Tick),
     gen_udp:close(Sock),
+    _ = persistent_term:erase({edl, dht_port}),
     ok.
 
 code_change(_OldVsn, S, _Extra) ->
@@ -353,8 +364,8 @@ response_parts({ping, Id}) -> {Id, undefined, [], []};
 response_parts({find_node, Id, Nodes}) -> {Id, undefined, [], Nodes};
 response_parts({get_peers, Id, Token, Peers, Nodes}) -> {Id, Token, Peers, Nodes}.
 
-%% An error reply still resolves the transaction; its sender stays as
-%% unverified as before (no ID learned).
+%% An error reply still resolves the transaction; its sender proved alive
+%% but its ID is not learned.
 handle_remote_error(Tid, Addr, Port, #state{transactions = Txs} = S) ->
     case maps:find(Tid, Txs) of
         {ok, #{to := {Addr, Port}} = Tx} ->
@@ -363,6 +374,9 @@ handle_remote_error(Tid, Addr, Port, #state{transactions = Txs} = S) ->
             case Tx of
                 #{kind := lookup, ref := Ref} ->
                     lookup_answer(Ref, {maps:get(id, Tx, undefined), Addr, Port}, undefined, [], [], S1);
+                #{kind := ping_bucket, bucket := Bucket} ->
+                    %% the oldest entry answered, so it keeps its slot
+                    S1#state{candidates = maps:remove(Bucket, S1#state.candidates)};
                 _ ->
                     S1
             end;
@@ -460,13 +474,16 @@ on_tx_timeout(Tid, #state{transactions = Txs, sock = Sock, tx_timeout = TxTimeou
             S
     end.
 
-%% A node that never answered leaves the table; the transaction's owner
-%% (a lookup, or a bucket waiting for its oldest entry to be pinged)
-%% hears about it.
+%% A node that never answered a lookup query or a liveness ping leaves the
+%% table; an announce that went unanswered proves nothing (the node handed
+%% out a token moments earlier). The transaction's owner (a lookup, or a
+%% bucket waiting for its oldest entry to be pinged) hears about it.
 tx_failed(#{kind := Kind, to := {Addr, Port}} = Tx, S) ->
     S1 = case Tx of
-             #{id := Id} when Id =/= undefined -> S#state{table = edl_bt_dht_table:remove(S#state.table, Id)};
-             _ -> S
+             #{id := Id} when Kind =/= announce, Id =/= undefined ->
+                 S#state{table = edl_bt_dht_table:remove(S#state.table, Id)};
+             _ ->
+                 S
          end,
     case Kind of
         lookup ->
@@ -573,7 +590,13 @@ lookup_step(Ref, #state{lookups = Lookups} = S) ->
                     finish_lookup(L, S);
                 false ->
                     {L2, S2} = lists:foldl(fun(E, {Lx, Sx}) -> send_lookup_query(Lx, E, Sx) end, {L, S}, Send),
-                    S2#state{lookups = maps:put(Ref, L2, S2#state.lookups)}
+                    S3 = S2#state{lookups = maps:put(Ref, L2, S2#state.lookups)},
+                    %% sends that failed (transaction table full) left nothing
+                    %% in flight and nothing to wait for: step again now
+                    case Send =/= [] andalso L2#lookup.inflight =:= 0 of
+                        true -> lookup_step(Ref, S3);
+                        false -> S3
+                    end
             end
     end.
 
@@ -696,10 +719,13 @@ store_announce(InfoHash, Addr, Port, #state{announces = A} = S)
 store_announce(_InfoHash, _Addr, _Port, S) ->
     S.
 
+%% Our torrents' connected peers come first, then the announced ones that
+%% are not among them (the list is capped, so order decides who is named).
 known_peers(InfoHash, #state{serving = Serving, announces = A}) ->
     Now = now_ms(),
     Announced = [P || {P, Expires} <- maps:to_list(maps:get(InfoHash, A, #{})), Expires > Now],
-    lists:sublist(lists:usort(maps:get(InfoHash, Serving, []) ++ Announced), ?MAX_REPLY_PEERS).
+    Live = maps:get(InfoHash, Serving, []),
+    lists:sublist(Live ++ [P || P <- lists:usort(Announced), not lists:member(P, Live)], ?MAX_REPLY_PEERS).
 
 expire_announces(A, Now) ->
     Pruned = maps:map(fun(_IH, Peers) ->
@@ -772,8 +798,11 @@ on_tick(S) ->
 %% One bucket idle for 15 minutes is refreshed per tick (BEP-5): a
 %% find_node for a random ID inside the bucket's range.
 refresh_stale_bucket(#state{table = T, id = OwnId, refreshed = Refreshed} = S, Now) ->
+    %% monotonic time may be negative on a fresh VM: "never refreshed" is the
+    %% absence of the key, not a zero timestamp
     Stale = [I || I <- edl_bt_dht_table:stale(T, Now - ?REFRESH_INTERVAL),
-                  Now - maps:get(I, Refreshed, 0) >= ?REFRESH_INTERVAL],
+                  not maps:is_key(I, Refreshed)
+                      orelse Now - maps:get(I, Refreshed) >= ?REFRESH_INTERVAL],
     case Stale of
         [] ->
             S;

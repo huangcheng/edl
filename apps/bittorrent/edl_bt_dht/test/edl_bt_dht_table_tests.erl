@@ -75,7 +75,7 @@ closest_test() ->
     ok.
 
 %% A bucket is stale when even its newest entry was last seen before the
-%% cutoff; a bucket refreshed since is not.
+%% cutoff; a bucket refreshed since is not, and an emptied bucket is gone.
 stale_test() ->
     T0 = insert_many(edl_bt_dht_table:new(?OWN), [1, 2], 100),
     {ok, T1} = edl_bt_dht_table:insert(T0, {<<16#4000:16, 1:144>>, {127, 0, 1, 1}, 1}, 100),
@@ -84,4 +84,9 @@ stale_test() ->
     ?assertEqual([1], edl_bt_dht_table:stale(T2, 1000)),
     ?assertEqual([], edl_bt_dht_table:stale(T2, 50)),
     ?assertEqual([], edl_bt_dht_table:stale(edl_bt_dht_table:new(?OWN), 1000)),
+    %% removing the last node of a bucket removes the bucket
+    T3 = edl_bt_dht_table:remove(T2, <<16#4000:16, 1:144>>),
+    ?assertEqual([0], maps:keys(maps:get(buckets, T3))),
+    ?assertEqual([], edl_bt_dht_table:stale(T3, 1000)),
+    ?assertEqual(undefined, edl_bt_dht_table:oldest(T3, 1)),
     ok.

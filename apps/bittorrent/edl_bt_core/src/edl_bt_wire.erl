@@ -57,6 +57,10 @@ encode({reject, Index, Begin, Length}) ->
     <<13:32, 16:8, Index:32, Begin:32, Length:32>>;
 encode({allowed_fast, Index}) ->
     <<5:32, 17:8, Index:32>>;
+%% BEP-5: the DHT node's UDP port, sent once after the handshake when both
+%% sides set the DHT reserved bit
+encode({dht_port, Port}) when is_integer(Port), Port >= 0, Port =< 65535 ->
+    <<3:32, 9:8, Port:16>>;
 encode({extended, ExtId, Payload}) ->
     <<(byte_size(Payload) + 2):32, 20:8, ExtId:8, Payload/binary>>;
 encode(Other) ->

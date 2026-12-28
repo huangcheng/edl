@@ -80,6 +80,9 @@ take_protocol_violations_test() ->
 take_dht_port_test() ->
     ?assertEqual({ok, {dht_port, 6881}, <<>>}, edl_bt_wire:take(<<3:32, 9:8, 6881:16>>)),
     ?assertEqual({ok, {dht_port, 6881}, <<0:32>>}, edl_bt_wire:take(<<3:32, 9:8, 6881:16, 0:32>>)),
+    %% the port message we send after a handshake with a DHT-capable peer
+    ?assertEqual(<<3:32, 9:8, 6881:16>>, edl_bt_wire:encode({dht_port, 6881})),
+    ?assertError({not_encodable, {dht_port, 70000}}, edl_bt_wire:encode({dht_port, 70000})),
     ?assertMatch(more, edl_bt_wire:take(<<3:32, 9:8, 6881:8>>)),
     %% a wrong body length is still malformed
     ?assertMatch({error, {malformed_message, 9}}, edl_bt_wire:take(<<2:32, 9:8, 68:8>>)),
