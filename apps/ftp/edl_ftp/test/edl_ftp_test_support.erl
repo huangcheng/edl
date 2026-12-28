@@ -15,7 +15,7 @@ mk_tmp_dir(Attempts) ->
     Dir = filename:join(Base, Name),
     case file:make_dir(Dir) of
         ok -> Dir;
-        {error, eexists} -> mk_tmp_dir(Attempts - 1)
+        {error, eexist} -> mk_tmp_dir(Attempts - 1)
     end.
 
 rm_rf(Dir) ->

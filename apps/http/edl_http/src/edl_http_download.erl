@@ -602,10 +602,22 @@ status_map(#state{id = Id, url = Url, file = File, dir = Dir, status = Status,
         left => erlang:max(0, Size - D),
         segments => length(Segs),
         done => maps:size(Done),
-        url => Url,
+        url => redact_url(Url),
         download_limit => maps:get(down, Limits),
         error => Error
     }.
+
+%% Credentials in the URL never leave this process: snapshots carry the
+%% URL with its userinfo removed.
+redact_url(Url) ->
+    try uri_string:parse(Url) of
+        #{userinfo := _} = Parsed ->
+            unicode:characters_to_binary(uri_string:recompose(maps:remove(userinfo, Parsed)));
+        _ ->
+            Url
+    catch
+        _:_ -> Url
+    end.
 
 %%-----------------------------------------------------------------------------
 %% Helpers
