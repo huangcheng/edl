@@ -1,6 +1,13 @@
-%% HTTP/HTTPS download coordinator. Supports HEAD/range probing,
-%% multi-connection segmented downloads, resume from a state file, pause and
-%% graceful error handling. Uses inets httpc (no extra dependencies).
+%% HTTP/HTTPS download coordinator: HEAD/range probing, multi-connection
+%% segmented downloads, resume from a state file, pause and graceful error
+%% handling. Uses inets httpc (no extra dependencies).
+%%
+%% Every network wait and every disk write runs in a monitored worker, so
+%% this process -- and the session calling into it -- never blocks on a
+%% remote server. Workers stream the body chunk by chunk to disk instead of
+%% holding a segment in memory, and gate each chunk through the download
+%% rate limiter. Resume metadata is a small JSON file keyed by the download
+%% id; it stores a hash of the URL, never credentials embedded in it.
 -module(edl_http_download).
 -behaviour(gen_server).
 
@@ -8,8 +15,9 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(CONNECTIONS, 4).
--define(MIN_SEGMENT, 1024 * 1024).
+-define(MIN_SEGMENT, (1024 * 1024)).
 -define(HTTP_TIMEOUT, 30000).
+-define(GRANT_WAIT_MS, 100).
 
 -record(state, {
     id :: binary(),
@@ -23,9 +31,13 @@
     segments = [] :: [{non_neg_integer(), non_neg_integer(), non_neg_integer()}],
     done = #{} :: #{non_neg_integer() => true},
     workers = #{} :: #{pid() => non_neg_integer()},
+    prober :: reference() | undefined,
     error = undefined :: term(),
     validator = undefined :: binary() | undefined,
-    connections = ?CONNECTIONS :: pos_integer()
+    connections = ?CONNECTIONS :: pos_integer(),
+    limits = #{down => 0} :: #{down => non_neg_integer()},
+    down_limiter = unlimited :: term(),
+    last_status = undefined :: atom() | undefined
 }).
 
 start_link(#{id := _Id, url := _Url, dir := _Dir, config := _Config, opts := _Opts} = Spec) ->
@@ -34,17 +46,21 @@ start_link(#{id := _Id, url := _Url, dir := _Dir, config := _Config, opts := _Op
 init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
     StateDir = maps:get(state_dir, Config, <<"./state">>),
     ok = filelib:ensure_dir(filename:join(StateDir, <<"x">>)),
-    Name = maps:get(filename, Opts, filename_from_url(Url)),
-    File = filename:join(Dir, Name),
-    StateFile = filename:join(StateDir, <<Id/binary, ".json">>),
-    S0 = #state{id = Id, url = Url, dir = Dir, file = File,
-                state_file = StateFile,
-                connections = maps:get(connections, Opts,
-                                        maps:get(http_connections, Config, ?CONNECTIONS))},
-    S1 = load_state(S0),
-    _ = publish(S1),
-    self() ! probe,
-    {ok, S1}.
+    case download_name(Url, Opts) of
+        {ok, Name} ->
+            File = filename:join(Dir, Name),
+            StateFile = filename:join(StateDir, <<Id/binary, ".json">>),
+            Down = maps:get(max_download_rate, Config, 0),
+            S0 = #state{id = Id, url = Url, dir = Dir, file = File,
+                        state_file = StateFile,
+                        connections = maps:get(connections, Opts,
+                                                maps:get(http_connections, Config, ?CONNECTIONS)),
+                        down_limiter = edl_rate_limit:new(Down * 1024)},
+            S1 = load_state(S0),
+            {ok, start_probe(S1)};
+        {error, Reason} ->
+            {stop, Reason}
+    end.
 
 %%-----------------------------------------------------------------------------
 %% Calls
@@ -56,20 +72,62 @@ handle_call(pause, _From, #state{status = Status} = S) when Status =:= completed
                                                             Status =:= paused ->
     {reply, ok, S};
 handle_call(pause, _From, S) ->
-    stop_workers(S#state{status = paused}),
-    S1 = persist(S#state{status = paused}),
-    _ = publish(S1),
-    {reply, ok, S1};
+    S1 = stop_workers(S#state{status = paused}),
+    S2 = persist(S1),
+    {reply, ok, publish(S2)};
 handle_call(resume, _From, #state{status = Status} = S)
   when Status =:= downloading; Status =:= connecting; Status =:= completed ->
     {reply, ok, S};
+handle_call(resume, _From, #state{status = paused} = S) ->
+    %% a paused download re-probes: the remote file may have changed, and
+    %% a probe that failed earlier is retried here
+    cancel_prober(S),
+    {reply, ok, start_probe(S#state{status = connecting, error = undefined})};
+handle_call(resume, _From, #state{segments = []} = S) ->
+    %% failed before any plan existed (probe failure): probe again
+    cancel_prober(S),
+    {reply, ok, start_probe(S#state{status = connecting, error = undefined})};
 handle_call(resume, _From, S) ->
-    S1 = start_workers(S#state{status = downloading, error = undefined}),
-    _ = publish(S1),
-    {reply, ok, S1};
+    {reply, ok, start_workers(S#state{status = downloading, error = undefined})};
+handle_call({set_limits, Limits}, _From, S) when is_map(Limits) ->
+    %% only the keys present change; an omitted limit keeps its value
+    Down = maps:get(down, Limits, maps:get(down, S#state.limits)),
+    case is_integer(Down) andalso Down >= 0 of
+        true ->
+            S1 = S#state{limits = #{down => Down},
+                         down_limiter = edl_rate_limit:new(Down * 1024)},
+            {reply, ok, publish(S1)};
+        false ->
+            {reply, {error, invalid_limits}, S}
+    end;
+handle_call(get_files, _From, S) ->
+    {reply, {error, unsupported}, S};
+handle_call({set_files, _Changes}, _From, S) ->
+    {reply, {error, unsupported}, S};
+handle_call({grant, Bytes}, _From, #state{down_limiter = Limiter} = S) ->
+    %% a worker asking for its next chunk: one bucket serves every worker,
+    %% and the reply is immediate (no waiting happens in this process)
+    {Granted, Limiter2} = case Limiter of
+                              unlimited -> {Bytes, unlimited};
+                              _ -> grant(Limiter, Bytes)
+                          end,
+    {reply, Granted, S#state{down_limiter = Limiter2}};
 handle_call(_Other, _From, S) ->
     {reply, {error, bad_request}, S}.
 
+%% Up to Bytes from the bucket, at most its capacity; 0 when it is empty.
+grant(Limiter, Bytes) ->
+    Ask = case Limiter of
+              {_Rate, Capacity, _, _} -> erlang:min(Bytes, Capacity)
+          end,
+    case edl_rate_limit:allow(Limiter, Ask, erlang:monotonic_time(millisecond)) of
+        {true, Limiter2} -> {Ask, Limiter2};
+        {false, Limiter2} -> {0, Limiter2}
+    end.
+
+%% The session asks every child to re-publish its snapshot after a restart.
+handle_cast(publish_status, S) ->
+    {noreply, publish(S)};
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
@@ -77,8 +135,11 @@ handle_cast(_Msg, S) ->
 %% Events
 %%-----------------------------------------------------------------------------
 
-handle_info(probe, S) ->
-    {noreply, probe(S)};
+handle_info({probe_result, Result}, #state{prober = Ref} = S) ->
+    demonitor_ref(Ref),
+    {noreply, handle_probe_result(Result, S#state{prober = undefined})};
+handle_info({probe_result, _Result}, S) ->
+    {noreply, S};
 handle_info({seg_done, Index, Bytes}, #state{done = Done, downloaded = D} = S) ->
     Done2 = maps:put(Index, true, Done),
     S1 = S#state{done = Done2, downloaded = D + Bytes},
@@ -87,14 +148,6 @@ handle_info({seg_done, Index, Bytes}, #state{done = Done, downloaded = D} = S) -
         false -> persist(S1)
     end,
     {noreply, publish(S2)};
-handle_info({seg_fallback, Index, Data}, #state{segments = Segs} = S) ->
-    case length(Segs) of
-        1 ->
-            ok = write_range(S#state.file, 0, Data),
-            {noreply, publish(complete(S#state{downloaded = byte_size(Data)}))};
-        _ ->
-            {noreply, publish(fail(S, {range_not_supported, Index}))}
-    end;
 handle_info({seg_error, _Index, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};
 handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
@@ -107,6 +160,10 @@ handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
     {noreply, publish(S2)};
 handle_info({single_error, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};
+handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{prober = Ref} = S) ->
+    %% the prober died before reporting
+    logger:warning("edl[~s] HTTP probe worker crashed: ~0p", [S#state.id, Reason]),
+    {noreply, publish(fail(S#state{prober = undefined}, {probe_crash, Reason}))};
 handle_info({'DOWN', _Ref, process, Pid, Reason}, #state{workers = Workers, status = Status} = S) ->
     case maps:take(Pid, Workers) of
         {Index, Workers2} ->
@@ -130,26 +187,57 @@ handle_info(_Other, S) ->
 %% Probe / planning
 %%-----------------------------------------------------------------------------
 
-probe(#state{url = Url, done = _Done, size = Size0, validator = Validator0} = S) ->
-    case probe_url(Url) of
-        {ok, Headers, Ranges} ->
-            Size = case content_range_total(Headers) of
-                undefined -> header_int(<<"content-length">>, Headers, Size0);
-                Total -> Total
-            end,
-            Validator = header_bin(<<"etag">>, Headers, Validator0),
-            S1 = S#state{size = Size, validator = Validator},
-            case Size > 0 andalso Ranges andalso Size >= ?MIN_SEGMENT of
+start_probe(S) ->
+    Parent = self(),
+    Url = S#state.url,
+    {_Worker, Ref} = erlang:spawn_monitor(fun() ->
+        Parent ! {probe_result, probe_url(Url)}
+    end),
+    publish(S#state{prober = Ref, status = connecting}).
+
+cancel_prober(#state{prober = undefined}) ->
+    ok;
+cancel_prober(#state{prober = Ref}) ->
+    demonitor_ref(Ref).
+
+demonitor_ref(undefined) -> ok;
+demonitor_ref(Ref) -> erlang:demonitor(Ref, [flush]), ok.
+
+handle_probe_result({ok, Headers, Ranges}, #state{size = Size0, validator = Validator0,
+                                                   done = Done0, downloaded = D0} = S) ->
+    Size = case content_range_total(Headers) of
+        undefined -> header_int(<<"content-length">>, Headers, Size0);
+        Total -> Total
+    end,
+    SizeKnown = header(<<"content-length">>, Headers) =/= undefined
+        orelse content_range_total(Headers) =/= undefined,
+    Validator = header_bin(<<"etag">>, Headers, Validator0),
+    %% a remote file that changed since the stored progress invalidates it
+    {Done, D, S1} = case Validator0 =/= undefined andalso Validator0 =/= <<>>
+                          andalso (Size0 =/= Size orelse Validator0 =/= Validator) of
+        true ->
+            logger:info("edl[~s] remote file changed; restarting from zero", [S#state.id]),
+            _ = file:delete(S#state.file),
+            {#{}, 0, S};
+        false ->
+            {Done0, D0, S}
+    end,
+    S2 = S1#state{size = Size, validator = Validator, done = Done, downloaded = D},
+    case SizeKnown andalso Size =:= 0 of
+        true ->
+            publish(complete(S2#state{segments = [{0, 0, 0}]}));
+        false ->
+            case Size >= ?MIN_SEGMENT andalso Ranges of
                 true ->
-                    Segments = plan_segments(Size, S1#state.connections),
-                    start_workers(S1#state{segments = Segments, status = downloading});
+                    Segments = plan_segments(Size, S2#state.connections),
+                    start_workers(S2#state{segments = Segments, status = downloading});
                 false ->
-                    start_workers(S1#state{segments = [{0, 0, Size}],
-                                           status = downloading})
-            end;
-        {error, Reason} ->
-            fail(S, {probe, Reason})
-    end.
+                    %% small file, no range support, or unknown size: one request
+                    start_workers(S2#state{segments = [{0, 0, Size}], status = downloading})
+            end
+    end;
+handle_probe_result({error, Reason}, S) ->
+    publish(fail(S, {probe, Reason})).
 
 probe_url(Url) ->
     try
@@ -160,12 +248,21 @@ probe_url(Url) ->
     end.
 
 probe_url_1(Url) ->
-    case httpc:request(head, {binary_to_list(Url), []}, http_opts(), []) of
+    Scheme = scheme_of(Url),
+    case http_opts(Scheme) of
+        {error, _} = Err ->
+            Err;
+        {ok, Opts} ->
+            probe_url_2(Url, Opts)
+    end.
+
+probe_url_2(Url, Opts) ->
+    case httpc:request(head, {binary_to_list(Url), []}, Opts, []) of
         {ok, {{_, 200, _}, Headers, _}} ->
             {ok, Headers, header_bin(<<"accept-ranges">>, Headers, <<>>) =:= <<"bytes">>};
         _ ->
             case httpc:request(get, {binary_to_list(Url), [{"Range", "bytes=0-0"}]},
-                               http_opts(), [{body_format, binary}]) of
+                               Opts, [{body_format, binary}]) of
                 {ok, {{_, 206, _}, Headers, _}} -> {ok, Headers, true};
                 {ok, {{_, 200, _}, Headers, _}} -> {ok, Headers, false};
                 {ok, {{_, Status, _}, _, _}} -> {error, {http_status, Status}};
@@ -194,16 +291,17 @@ plan_segments(N, Base, Rem, Offset, Acc) when N > 0 ->
 start_workers(#state{status = downloading, segments = Segs, done = Done,
                      size = Size, downloaded = Downloaded} = S) ->
     case Segs of
-        [{0, 0, Size}] when Size =:= 0 ->
-            %% Unknown size: single sequential request, no range.
-            spawn_single(S, 0);
+        [] ->
+            %% nothing planned yet (only reachable without a probe result)
+            S#state{status = connecting};
+        [{0, 0, FullSize}] when FullSize =:= Size ->
+            %% single request: unknown size, no range support, or small file
+            spawn_single(S, Downloaded);
         _ ->
             Remaining = [Seg || {Index, _, _} = Seg <- Segs, not maps:is_key(Index, Done)],
             case Remaining of
                 [] ->
                     S#state{status = completed, downloaded = Size};
-                [{0, 0, FullSize}] when FullSize =:= Size ->
-                    spawn_single(S, Downloaded);
                 _ ->
                     lists:foldl(fun({Index, Start, End}, Acc) ->
                                         spawn_segment(Acc, Index, Start, End)
@@ -215,79 +313,143 @@ start_workers(S) ->
 
 spawn_segment(#state{url = Url, file = File, validator = Validator,
                      workers = Workers} = S, Index, Start, End) ->
+    Headers = [{"Range", io_lib:format("bytes=~p-~p", [Start, End - 1])}]
+        ++ if_range(Validator),
     Parent = self(),
     {Worker, _MonitorRef} = erlang:spawn_monitor(fun() ->
-        Headers = [{"Range", io_lib:format("bytes=~p-~p", [Start, End - 1])}]
-            ++ case Validator of
-                   undefined -> [];
-                   <<>> -> [];
-                   V -> [{"If-Range", binary_to_list(V)}]
-               end,
-        Result = httpc:request(get, {binary_to_list(Url), Headers},
-                               http_opts(), [{body_format, binary}]),
+        Result = stream_to_file(Url, Headers, File, Start, End - Start, error, Parent),
         case Result of
-            {ok, {{_, 206, _}, _, Body}} when byte_size(Body) =:= End - Start ->
-                case write_range(File, Start, Body) of
-                    ok -> Parent ! {seg_done, Index, byte_size(Body)};
-                    {error, Reason} -> Parent ! {seg_error, Index, Reason}
-                end;
-            {ok, {{_, 200, _}, _, Body}} ->
-                Parent ! {seg_fallback, Index, Body};
-            {ok, {{_, Status, _}, _, _}} ->
-                Parent ! {seg_error, Index, {http_status, Status}};
-            {error, Reason} ->
-                Parent ! {seg_error, Index, Reason}
+            {ok, _Bytes} -> Parent ! {seg_done, Index, End - Start};
+            {error, Reason} -> Parent ! {seg_error, Index, Reason}
         end
     end),
     S#state{workers = maps:put(Worker, Index, Workers)}.
 
 spawn_single(#state{url = Url, file = File, validator = Validator,
-                    workers = Workers} = S, Offset) ->
+                    workers = Workers, size = Size} = S, Offset) ->
+    %% unknown size or a server without range support: one sequential request
+    Headers = case Offset of
+        0 -> [];
+        _ -> [{"Range", io_lib:format("bytes=~p-", [Offset])}] ++ if_range(Validator)
+    end,
     Parent = self(),
+    Expected = case Size of
+        0 -> unknown;
+        Size -> Size - Offset
+    end,
     {Worker, _MonitorRef} = erlang:spawn_monitor(fun() ->
-        Headers = case Offset of
-            0 -> [];
-            _ ->
-                H = [{"Range", io_lib:format("bytes=~p-", [Offset])}],
-                case Validator of
-                    undefined -> H;
-                    <<>> -> H;
-                    V -> H ++ [{"If-Range", binary_to_list(V)}]
-                end
-        end,
-        Result = httpc:request(get, {binary_to_list(Url), Headers},
-                               http_opts(), [{body_format, binary}]),
+        %% a 200 answer to a resume request means the server ignored the
+        %% range: the whole body is written from zero instead
+        Result = stream_to_file(Url, Headers, File, Offset, Expected, restart, Parent),
         case Result of
-            {ok, {{_, 206, _}, _, Body}} ->
-                case write_range(File, Offset, Body) of
-                    ok -> Parent ! {single_done, byte_size(Body), Offset};
-                    {error, Reason} -> Parent ! {single_error, Reason}
-                end;
-            {ok, {{_, 200, _}, _, Body}} ->
-                case write_range(File, 0, Body) of
-                    ok -> Parent ! {single_done, byte_size(Body), 0};
-                    {error, Reason} -> Parent ! {single_error, Reason}
-                end;
-            {ok, {{_, Status, _}, _, _}} ->
-                Parent ! {single_error, {http_status, Status}};
-            {error, Reason} ->
-                Parent ! {single_error, Reason}
+            {ok, Bytes} -> Parent ! {single_done, Bytes, Offset};
+            {error, Reason} -> Parent ! {single_error, Reason}
         end
     end),
     S#state{workers = maps:put(Worker, 0, Workers)}.
 
-write_range(File, Offset, Data) ->
-    ok = filelib:ensure_dir(File),
-    case file:open(File, [read, write, raw, binary]) of
-        {ok, Fd} ->
-            Res = file:pwrite(Fd, Offset, Data),
-            _ = file:close(Fd),
-            case Res of
-                ok -> ok;
-                {error, Reason} -> {error, Reason}
+if_range(undefined) -> [];
+if_range(<<>>) -> [];
+if_range(V) -> [{"If-Range", binary_to_list(V)}].
+
+%% Stream one GET to File at Offset, chunk by chunk, never holding more than
+%% one received chunk. When the request carried a Range header and the
+%% server answers 200 instead of 206, `NoRange` decides: `error` fails a
+%% segmented plan (range_not_supported), `restart` writes the whole body
+%% from zero. Expected is the byte count the response must have (unknown
+%% when the size was never probed).
+stream_to_file(Url, Headers, File, Offset, Expected, NoRange, Parent) ->
+    case http_opts(scheme_of(Url)) of
+        {error, _} = Err ->
+            Err;
+        {ok, Opts} ->
+            ok = filelib:ensure_dir(File),
+            case file:open(File, [read, write, raw, binary]) of
+                {ok, Fd} ->
+                    Res = case httpc:request(get, {binary_to_list(Url), Headers}, Opts,
+                                             [{sync, false}, {stream, {self, once}}, {body_format, binary}]) of
+                        {ok, ReqId} ->
+                            R = stream_loop(ReqId, undefined, Fd, Offset, 0, Expected, NoRange, Parent),
+                            _ = case R of
+                                    {ok, _} -> ok;
+                                    _ -> httpc:cancel_request(ReqId)
+                                end,
+                            R;
+                        {error, Reason} ->
+                            {error, Reason}
+                    end,
+                    _ = file:close(Fd),
+                    Res;
+                {error, Reason} ->
+                    {error, {open, Reason}}
+            end
+    end.
+
+%% `Next` is what httpc:stream_next/1 expects: the request handler pid
+%% that recent OTP releases attach to stream_start, or the request id on
+%% older ones.
+stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
+    receive
+        {http, {ReqId, stream_start, Headers, Handler}} ->
+            stream_start(ReqId, Handler, Headers, Fd, Offset, Received, Expected, NoRange, Parent);
+        {http, {ReqId, stream_start, Headers}} ->
+            stream_start(ReqId, ReqId, Headers, Fd, Offset, Received, Expected, NoRange, Parent);
+        {http, {ReqId, stream, Bin}} when Next =/= undefined ->
+            %% the coordinator's bucket decides when this chunk may be written
+            await_grant(Parent, byte_size(Bin)),
+            case file:pwrite(Fd, Offset + Received, Bin) of
+                ok ->
+                    httpc:stream_next(Next),
+                    stream_loop(ReqId, Next, Fd, Offset, Received + byte_size(Bin), Expected, NoRange, Parent);
+                {error, Reason} ->
+                    {error, {write, Reason}}
             end;
-        {error, Reason} ->
+        {http, {ReqId, stream_end, _Headers}} ->
+            case Expected of
+                unknown -> {ok, Received};
+                Expected when Received =:= Expected -> {ok, Received};
+                Expected -> {error, {short_body, Received, Expected}}
+            end;
+        {http, {ReqId, {{_, Status, _}, _, _}}} ->
+            {error, {http_status, Status}};
+        {http, {ReqId, Reason}} ->
             {error, Reason}
+    after ?HTTP_TIMEOUT + 5000 ->
+        {error, timeout}
+    end.
+
+stream_start(ReqId, Next, Headers, Fd, Offset, Received, Expected, NoRange, Parent) ->
+    HasRange = header(<<"content-range">>, Headers) =/= undefined,
+    case HasRange of
+        true ->
+            ok = httpc:stream_next(Next),
+            stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent);
+        false when NoRange =:= error ->
+            %% a multi-segment plan cannot proceed without ranges
+            {error, range_not_supported};
+        false when Offset =:= 0 ->
+            ok = httpc:stream_next(Next),
+            stream_loop(ReqId, Next, Fd, 0, Received, Expected, NoRange, Parent);
+        false ->
+            %% a 200 to a resume request: the server ignored the range, so
+            %% the whole body is written from zero
+            logger:info("edl: server ignored the range; downloading from zero", []),
+            ok = httpc:stream_next(Next),
+            stream_loop(ReqId, Next, Fd, 0, Received, unknown, NoRange, Parent)
+    end.
+
+%% Worker side of the grant protocol: ask the coordinator for Bytes and
+%% sleep between refusals, so the waiting happens here and not in the
+%% coordinator.
+await_grant(_Parent, 0) ->
+    ok;
+await_grant(Parent, Bytes) ->
+    case gen_server:call(Parent, {grant, Bytes}, infinity) of
+        Granted when Granted >= Bytes -> ok;
+        Granted when Granted > 0 -> await_grant(Parent, Bytes - Granted);
+        0 ->
+            timer:sleep(?GRANT_WAIT_MS),
+            await_grant(Parent, Bytes)
     end.
 
 stop_workers(#state{workers = Workers} = S) ->
@@ -302,11 +464,11 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
     case file:read_file(StateFile) of
         {ok, Bin} ->
             try
-                #{<<"url">> := Url, <<"file">> := FileBin,
+                #{<<"url_hash">> := UrlHash, <<"file">> := FileBin,
                   <<"size">> := Size, <<"validator">> := Validator,
                   <<"done">> := DoneList, <<"downloaded">> := Downloaded} =
                     json:decode(Bin),
-                case FileBin =:= File of
+                case FileBin =:= File andalso UrlHash =:= url_hash(Url) of
                     true ->
                         Done = maps:from_list([{I, true} || I <- DoneList]),
                         S#state{size = Size, validator = Validator,
@@ -324,7 +486,7 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
 persist(#state{state_file = StateFile, url = Url, file = File, size = Size,
                validator = Validator, done = Done, downloaded = Downloaded} = S) ->
     Bin = json:encode(#{
-        <<"url">> => Url,
+        <<"url_hash">> => url_hash(Url),
         <<"file">> => File,
         <<"size">> => Size,
         <<"validator">> => case Validator of undefined -> <<>>; V -> V end,
@@ -333,6 +495,9 @@ persist(#state{state_file = StateFile, url = Url, file = File, size = Size,
     }),
     _ = file:write_file(StateFile, Bin),
     S.
+
+url_hash(Url) ->
+    edl_hex:encode(crypto:hash(sha256, Url)).
 
 complete(#state{state_file = StateFile, size = Size, downloaded = Downloaded} = S) ->
     _ = file:delete(StateFile),
@@ -360,17 +525,40 @@ summarize(Term) when is_tuple(Term) ->
 summarize(Term) ->
     Term.
 
-publish(S) ->
+%% Publish the snapshot; every status transition also reaches the event bus.
+publish(#state{status = Status, last_status = Last} = S) ->
+    case Last =:= undefined orelse Status =:= Last of
+        true ->
+            publish_only(S);
+        false ->
+            publish_only(notify_state(S))
+    end.
+
+publish_only(S) ->
     try
         ets:insert(edl_downloads, {{status, S#state.id}, status_map(S)})
     catch
         _:_ -> ok
     end,
+    S#state{last_status = S#state.status}.
+
+notify_state(S) ->
+    edl_events:notify(#{<<"type">> => case S#state.status of
+                                          completed -> <<"download_completed">>;
+                                          _ -> <<"state_changed">>
+                                      end,
+                       <<"id">> => S#state.id,
+                       <<"protocol">> => <<"http">>,
+                       <<"state">> => atom_to_binary(S#state.status),
+                       <<"error">> => case S#state.error of
+                                          undefined -> null;
+                                          E -> iolist_to_binary(io_lib:format("~0p", [E]))
+                                      end}),
     S.
 
 status_map(#state{id = Id, url = Url, file = File, dir = Dir, status = Status,
                   size = Size, downloaded = D, segments = Segs, done = Done,
-                  error = Error}) ->
+                  error = Error, limits = Limits}) ->
     #{
         id => Id,
         protocol => http,
@@ -384,6 +572,7 @@ status_map(#state{id = Id, url = Url, file = File, dir = Dir, status = Status,
         segments => length(Segs),
         done => maps:size(Done),
         url => Url,
+        download_limit => maps:get(down, Limits),
         error => Error
     }.
 
@@ -391,18 +580,19 @@ status_map(#state{id = Id, url = Url, file = File, dir = Dir, status = Status,
 %% Helpers
 %%-----------------------------------------------------------------------------
 
-http_opts() ->
-    [{timeout, ?HTTP_TIMEOUT}, {connect_timeout, 10000}, {ssl, ssl_opts()}].
+http_opts(http) ->
+    {ok, [{timeout, ?HTTP_TIMEOUT}, {connect_timeout, 10000}]};
+http_opts(_) ->
+    %% HTTPS never degrades to an unverified connection
+    case edl_tls:opts() of
+        {ok, Ssl} -> {ok, [{timeout, ?HTTP_TIMEOUT}, {connect_timeout, 10000}, {ssl, Ssl}]};
+        {error, no_ca_store} -> {error, no_ca_store}
+    end.
 
-ssl_opts() ->
-    try
-        [{verify, verify_peer},
-         {cacerts, public_key:cacerts_get()},
-         {depth, 3},
-         {customize_hostname_check,
-          [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}]
-    catch
-        _:_ -> [{verify, verify_none}]
+scheme_of(Url) ->
+    case edl_url:scheme(Url) of
+        {ok, <<"https">>} -> https;
+        _ -> http
     end.
 
 header_int(Name, Headers, Default) ->
@@ -440,6 +630,19 @@ header(Name, Headers) ->
 lower(Bin) when is_binary(Bin) -> string:lowercase(Bin);
 lower(Str) when is_list(Str) -> string:lowercase(unicode:characters_to_binary(Str)).
 
+%% The target name comes from the `filename` option or the URL path;
+%% either way it must be a plain path component.
+download_name(Url, Opts) ->
+    case maps:find(filename, Opts) of
+        {ok, OptName} when is_binary(OptName) ->
+            case edl_path:safe_name(OptName) of
+                {ok, OptName} -> {ok, OptName};
+                {error, invalid_name} -> {error, {invalid_filename, OptName}}
+            end;
+        _ ->
+            {ok, filename_from_url(Url)}
+    end.
+
 filename_from_url(Url) ->
     #{path := Path} = uri_string:parse(Url),
     Base = case filename:basename(Path) of
@@ -447,16 +650,10 @@ filename_from_url(Url) ->
         B -> B
     end,
     Decoded = try uri_string:percent_decode(Base) catch _:_ -> Base end,
-    case valid_name(Decoded) of
-        true -> Decoded;
-        false -> <<"download">>
+    case edl_path:safe_name(Decoded) of
+        {ok, Decoded} -> Decoded;
+        {error, invalid_name} -> <<"download">>
     end.
-
-valid_name(B) when is_binary(B), byte_size(B) > 0 ->
-    not lists:any(fun(Bad) -> binary:match(B, Bad) =/= nomatch end,
-                  [<<"/">>, <<"\\">>, <<"..">>, <<0>>]);
-valid_name(_) ->
-    false.
 
 terminate(_Reason, S) ->
     _ = stop_workers(S),

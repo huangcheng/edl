@@ -1,0 +1,257 @@
+%% @doc HTTP download coordinator over a real loopback origin.
+-module(edl_http_download_tests).
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
+
+-define(MIB, (1024 * 1024)).
+
+http_test_() ->
+    {setup,
+     fun() ->
+         {ok, _} = application:ensure_all_started(inets),
+         edl_http_test_support:mk_tmp_dir()
+     end,
+     fun(Dir) ->
+         edl_http_test_support:rm_rf(Dir)
+     end,
+     fun(Dir) ->
+         [{"segmented download streams to disk before the body completes",
+           {timeout, 60, fun() -> segmented_streams_to_disk(Dir) end}},
+          {"resume after a failed probe re-probes instead of completing",
+           {timeout, 60, fun() -> resume_after_failed_probe(Dir) end}},
+          {"a changed validator restarts from zero",
+           {timeout, 60, fun() -> stale_validator_restarts(Dir) end}},
+          {"a server without range support is fetched in one stream",
+           {timeout, 60, fun() -> no_range_support(Dir) end}},
+          {"pause answers while the probe is still pending",
+           {timeout, 30, fun() -> pause_during_probe(Dir) end}},
+          {"the download rate limit throttles the transfer",
+           {timeout, 60, fun() -> rate_limit_throttles(Dir) end}},
+          {"an HTTP error status is reported as the error state",
+           {timeout, 30, fun() -> http_error(Dir) end}},
+          {"limits merge and unsupported calls are explicit",
+           {timeout, 30, fun() -> limits_and_unsupported(Dir) end}},
+          {"the target name is a plain path component",
+           {timeout, 30, fun() -> filename_rules(Dir) end}}]
+     end}.
+
+-define(CONFIG(Dir), #{state_dir => filename:join(Dir, <<"state">>),
+                       max_download_rate => 0, http_connections => 2}).
+
+start_download(Dir, Url, Opts) ->
+    Id = edl_hex:encode(crypto:hash(sha, Url)),
+    {ok, P} = edl_http_download:start_link(#{id => Id, url => Url, dir => Dir,
+                                             config => ?CONFIG(Dir), opts => Opts}),
+    {P, Id}.
+
+wait_state(_P, _State, 0, _Cond) ->
+    erlang:error(timeout_waiting_for_state);
+wait_state(P, State, Tries, Cond) ->
+    Status = gen_server:call(P, status),
+    case maps:get(state, Status) =:= State andalso Cond(Status) of
+        true ->
+            Status;
+        false ->
+            timer:sleep(100),
+            wait_state(P, State, Tries - 1, Cond)
+    end.
+
+wait_state(P, State, Tries) ->
+    wait_state(P, State, Tries, fun(_) -> true end).
+
+segmented_streams_to_disk(Dir) ->
+    Data = crypto:strong_rand_bytes(2 * ?MIB),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{halves => 1500}),
+    try
+        {P, _Id} = start_download(Dir, edl_http_test_server:url(Server, "/a.bin"), #{}),
+        File = filename:join(Dir, <<"a.bin">>),
+        %% the first half of each 1 MiB segment is on disk long before the
+        %% origin finishes sending (nothing was buffered whole)
+        _Early = wait_file_size(File, fun(Size) -> Size > 0 end, 100),
+        ?assertEqual(2, maps:get(segments, gen_server:call(P, status))),
+        %% data reached the disk while the origin was still holding the
+        %% second half of every segment: nothing was buffered whole
+        ?assertNot(maps:get(state, gen_server:call(P, status)) =:= completed),
+        Final = wait_state(P, completed, 300),
+        ?assertEqual(2 * ?MIB, maps:get(downloaded, Final)),
+        ?assertEqual(2, maps:get(done, Final)),
+        {ok, Data} = file:read_file(File),
+        ?assertEqual([{range, 0, ?MIB - 1}, {range, ?MIB, 2 * ?MIB - 1}],
+                     lists:sort([H || {range, _, _} = H <- edl_http_test_server:hits(Server)])),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+wait_file_size(_File, _Cond, 0) ->
+    erlang:error(timeout_waiting_for_file);
+wait_file_size(File, Cond, Tries) ->
+    case file:read_file_info(File) of
+        {ok, #file_info{size = Size}} ->
+            case Cond(Size) of
+                true -> Size;
+                false -> timer:sleep(100), wait_file_size(File, Cond, Tries - 1)
+            end;
+        _ ->
+            timer:sleep(100),
+            wait_file_size(File, Cond, Tries - 1)
+    end.
+
+resume_after_failed_probe(Dir) ->
+    %% grab a free loopback port and leave it closed for the first probe
+    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(LSock),
+    gen_tcp:close(LSock),
+    Url = iolist_to_binary(["http://127.0.0.1:", integer_to_binary(Port), "/later.bin"]),
+    Data = crypto:strong_rand_bytes(100000),
+    {P, _Id} = start_download(Dir, Url, #{}),
+    Failed = wait_state(P, error, 100),
+    ?assertMatch({probe, _}, maps:get(error, Failed)),
+    ?assertEqual(0, maps:get(downloaded, Failed)),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{port => Port}),
+    try
+        ?assertEqual(Port, maps:get(port, Server)),
+        ok = gen_server:call(P, resume),
+        Final = wait_state(P, completed, 300),
+        ?assertEqual(100000, maps:get(downloaded, Final)),
+        {ok, Data} = file:read_file(filename:join(Dir, <<"later.bin">>)),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+stale_validator_restarts(Dir) ->
+    Data = crypto:strong_rand_bytes(2 * ?MIB),
+    Server = edl_http_test_server:start(Data, <<"new">>, #{}),
+    try
+        Url = edl_http_test_server:url(Server, "/changed.bin"),
+        Id = edl_hex:encode(crypto:hash(sha, Url)),
+        File = filename:join(Dir, <<"changed.bin">>),
+        StateDir = filename:join(Dir, <<"state">>),
+        ok = filelib:ensure_dir(filename:join(StateDir, <<"x">>)),
+        UrlHash = edl_hex:encode(crypto:hash(sha256, Url)),
+        %% stale progress: segment 0 "done" against the old validator
+        ok = file:write_file(filename:join(StateDir, <<Id/binary, ".json">>),
+                             json:encode(#{<<"url_hash">> => UrlHash,
+                                           <<"file">> => File,
+                                           <<"size">> => byte_size(Data),
+                                           <<"validator">> => <<"old">>,
+                                           <<"done">> => [0],
+                                           <<"downloaded">> => ?MIB})),
+        ok = file:write_file(File, binary:copy(<<"x">>, ?MIB)),
+        {ok, P} = edl_http_download:start_link(#{id => Id, url => Url, dir => Dir,
+                                                  config => ?CONFIG(Dir), opts => #{}}),
+        Final = wait_state(P, completed, 300),
+        ?assertEqual(2, maps:get(done, Final)),
+        {ok, Data} = file:read_file(File),
+        ?assertEqual([{range, 0, ?MIB - 1}, {range, ?MIB, 2 * ?MIB - 1}],
+                     lists:sort([H || {range, _, _} = H <- edl_http_test_server:hits(Server)])),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+no_range_support(Dir) ->
+    Data = crypto:strong_rand_bytes(3 * ?MIB),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{ranges => false}),
+    try
+        {P, _Id} = start_download(Dir, edl_http_test_server:url(Server, "/plain.bin"), #{}),
+        Final = wait_state(P, completed, 300),
+        ?assertEqual(3 * ?MIB, maps:get(downloaded, Final)),
+        {ok, Data} = file:read_file(filename:join(Dir, <<"plain.bin">>)),
+        ?assertEqual([plain], edl_http_test_server:hits(Server)),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+pause_during_probe(Dir) ->
+    Server = edl_http_test_server:start(<<"x">>, <<"v1">>, #{hold => true}),
+    try
+        {P, _Id} = start_download(Dir, edl_http_test_server:url(Server, "/slow.bin"), #{}),
+        timer:sleep(300),
+        %% the coordinator is not the process talking to the server
+        ok = gen_server:call(P, pause, 1000),
+        ?assertEqual(paused, maps:get(state, gen_server:call(P, status, 1000))),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+http_error(Dir) ->
+    Server = edl_http_test_server:start(<<"x">>, <<"v1">>, #{status => 404}),
+    try
+        {P, _Id} = start_download(Dir, edl_http_test_server:url(Server, "/missing.bin"), #{}),
+        Failed = wait_state(P, error, 100),
+        ?assertEqual({probe, {http_status, 404}}, maps:get(error, Failed)),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+rate_limit_throttles(Dir) ->
+    Data = crypto:strong_rand_bytes(512 * 1024),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{chunk => 16384}),
+    try
+        Url = edl_http_test_server:url(Server, "/throttled.bin"),
+        Id = edl_hex:encode(crypto:hash(sha, Url)),
+        Config = (?CONFIG(Dir))#{max_download_rate => 64},
+        T0 = erlang:monotonic_time(millisecond),
+        {ok, P} = edl_http_download:start_link(#{id => Id, url => Url, dir => Dir,
+                                                 config => Config, opts => #{}}),
+        %% 64 KiB/s: the bucket starts with 256 KiB, the rest takes about
+        %% four seconds whatever the chunking
+        _ = wait_state(P, completed, 300),
+        ?assert(erlang:monotonic_time(millisecond) - T0 >= 1500),
+        {ok, Data} = file:read_file(filename:join(Dir, <<"throttled.bin">>)),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+limits_and_unsupported(Dir) ->
+    Server = edl_http_test_server:start(<<"hello">>, <<"v1">>, #{}),
+    try
+        {P, _Id} = start_download(Dir, edl_http_test_server:url(Server, "/l.bin"), #{}),
+        _ = wait_state(P, completed, 100),
+        ok = gen_server:call(P, {set_limits, #{down => 10}}),
+        ?assertEqual(10, maps:get(download_limit, gen_server:call(P, status))),
+        %% an omitted key keeps its value
+        ok = gen_server:call(P, {set_limits, #{}}),
+        ?assertEqual(10, maps:get(download_limit, gen_server:call(P, status))),
+        ?assertEqual({error, invalid_limits}, gen_server:call(P, {set_limits, #{down => -1}})),
+        ?assertEqual({error, unsupported}, gen_server:call(P, get_files)),
+        ?assertEqual({error, unsupported}, gen_server:call(P, {set_files, [{0, skip}]})),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+filename_rules(Dir) ->
+    Server = edl_http_test_server:start(<<"data">>, <<"v1">>, #{}),
+    try
+        Url = edl_http_test_server:url(Server, "/x.bin"),
+        Id = edl_hex:encode(crypto:hash(sha, Url)),
+        %% init refuses the name (start_link would then exit its caller)
+        ?assertEqual({stop, {invalid_filename, <<"../x">>}},
+                     edl_http_download:init([#{id => Id, url => Url, dir => Dir,
+                                               config => ?CONFIG(Dir),
+                                               opts => #{filename => <<"../x">>}}])),
+        {P1, _} = start_download(Dir, edl_http_test_server:url(Server, "/my%20file.bin"), #{}),
+        _ = wait_state(P1, completed, 100),
+        ?assert(filelib:is_regular(filename:join(Dir, <<"my file.bin">>))),
+        {P2, _} = start_download(Dir, edl_http_test_server:url(Server, "/clip..2024.mp4"), #{}),
+        _ = wait_state(P2, completed, 100),
+        ?assert(filelib:is_regular(filename:join(Dir, <<"clip..2024.mp4">>))),
+        {P3, _} = start_download(Dir, edl_http_test_server:url(Server, "/a%2Fb.bin"), #{}),
+        _ = wait_state(P3, completed, 100),
+        %% a decoded separator is not a valid name: the default is used
+        ?assert(filelib:is_regular(filename:join(Dir, <<"download">>))),
+        [gen_server:stop(P) || P <- [P1, P2, P3]]
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+%%-----------------------------------------------------------------------------
+%% Temp directories come from this app's own test support module so the
+%% suite never depends on another app's test directory.

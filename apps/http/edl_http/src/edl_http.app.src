@@ -1,8 +1,8 @@
 {application, edl_http, [
-    {description, "HTTP/HTTPS protocol handler - placeholder until milestone M6"},
+    {description, "HTTP/HTTPS downloads: ranged segmented transfers with streaming writes and resume"},
     {vsn, "0.1.0"},
     {registered, []},
-    {applications, [kernel, stdlib]},
+    {applications, [kernel, stdlib, crypto, inets, public_key, ssl, edl_core]},
     {env, []},
     {modules, []},
     {links, []}

@@ -1,0 +1,196 @@
+%% Minimal HTTP/1.1 origin for edl_http tests: answers HEAD, ranged GET
+%% (206 with Content-Range) and plain GET, optionally ignoring ranges,
+%% answering with an error status, holding the connection open, or sending
+%% the body in delayed halves so streaming-to-disk can be observed.
+%%
+%% Opts: #{port => inet:port_number(), ranges => boolean(),
+%%         status => pos_integer(), hold => boolean(),
+%%         halves => pos_integer() (pause in ms between the two body halves)}
+-module(edl_http_test_server).
+-export([hits/1, set/3, start/3, stop/1, url/2]).
+
+start(Data, ETag, Opts) ->
+    {ok, LSock} = gen_tcp:listen(maps:get(port, Opts, 0),
+                                 [binary, {packet, raw}, {active, false},
+                                  {ip, {127, 0, 0, 1}}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(LSock),
+    Parent = self(),
+    Pid = spawn(fun() ->
+        Server = self(),
+        Acceptor = spawn(fun() -> accept_loop(LSock, Server) end),
+        Parent ! {started, self()},
+        loop(LSock, Acceptor, #{pid => Server, data => Data, etag => ETag,
+                                opts => Opts, hits => []})
+    end),
+    receive {started, Pid} -> ok after 2000 -> error(start_timeout) end,
+    #{sock => LSock, pid => Pid, port => Port}.
+
+%% Replace the served content and validator (simulates a changed file).
+set(#{pid := Pid}, Data, ETag) ->
+    Pid ! {set, Data, ETag},
+    ok.
+
+%% Every GET served so far, in order: plain | {range, Start, End} | ...
+hits(#{pid := Pid}) ->
+    Pid ! {hits, self()},
+    receive {hits, H} -> H after 2000 -> [] end.
+
+stop(#{pid := Pid, sock := LSock}) ->
+    exit(Pid, kill),
+    gen_tcp:close(LSock),
+    ok.
+
+url(#{port := Port}, Path) ->
+    iolist_to_binary(["http://127.0.0.1:", integer_to_binary(Port), Path]).
+
+%%-----------------------------------------------------------------------------
+%% Internal
+%%-----------------------------------------------------------------------------
+
+accept_loop(LSock, Server) ->
+    case gen_tcp:accept(LSock) of
+        {ok, Sock} ->
+            Server ! {accepted, Sock},
+            accept_loop(LSock, Server);
+        {error, closed} ->
+            ok
+    end.
+
+loop(LSock, Acceptor, State) ->
+    receive
+        {accepted, Sock} ->
+            _ = spawn(fun() -> serve(Sock, State) end),
+            loop(LSock, Acceptor, State);
+        {set, Data, ETag} ->
+            loop(LSock, Acceptor, State#{data := Data, etag := ETag});
+        {hits, From} ->
+            From ! {hits, lists:reverse(maps:get(hits, State))},
+            loop(LSock, Acceptor, State);
+        {hit, Kind} ->
+            loop(LSock, Acceptor, State#{hits := [Kind | maps:get(hits, State)]});
+        stop ->
+            exit(Acceptor, kill),
+            gen_tcp:close(LSock)
+    end.
+
+serve(Sock, #{opts := Opts} = State) ->
+    ok = inet:setopts(Sock, [{packet, http_bin}]),
+    case gen_tcp:recv(Sock, 0, 5000) of
+        {ok, {http_request, Method, _Uri, _V}} ->
+            Headers = headers(Sock, []),
+            case maps:get(hold, Opts, false) of
+                true ->
+                    hold(Sock);
+                false ->
+                    reply(Sock, Method, Headers, State),
+                    gen_tcp:close(Sock)
+            end;
+        _ ->
+            gen_tcp:close(Sock)
+    end.
+
+headers(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 5000) of
+        {ok, {http_header, _, Name, _, Value}} -> headers(Sock, [{Name, Value} | Acc]);
+        {ok, http_eoh} -> Acc;
+        _ -> Acc
+    end.
+
+reply(Sock, 'HEAD', _Headers, State) ->
+    Data = maps:get(data, State),
+    gen_tcp:send(Sock, head_headers(State, byte_size(Data)));
+reply(Sock, 'GET', Headers, State) ->
+    #{data := Data, opts := Opts} = State,
+    Total = byte_size(Data),
+    case maps:get(status, Opts, undefined) of
+        Status when is_integer(Status) ->
+            Body = <<"error">>,
+            gen_tcp:send(Sock, [io_lib:format("HTTP/1.1 ~p X\r\nContent-Length: ~p\r\nConnection: close\r\n\r\n",
+                                              [Status, byte_size(Body)]), Body]),
+            hit(State, {status, Status});
+        _ ->
+            Range = case lists:keyfind('Range', 1, Headers) of
+                        {_, R} -> R;
+                        false -> undefined
+                    end,
+            case {Range, maps:get(ranges, Opts, true)} of
+                {undefined, _} ->
+                    send_body(Sock, Data, 0, Total, head_headers(State, Total), Opts),
+                    hit(State, plain);
+                {_Ignored, false} ->
+                    %% range ignored: full body with 200
+                    send_body(Sock, Data, 0, Total, head_headers(State, Total), Opts),
+                    hit(State, plain);
+                {RangeHdr, true} ->
+                    case parse_range(RangeHdr, Total) of
+                        {Start, End} when Start =< End ->
+                            Len = End - Start + 1,
+                            Hdrs = ["HTTP/1.1 206 Partial Content\r\n",
+                                    "Content-Range: bytes ", integer_to_list(Start), "-", integer_to_list(End),
+                                    "/", integer_to_list(Total), "\r\n",
+                                    "Content-Length: ", integer_to_list(Len), "\r\n",
+                                    "ETag: ", quote(maps:get(etag, State)), "\r\n",
+                                    "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"],
+                            send_body(Sock, Data, Start, Len, Hdrs, Opts),
+                            hit(State, {range, Start, End});
+                        invalid ->
+                            gen_tcp:send(Sock, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                            hit(State, range_invalid)
+                    end
+            end
+    end.
+
+head_headers(State, Total) ->
+    AcceptRanges = case maps:get(ranges, maps:get(opts, State), true) of
+                       true -> "bytes";
+                       false -> "none"
+                   end,
+    Status = case maps:get(status, maps:get(opts, State), undefined) of
+                 undefined -> "200 OK";
+                 S -> integer_to_list(S) ++ " X"
+             end,
+    ["HTTP/1.1 ", Status, "\r\nContent-Length: ", integer_to_list(Total),
+     "\r\nETag: ", quote(maps:get(etag, State)),
+     "\r\nAccept-Ranges: ", AcceptRanges, "\r\nConnection: close\r\n\r\n"].
+
+quote(E) -> [$", E, $"].
+
+send_body(Sock, Data, Start, Len, Hdrs, Opts) ->
+    Body = binary:part(Data, Start, Len),
+    gen_tcp:send(Sock, Hdrs),
+    case maps:get(halves, Opts, 0) of
+        0 ->
+            case maps:get(chunk, Opts, undefined) of
+                undefined -> gen_tcp:send(Sock, Body);
+                Chunk -> lists:foreach(fun(Part) -> gen_tcp:send(Sock, Part) end, chunks(Body, Chunk))
+            end;
+        Pause ->
+            Half = Len div 2,
+            gen_tcp:send(Sock, binary:part(Body, 0, Half)),
+            timer:sleep(Pause),
+            gen_tcp:send(Sock, binary:part(Body, Half, Len - Half))
+    end,
+    ok.
+
+chunks(Bin, N) when byte_size(Bin) =< N -> [Bin];
+chunks(Bin, N) ->
+    <<Part:N/binary, Rest/binary>> = Bin,
+    [Part | chunks(Rest, N)].
+
+parse_range(R, Total) ->
+    Str = unicode:characters_to_list(R),
+    case re:run(Str, "bytes=(\\d*)-(\\d*)", [{capture, all_but_first, list}]) of
+        {match, ["", ""]} -> invalid;
+        {match, [S, ""]} -> {list_to_integer(S), Total - 1};
+        {match, [S, E]} -> {list_to_integer(S), erlang:min(list_to_integer(E), Total - 1)};
+        _ -> invalid
+    end.
+
+hit(#{pid := Pid}, Kind) ->
+    Pid ! {hit, Kind}.
+
+hold(Sock) ->
+    case gen_tcp:recv(Sock, 0, 30000) of
+        {error, closed} -> ok;
+        _ -> hold(Sock)
+    end.
