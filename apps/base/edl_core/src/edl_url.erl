@@ -73,20 +73,24 @@ redact(Url) ->
     Url.
 
 strip_userinfo(Url) ->
+    %% byte-level (the URL may not be valid UTF-8, which string:split/3
+    %% rejects); the authority ends at the first "/", "?" or "#"
     case binary:split(Url, <<"://">>) of
         [Scheme, Rest] ->
-            %% the authority ends at the first "/", "?" or "#"
-            {Authority, Tail} = case binary:split(Rest, <<"/">>) of
-                                    [A, T] -> {A, <<"/", T/binary>>};
-                                    [A] ->
-                                        case binary:split(A, <<"?">>) of
-                                            [A1, T1] -> {A1, <<"?", T1/binary>>};
-                                            [A1] -> {A1, <<>>}
-                                        end
+            {Authority, Tail} = case binary:matches(Rest, [<<"/">>, <<"?">>, <<"#">>]) of
+                                    [] -> {Rest, <<>>};
+                                    [{Pos, _} | _] ->
+                                        {binary:part(Rest, 0, Pos),
+                                         binary:part(Rest, Pos, byte_size(Rest) - Pos)}
                                 end,
-            case string:split(Authority, <<"@">>, trailing) of
-                [_Credentials, Host] -> <<Scheme/binary, "://", Host/binary, Tail/binary>>;
-                _ -> Url
+            case binary:matches(Authority, <<"@">>) of
+                [] ->
+                    Url;
+                Matches ->
+                    %% userinfo ends at the last "@" (RFC 3986 §3.2)
+                    {AtPos, AtLen} = lists:last(Matches),
+                    Host = binary:part(Authority, AtPos + AtLen, byte_size(Authority) - AtPos - AtLen),
+                    <<Scheme/binary, "://", Host/binary, Tail/binary>>
             end;
         _ ->
             Url

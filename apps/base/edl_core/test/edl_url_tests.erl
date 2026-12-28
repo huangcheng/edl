@@ -40,4 +40,8 @@ redact_test() ->
     ?assertEqual(<<"ftp://h/f a">>, edl_url:redact(<<"ftp://u:s c@h/f a">>)),
     ?assertEqual(<<"ftp://h/f a">>, edl_url:redact(<<"ftp://u:p@ss@h/f a">>)),
     ?assertEqual(<<"ftp://h/x?email=a@b">>, edl_url:redact(<<"ftp://h/x?email=a@b">>)),
+    %% the fragment is not part of the authority: its "@" is left alone
+    ?assertEqual(<<"ftp://h#a@b x">>, edl_url:redact(<<"ftp://u:p@h#a@b x">>)),
+    %% invalid UTF-8 bytes never raise
+    ?assertEqual(<<"ftp://h/", 255>>, edl_url:redact(<<"ftp://u:p@h/", 255>>)),
     ?assertEqual(<<"notaurl">>, edl_url:redact(<<"notaurl">>)).

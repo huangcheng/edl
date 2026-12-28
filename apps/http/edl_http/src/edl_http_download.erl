@@ -156,6 +156,10 @@ handle_info({seg_error, _Index, stopped}, S) ->
     %% only our own stop message produces this: pause, fail and terminate
     %% all stop workers, and none of them may change the state again
     {noreply, S};
+handle_info({seg_error, _Index, _Reason}, #state{status = paused} = S) ->
+    %% a real error already queued when pause stopped the worker must not
+    %% fail the download or drop its resume state
+    {noreply, S};
 handle_info({seg_error, _Index, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};
 handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
@@ -167,6 +171,8 @@ handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
     end,
     {noreply, publish(S2)};
 handle_info({single_error, stopped}, S) ->
+    {noreply, S};
+handle_info({single_error, _Reason}, #state{status = paused} = S) ->
     {noreply, S};
 handle_info({single_error, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};

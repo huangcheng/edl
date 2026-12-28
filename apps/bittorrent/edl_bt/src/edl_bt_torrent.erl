@@ -348,10 +348,18 @@ handle_metadata_msg(Pid, Payload, #state{status = Status} = S) ->
         {ok, 0, Piece, _, _} ->
             serve_metadata(Pid, Piece, S);
         {ok, 1, Piece, TotalSize, Data} when Status =:= metadata ->
-            accept_metadata(Pid, Piece, TotalSize, Data, S);
+            #state{metadata = Meta} = S,
+            case maps:find(Piece, maps:get(requested, Meta, #{})) of
+                {ok, {Pid, _Time}} ->
+                    accept_metadata(Pid, Piece, TotalSize, Data, S);
+                _ ->
+                    %% data we never asked for, from a peer we never asked:
+                    %% unsolicited pieces cannot steer the fetch
+                    S
+            end;
         {ok, 2, Piece, _, _} when Status =:= metadata ->
             #state{metadata = #{size := Known}} = S,
-            case is_integer(Known) andalso Piece >= edl_bt_ext:metadata_pieces(Known) of
+            case not is_integer(Known) orelse Piece >= edl_bt_ext:metadata_pieces(Known) of
                 true ->
                     %% out-of-range rejects are ignored: they must not grow
                     %% the refused map
@@ -400,17 +408,25 @@ serve_metadata(Pid, Piece, #state{metainfo = MI, peers = Peers, id = Id} = S) ->
 %% announced total; anything else marks the peer as unreliable for it.
 accept_metadata(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
     Known = maps:get(size, Meta),
-    case is_integer(Known) andalso Known =/= TotalSize of
+    Pieces = case is_integer(TotalSize) andalso TotalSize > 0 andalso TotalSize =< (4 bsl 20) of
+                 true -> edl_bt_ext:metadata_pieces(TotalSize);
+                 false -> 0
+             end,
+    case Piece >= Pieces of
         true ->
-            %% peers disagree about the metadata: the first size was wrong
-            %% or a peer is lying; start over instead of pinning either
+            %% out-of-range data is ignored: it must not grow any map
+            S;
+        false when is_integer(Known), Known =/= TotalSize ->
+            %% a peer we asked disagrees with the announced size: the
+            %% first size was wrong or a peer is lying; start over
+            %% instead of pinning either
             metadata_failed(S, {metadata_size_mismatch, Known, TotalSize});
         false ->
             accept_metadata_1(Pid, Piece, TotalSize, Data, S)
     end.
 
 accept_metadata_1(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
-    SizeOk = is_integer(TotalSize) andalso TotalSize > 0 andalso TotalSize =< (4 bsl 20),
+    SizeOk = true,
     PieceLen = case SizeOk of
                    true -> try {ok, element(2, edl_bt_ext:metadata_piece(TotalSize, Piece))}
                          catch _:_ -> error end;
@@ -1150,6 +1166,9 @@ do_peer_msg(Pid, {have, Index}, #state{metainfo = undefined} = S) when Index < ?
                                  false -> P#{pending_haves => [Index | Haves]}
                              end
                      end, S);
+do_peer_msg(_Pid, {have, _Index}, #state{metainfo = undefined} = S) ->
+    %% beyond the parking bound the have is ignored, not the peer dropped
+    S;
 do_peer_msg(Pid, {bitfield, Bits}, #state{piece_count = Count} = S) ->
     case edl_bt_piece:from_bitfield(Bits, Count) of
         {ok, PeerHave} ->
