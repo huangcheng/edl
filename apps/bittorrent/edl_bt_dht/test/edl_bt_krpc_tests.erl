@@ -87,8 +87,8 @@ malformed_test() ->
               <<"d1:eli201e1:t2:aa1:y1:ee">>,                               %% error without message
               binary:copy(<<"d">>, 1500)]],                                 %% oversize
     %% a nodes list longer than one datagram can hold
-    ?assertMatch({error, {too_many_nodes, 65}},
-                 edl_bt_krpc:parse_nodes(binary:copy(<<0>>, 26 * 65), 64)),
+    ?assertMatch({error, {too_many_nodes, 52}},
+                 edl_bt_krpc:parse_nodes(binary:copy(<<0>>, 26 * 52), edl_bt_krpc:max_nodes())),
     ?assertMatch({error, {bad_node_info, 25}}, edl_bt_krpc:parse_nodes(<<0:25/unit:8>>, 64)),
     ?assertEqual(0, edl_bt_krpc:distance(?ID1, ?ID1)),
     ?assertEqual(16#7F, edl_bt_krpc:distance(<<0:160>>, <<127:160>>)),

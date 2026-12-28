@@ -10,7 +10,7 @@
 -module(edl_bt_krpc).
 
 -export([encode/1, decode/1]).
--export([compact_nodes/1, parse_nodes/2, compact_peer/1, parse_peer/1, distance/2]).
+-export([compact_nodes/1, parse_nodes/2, compact_peer/1, parse_peer/1, distance/2, max_nodes/0]).
 
 -type node_id() :: binary().
 -type tid() :: binary().
@@ -20,15 +20,20 @@
         {get_peers, node_id(), InfoHash :: binary()} |
         {announce_peer, node_id(), InfoHash :: binary(), Port :: pos_integer(),
          Token :: binary(), ImpliedPort :: boolean()}.
+-type ipv4() :: {byte(), byte(), byte(), byte()}.
+-type udp_port() :: 0..65535.
 -type response() ::
         {ping, node_id()} |
-        {find_node, node_id(), [{node_id(), inet:ip_address(), inet:port_number()}]} |
+        {find_node, node_id(), [{node_id(), ipv4(), udp_port()}]} |
         {get_peers, node_id(), Token :: binary(),
-         {peers, [{inet:ip_address(), inet:port_number()}]} | {nodes, [{node_id(), inet:ip_address(), inet:port_number()}]}}.
+         {peers, [{ipv4(), udp_port()}]} | {nodes, [{node_id(), ipv4(), udp_port()}]}}.
 -type message() :: {query, tid(), query()} | {response, tid(), response()} | {error, tid(), integer(), binary()}.
 
 -define(MAX_MESSAGE, 1400).   %% UDP datagrams above the typical MTU are dropped
--define(MAX_NODES, 64).       %% 64 x 26 bytes fits one datagram
+-define(MAX_NODES, 51).       %% 51 x 26 bytes plus dictionary overhead fit one datagram
+
+-spec max_nodes() -> pos_integer().
+max_nodes() -> ?MAX_NODES.
 -define(MAX_TOKEN, 64).
 
 %%-----------------------------------------------------------------------------
@@ -71,11 +76,13 @@ encode_response({get_peers, Id, Token, {nodes, Nodes}}) ->
     #{<<"id">> => Id, <<"token">> => Token, <<"nodes">> => compact_nodes(Nodes)}.
 
 %% Compact node info: 20-byte id, 4-byte IPv4, 2-byte port (BEP-5).
--spec compact_nodes([{node_id(), inet:ip_address(), inet:port_number()}]) -> binary().
+%% Compact encodings carry IPv4 only (BEP-5); IPv6 nodes use the separate
+%% `nodes6` field, which this codec does not emit.
+-spec compact_nodes([{node_id(), ipv4(), udp_port()}]) -> binary().
 compact_nodes(Nodes) ->
     << <<(Id)/binary, (ipv4(A))/binary, (P):16>> || {Id, A, P} <- Nodes >>.
 
--spec parse_nodes(binary(), non_neg_integer()) -> {ok, [{node_id(), inet:ip_address(), inet:port_number()}]} | {error, term()}.
+-spec parse_nodes(binary(), non_neg_integer()) -> {ok, [{node_id(), ipv4(), udp_port()}]} | {error, term()}.
 parse_nodes(Bin, Max) when byte_size(Bin) rem 26 =:= 0, byte_size(Bin) div 26 =< Max ->
     {ok, [{Id, {A, B, C, D}, Port}
           || <<Id:20/binary, A, B, C, D, Port:16>> <= Bin]};
@@ -84,11 +91,11 @@ parse_nodes(Bin, _Max) when byte_size(Bin) rem 26 =:= 0 ->
 parse_nodes(Bin, _Max) ->
     {error, {bad_node_info, byte_size(Bin)}}.
 
--spec compact_peer({inet:ip_address(), inet:port_number()}) -> binary().
-compact_peer({{A, B, C, D}, Port}) ->
+-spec compact_peer({ipv4(), udp_port()}) -> binary().
+compact_peer({{A, B, C, D}, Port}) when is_integer(Port), Port >= 0, Port =< 65535 ->
     <<A, B, C, D, Port:16>>.
 
--spec parse_peer(binary()) -> {inet:ip_address(), inet:port_number()}.
+-spec parse_peer(binary()) -> {ipv4(), udp_port()}.
 parse_peer(<<A, B, C, D, Port:16>>) ->
     {{A, B, C, D}, Port}.
 

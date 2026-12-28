@@ -42,7 +42,11 @@ insert(#{buckets := Buckets} = T, {Id, Addr, Port}, Now) when byte_size(Id) =:= 
         {true, _} ->
             {ok, T};
         {false, {ok, _Old}} ->
-            {ok, touch(T, Id, Now)};
+            %% the endpoint observed on the wire wins: a peer that moved
+            %% to another port must not keep a stale address
+            Index = bucket_index(T, Id),
+            Bucket = [E || {I, _, _, _} = E <- maps:get(Index, Buckets, []), I =/= Id],
+            {ok, T#{buckets := maps:put(Index, Bucket ++ [{Id, Addr, Port, Now}], Buckets)}};
         {false, error} ->
             Index = bucket_index(T, Id),
             Bucket = maps:get(Index, Buckets, []),

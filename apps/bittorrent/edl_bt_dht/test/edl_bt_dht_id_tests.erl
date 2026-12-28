@@ -33,11 +33,16 @@ generate_test() ->
     ?assert(edl_bt_dht_id:valid(Id, {124, 31, 75, 21})),
     ?assertError(function_clause, edl_bt_dht_id:generate({124, 31, 75, 21}, 256, Middle)),
     ?assertError(function_clause, edl_bt_dht_id:generate({124, 31, 75, 21}, 1, <<16#AA:15/unit:8>>)),
-    %% IPv6: the high 64 bits are masked and hashed as 8 bytes
+    %% IPv6: the four leading 16-bit groups form the hashed 64 bits (the
+    %% BEP-42 mask keeps group boundaries: 0x0103 070f 1f3f 7fff)
+
     V6 = {16#2001, 16#0db8, 0, 0, 0, 0, 0, 1},
     Id6 = edl_bt_dht_id:generate(V6, 7, Middle),
     ?assert(edl_bt_dht_id:valid(Id6, V6)),
-    ?assertNot(edl_bt_dht_id:valid(Id6, {16#2001, 16#0db8, 0, 0, 0, 0, 0, 2})),
+    %% the IPv6 constraint binds to the leading 64 bits: another low half
+    %% still verifies, another prefix does not
+    ?assert(edl_bt_dht_id:valid(Id6, {16#2001, 16#0db8, 0, 0, 0, 0, 0, 2})),
+    ?assertNot(edl_bt_dht_id:valid(Id6, {16#2001, 16#0db9, 0, 0, 0, 0, 0, 1})),
     ok.
 
 local_test() ->

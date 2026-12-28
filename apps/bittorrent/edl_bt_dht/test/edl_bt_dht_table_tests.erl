@@ -40,6 +40,9 @@ insert_test() ->
     %% a different bucket takes more nodes
     {ok, T2} = edl_bt_dht_table:insert(Same2, {<<16#4000:16, 1:144>>, {127, 0, 1, 1}, 1}, 100),
     ?assertEqual(?K + 1, edl_bt_dht_table:size(T2)),
+    %% a known node that moved to another port is stored with the new endpoint
+    {ok, Moved} = edl_bt_dht_table:insert(Full, {id(1), {127, 0, 0, 1}, 7777}, 500),
+    ?assertEqual({id(1), {127, 0, 0, 1}, 7777, 500}, lists:keyfind(id(1), 1, [E || B <- maps:values(maps:get(buckets, Moved)), E <- B])),
     %% removing the oldest frees the slot for the ninth
     T3 = edl_bt_dht_table:remove(T2, id(1)),
     ?assertEqual(?K, edl_bt_dht_table:size(T3)),

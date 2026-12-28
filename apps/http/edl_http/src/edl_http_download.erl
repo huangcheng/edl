@@ -144,14 +144,15 @@ handle_info({probe_result, Token, Result}, #state{prober = {Ref, Token}} = S) ->
     {noreply, handle_probe_result(Result, S#state{prober = undefined})};
 handle_info({probe_result, _StaleToken, _Result}, S) ->
     {noreply, S};
-handle_info({seg_done, Index, Bytes}, #state{done = Done, downloaded = D} = S) ->
-    Done2 = maps:put(Index, true, Done),
-    S1 = S#state{done = Done2, downloaded = D + Bytes},
-    S2 = case maps:size(Done2) =:= length(S1#state.segments) of
-        true -> complete(S1);
-        false -> persist(S1)
-    end,
-    {noreply, publish(S2)};
+handle_info({seg_done, Worker, Index, Bytes}, #state{workers = Workers} = S) ->
+    %% a completion from a worker we already stopped (pause, restart) must
+    %% not mark the segment done or count its bytes twice
+    case maps:is_key(Worker, Workers) of
+        false ->
+            {noreply, S};
+        true ->
+            seg_done(Index, Bytes, S#state{workers = maps:remove(Worker, Workers)})
+    end;
 handle_info({seg_error, Worker, _Index, _Reason}, #state{workers = Workers} = S) ->
     %% a report from a worker that is no longer ours (stopped by pause,
     %% fail or a fast pause-resume) is stale whatever it says; it must not
@@ -160,14 +161,19 @@ handle_info({seg_error, Worker, _Index, _Reason}, #state{workers = Workers} = S)
         true -> {noreply, publish(fail(S#state{workers = maps:remove(Worker, Workers)}, seg_error_reason(_Reason)))};
         false -> {noreply, S}
     end;
-handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
-    Downloaded = Offset + Bytes,
-    S1 = S#state{downloaded = Downloaded},
-    S2 = case Size =:= 0 orelse Downloaded >= Size of
-        true -> complete(S1);
-        false -> persist(S1)
-    end,
-    {noreply, publish(S2)};
+handle_info({single_done, Worker, Bytes, Offset}, #state{workers = Workers, size = Size} = S) ->
+    case maps:is_key(Worker, Workers) of
+        false ->
+            {noreply, S};
+        true ->
+            Downloaded = Offset + Bytes,
+            S1 = S#state{downloaded = Downloaded, workers = maps:remove(Worker, Workers)},
+            S2 = case Size =:= 0 orelse Downloaded >= Size of
+                     true -> complete(S1);
+                     false -> persist(S1)
+                 end,
+            {noreply, publish(S2)}
+    end;
 handle_info({single_error, Worker, _Reason}, #state{workers = Workers} = S) ->
     case maps:is_key(Worker, Workers) of
         true -> {noreply, publish(fail(S#state{workers = maps:remove(Worker, Workers)}, seg_error_reason(_Reason)))};
@@ -195,6 +201,16 @@ handle_info({'DOWN', _Ref, process, Pid, Reason}, #state{workers = Workers, stat
     end;
 handle_info(_Other, S) ->
     {noreply, S}.
+
+seg_done(Index, Bytes, S) ->
+    #state{done = Done, downloaded = D} = S,
+    Done2 = maps:put(Index, true, Done),
+    S1 = S#state{done = Done2, downloaded = D + Bytes},
+    S2 = case maps:size(Done2) =:= length(S1#state.segments) of
+             true -> complete(S1);
+             false -> persist(S1)
+         end,
+    {noreply, publish(S2)}.
 
 %%-----------------------------------------------------------------------------
 %% Probe / planning
@@ -336,7 +352,7 @@ spawn_segment(#state{url = Url, file = File, validator = Validator,
     {Worker, _MonitorRef} = erlang:spawn_monitor(fun() ->
         Result = stream_to_file(Url, Headers, File, Start, End - Start, error, Parent),
         case Result of
-            {ok, _Bytes} -> Parent ! {seg_done, Index, End - Start};
+            {ok, _Bytes} -> Parent ! {seg_done, self(), Index, End - Start};
             {error, Reason} -> Parent ! {seg_error, self(), Index, Reason}
         end
     end),
@@ -359,7 +375,7 @@ spawn_single(#state{url = Url, file = File, validator = Validator,
         %% range: the whole body is written from zero instead
         Result = stream_to_file(Url, Headers, File, Offset, Expected, restart, Parent),
         case Result of
-            {ok, Bytes} -> Parent ! {single_done, Bytes, Offset};
+            {ok, Bytes} -> Parent ! {single_done, self(), Bytes, Offset};
             {error, Reason} -> Parent ! {single_error, self(), Reason}
         end
     end),

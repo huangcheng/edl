@@ -413,12 +413,10 @@ accept_metadata(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
                  false -> 0
              end,
     case Piece >= Pieces of
-        true when Pieces =:= 0, TotalSize =< 0 ->
-            %% unsolicited junk: ignored
-            S;
         true ->
-            %% in-range for us, but the peer sent junk: exclude the peer
-            %% for this piece so it is not picked again
+            %% data we asked for whose size or piece index is junk: the
+            %% data is ignored and the peer excluded for this piece, so a
+            %% junk-sending peer cannot stall the fetch by being re-picked
             refuse(Pid, Piece, S);
         false when is_integer(Known), Known =/= TotalSize ->
             %% a peer we asked disagrees with the announced size: the

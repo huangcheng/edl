@@ -55,9 +55,9 @@ entry(I, N, Acc) ->
 hash_input({A, B, C, D}, Rand) ->
     Ip = (A bsl 24) bor (B bsl 16) bor (C bsl 8) bor D,
     {(Ip band ?V4_MASK) bor ((Rand band 7) bsl 29), 32};
-hash_input({A, B, C, D, E, F, G, H}, Rand) ->
-    %% the high 64 bits of the address, big-endian
-    Ip = lists:foldl(fun(X, Acc) -> (Acc bsl 8) bor X end, 0, [A, B, C, D, E, F, G, H]),
+hash_input({A, B, C, D, _E, _F, _G, _H}, Rand) ->
+    %% the high 64 bits of the address: four 16-bit groups, big-endian
+    Ip = (A bsl 48) bor (B bsl 32) bor (C bsl 16) bor D,
     {(Ip band ?V6_MASK) bor ((Rand band 7) bsl 61), 64}.
 
 %% The first 21 bits (as a 24-bit value with the low 3 bits clear) that
