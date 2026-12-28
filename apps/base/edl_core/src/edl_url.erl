@@ -1,7 +1,7 @@
 %% Pure URL helpers shared by the engine and the protocol handlers.
 -module(edl_url).
 
--export([canonical/1, scheme/1]).
+-export([canonical/1, redact/1, scheme/1]).
 
 %% Default ports per scheme; a canonical URL omits them.
 -define(DEFAULT_PORTS, #{<<"http">> => 80, <<"https">> => 443, <<"ftp">> => 21}).
@@ -45,3 +45,33 @@ canonical(Url) when is_binary(Url) ->
     end;
 canonical(_) ->
     error.
+
+%% The URL without its userinfo (credentials never reach status
+%% snapshots or state files). Fails closed: a URL uri_string cannot parse
+%% loses everything between "://" and the first "@" rather than risking a
+%% credential in the output.
+-spec redact(binary()) -> binary().
+redact(Url) when is_binary(Url) ->
+    try uri_string:parse(Url) of
+        #{userinfo := _} = Parsed ->
+            unicode:characters_to_binary(uri_string:recompose(maps:remove(userinfo, Parsed)));
+        #{} ->
+            Url;
+        _ ->
+            strip_userinfo(Url)
+    catch
+        _:_ -> strip_userinfo(Url)
+    end;
+redact(Url) ->
+    Url.
+
+strip_userinfo(Url) ->
+    case binary:split(Url, <<"://">>) of
+        [Scheme, Rest] ->
+            case binary:split(Rest, <<"@">>) of
+                [_Credentials, HostAndPath] -> <<Scheme/binary, "://", HostAndPath/binary>>;
+                _ -> Url
+            end;
+        _ ->
+            Url
+    end.

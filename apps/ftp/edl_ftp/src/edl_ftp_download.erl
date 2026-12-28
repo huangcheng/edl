@@ -43,6 +43,7 @@ init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
             File = filename:join(Dir, Name),
             Down = maps:get(max_download_rate, Config, 0),
             S = #state{id = Id, url = Url, dir = Dir, file = File,
+                       limits = #{down => Down},
                        down_limiter = edl_rate_limit:new(Down * 1024)},
             self() ! start,
             {ok, publish(S#state{status = downloading})};
@@ -109,9 +110,9 @@ handle_info(start, #state{status = downloading} = S) ->
     {noreply, start_worker(S)};
 handle_info(start, S) ->
     {noreply, S};
-handle_info({ftp_size, Size}, #state{size = 0} = S) ->
+handle_info({ftp_size, Size}, #state{status = downloading} = S) ->
     %% announced before the first byte so total_size/progress are right
-    %% from the start of the transfer
+    %% from the start; a new worker's SIZE wins (the file may have changed)
     {noreply, publish(S#state{size = Size})};
 handle_info({ftp_size, _Size}, S) ->
     {noreply, S};
@@ -120,14 +121,17 @@ handle_info({ftp_progress, Bytes}, S) ->
 handle_info({ftp_done, Bytes}, #state{size = Size} = S) ->
     %% a transfer shorter than the announced SIZE is not a completion: the
     %% server may have closed the data connection early and still said 226
-    case Size =:= 0 orelse Bytes >= Size of
+    case Size =< 0 orelse Bytes >= Size of
         true ->
-            S1 = S#state{downloaded = Bytes, size = case Size of 0 -> Bytes; _ -> Size end},
+            S1 = S#state{downloaded = Bytes, size = case Size of N when N =< 0 -> Bytes; _ -> Size end},
             {noreply, publish(S1#state{status = completed, worker = undefined})};
         false ->
             Reason = {short_transfer, {Bytes, Size}},
             logger:warning("edl[~s] FTP transfer ended early: ~0p", [S#state.id, Reason]),
-            {noreply, publish(S#state{status = error, error = Reason, worker = undefined})}
+            %% the snapshot reflects the bytes actually on disk (resume
+            %% restarts from them)
+            {noreply, publish(S#state{downloaded = Bytes, status = error, error = Reason,
+                                      worker = undefined})}
     end;
 handle_info({ftp_error, Reason}, #state{id = Id} = S) ->
     logger:warning("edl[~s] FTP error: ~0p", [Id, Reason]),
@@ -278,7 +282,12 @@ cmd_size(Sock, Remote) ->
         {ok, 213, Line} ->
             case binary:split(Line, <<" ">>) of
                 [_, SizeBin | _] ->
-                    try {ok, binary_to_integer(string:trim(SizeBin))} catch _:_ -> error end;
+                    try binary_to_integer(string:trim(SizeBin)) of
+                        %% a negative or absurd SIZE would defeat the
+                        %% short-transfer check; treat it as unknown
+                        N when N >= 0, N =< (1 bsl 53) -> {ok, N};
+                        _ -> error
+                    catch _:_ -> error end;
                 _ ->
                     error
             end;
@@ -457,18 +466,6 @@ filename_from_url(Url) ->
         {error, invalid_name} -> <<"download">>
     end.
 
-%% Credentials in the URL never leave this process: snapshots carry the
-%% URL with its userinfo removed.
-redact_url(Url) ->
-    try uri_string:parse(Url) of
-        #{userinfo := _} = Parsed ->
-            unicode:characters_to_binary(uri_string:recompose(Parsed#{userinfo := <<>>}));
-        _ ->
-            Url
-    catch
-        _:_ -> Url
-    end.
-
 %% Publish the snapshot; every status transition also reaches the event bus.
 publish(#state{status = Status, last_status = Last} = S) ->
     case Last =:= undefined orelse Status =:= Last of
@@ -512,7 +509,7 @@ status_map(#state{id = Id, url = Url, file = File, dir = Dir, status = Status,
         downloaded => D,
         total_size => Size,
         left => erlang:max(0, Size - D),
-        url => redact_url(Url),
+        url => edl_url:redact(Url),
         download_limit => maps:get(down, Limits),
         error => Error
     }.

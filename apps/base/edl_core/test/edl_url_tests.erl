@@ -31,3 +31,11 @@ canonical_keeps_non_default_port_userinfo_and_path_test() ->
     ?assertEqual({ok, <<"ftp://user:pw@h/P?a=b">>}, {ok, B}),
     ?assertEqual(error, edl_url:canonical(<<"http://">>)),
     ?assertEqual(error, edl_url:canonical(<<"/relative">>)).
+
+redact_test() ->
+    ?assertEqual(<<"ftp://h/f">>, edl_url:redact(<<"ftp://user:secret@h/f">>)),
+    ?assertEqual(<<"http://h:8080/f?q=1">>, edl_url:redact(<<"http://u:p@h:8080/f?q=1">>)),
+    ?assertEqual(<<"http://h/f">>, edl_url:redact(<<"http://h/f">>)),
+    %% unparseable URLs still lose their credentials
+    ?assertEqual(<<"ftp://h/f a">>, edl_url:redact(<<"ftp://u:s c@h/f a">>)),
+    ?assertEqual(<<"notaurl">>, edl_url:redact(<<"notaurl">>)).

@@ -94,6 +94,7 @@ truncated_transfer_resumes(Dir) ->
         Failed = wait_state(P, error, 300),
         %% 226 was answered, but 40000 of 100000 bytes is not a completion
         ?assertEqual({short_transfer, {40000, 100000}}, maps:get(error, Failed)),
+        ?assertEqual(40000, maps:get(downloaded, Failed)),
         {ok, #file_info{size = 40000}} = file:read_file_info(filename:join(Dir, <<"short.bin">>)),
         gen_server:stop(P)
     after

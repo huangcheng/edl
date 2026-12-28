@@ -46,11 +46,16 @@ jobs:
       - name: EUnit per app
         run: |
           set -e
-          for app in edl_core edl_engine edl_api edl_daemon edl_bt_core edl_bt edl_bt_dht edl_http edl_ftp edl_ed2k; do
+          for dir in apps/*/*; do
+            app="${dir##*/}"
             echo "== $app"
-            out="$(rebar3 eunit --app="$app" 2>&1)"
+            if ! out="$(rebar3 eunit --app="$app" 2>&1)"; then
+              echo "$out" | tail -n 60
+              exit 1
+            fi
             echo "$out" | tail -n 3
-            if echo "$out" | grep -q "There were no tests to run" && [ "$app" != "edl_daemon" ] && [ "$app" != "edl_bt_dht" ]; then
+            # an app that ships a test directory must have its tests discovered
+            if [ -d "$dir/test" ] && echo "$out" | grep -q "There were no tests to run"; then
               echo "::error::no tests discovered for $app"
               exit 1
             fi
