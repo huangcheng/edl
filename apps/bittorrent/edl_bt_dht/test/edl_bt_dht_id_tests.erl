@@ -39,6 +39,12 @@ generate_test() ->
     V6 = {16#2001, 16#0db8, 0, 0, 0, 0, 0, 1},
     Id6 = edl_bt_dht_id:generate(V6, 7, Middle),
     ?assert(edl_bt_dht_id:valid(Id6, V6)),
+    %% the hashed value is the masked high 64 bits, big-endian, with the
+    %% random bits on top: 0xE001050800000000 has CRC32C 0x5F88F172
+    %% (computed with an independent implementation), so the prefix is
+    %% pinned rather than only checked for self-consistency
+    ?assertEqual(16#5F88F0, edl_bt_dht_id:hash_prefix(V6, 7)),
+    ?assertEqual(16#5FBFB8, edl_bt_dht_id:hash_prefix({124, 31, 75, 21}, 1)),
     %% the IPv6 constraint binds to the leading 64 bits: another low half
     %% still verifies, another prefix does not
     ?assert(edl_bt_dht_id:valid(Id6, {16#2001, 16#0db8, 0, 0, 0, 0, 0, 2})),

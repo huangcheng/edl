@@ -26,15 +26,18 @@
         {ping, node_id()} |
         {find_node, node_id(), [{node_id(), ipv4(), udp_port()}]} |
         {get_peers, node_id(), Token :: binary(),
-         {peers, [{ipv4(), udp_port()}]} | {nodes, [{node_id(), ipv4(), udp_port()}]}}.
+         [{ipv4(), udp_port()}], [{node_id(), ipv4(), udp_port()}]}.
 -type message() :: {query, tid(), query()} | {response, tid(), response()} | {error, tid(), integer(), binary()}.
 
 -define(MAX_MESSAGE, 1400).   %% UDP datagrams above the typical MTU are dropped
--define(MAX_NODES, 51).       %% 51 x 26 bytes plus dictionary overhead fit one datagram
+%% 50 x 26 bytes of node info plus the largest fixed overhead (a get_peers
+%% response: 20-byte id, 8-byte token, 20-byte tid, keys) stays under
+%% MAX_MESSAGE; 51 would encode to 1401 bytes for that shape.
+-define(MAX_NODES, 50).
+-define(MAX_TOKEN, 64).
 
 -spec max_nodes() -> pos_integer().
 max_nodes() -> ?MAX_NODES.
--define(MAX_TOKEN, 64).
 
 %%-----------------------------------------------------------------------------
 %% Encoding
@@ -70,17 +73,29 @@ encode_response({ping, Id}) ->
     #{<<"id">> => Id};
 encode_response({find_node, Id, Nodes}) ->
     #{<<"id">> => Id, <<"nodes">> => compact_nodes(Nodes)};
-encode_response({get_peers, Id, Token, {peers, Peers}}) ->
-    #{<<"id">> => Id, <<"token">> => Token, <<"values">> => [compact_peer(P) || P <- Peers]};
-encode_response({get_peers, Id, Token, {nodes, Nodes}}) ->
-    #{<<"id">> => Id, <<"token">> => Token, <<"nodes">> => compact_nodes(Nodes)}.
+%% A get_peers response carries `values` when peers are known and `nodes`
+%% when closer nodes are known; a node with peers may still return both.
+encode_response({get_peers, Id, Token, Peers, Nodes}) ->
+    R = #{<<"id">> => Id, <<"token">> => Token},
+    R2 = case Peers of
+             [] -> R;
+             _ -> R#{<<"values">> => [compact_peer(P) || P <- Peers]}
+         end,
+    case Nodes of
+        [] -> R2;
+        _ -> R2#{<<"nodes">> => compact_nodes(Nodes)}
+    end.
 
 %% Compact node info: 20-byte id, 4-byte IPv4, 2-byte port (BEP-5).
 %% Compact encodings carry IPv4 only (BEP-5); IPv6 nodes use the separate
-%% `nodes6` field, which this codec does not emit.
+%% `nodes6` field, which this codec does not emit. A malformed entry is a
+%% caller bug and raises (a bitstring comprehension would skip it silently).
 -spec compact_nodes([{node_id(), ipv4(), udp_port()}]) -> binary().
 compact_nodes(Nodes) ->
-    << <<(Id)/binary, (ipv4(A))/binary, (P):16>> || {Id, A, P} <- Nodes >>.
+    iolist_to_binary([node_bin(N) || N <- Nodes]).
+
+node_bin({Id, A, P}) when byte_size(Id) =:= 20, is_integer(P), P >= 0, P =< 65535 ->
+    <<Id/binary, (ipv4(A))/binary, P:16>>.
 
 -spec parse_nodes(binary(), non_neg_integer()) -> {ok, [{node_id(), ipv4(), udp_port()}]} | {error, term()}.
 parse_nodes(Bin, Max) when byte_size(Bin) rem 26 =:= 0, byte_size(Bin) div 26 =< Max ->
@@ -210,24 +225,21 @@ decode_find_node(R, Tid, Id) ->
     end.
 
 decode_get_peers(R, Tid, Id) ->
-    case field(R, <<"token">>, fun token/1) of
-        {ok, Token} ->
-            case maps:find(<<"values">>, R) of
-                {ok, Values} when is_list(Values) ->
-                    case peers(Values, []) of
-                        {ok, Peers} -> {ok, {response, Tid, {get_peers, Id, Token, {peers, Peers}}}};
-                        Err -> Err
-                    end;
-                error ->
-                    case field(R, <<"nodes">>, fun node_list/1) of
-                        {ok, Nodes} -> {ok, {response, Tid, {get_peers, Id, Token, {nodes, Nodes}}}};
-                        Err -> Err
-                    end;
-                _ ->
-                    {error, {bad_values, maps:get(<<"values">>, R)}}
-            end;
-        Err ->
-            Err
+    Peers = case maps:find(<<"values">>, R) of
+                {ok, Values} when is_list(Values) -> peers(Values, []);
+                error -> {ok, []};
+                {ok, Other} -> {error, {bad_values, Other}}
+            end,
+    Nodes = case maps:find(<<"nodes">>, R) of
+                {ok, Bin} when is_binary(Bin) -> node_list(Bin);
+                error -> {ok, []};
+                {ok, BadNodes} -> {error, {bad_nodes, BadNodes}}
+            end,
+    case {field(R, <<"token">>, fun token/1), Peers, Nodes} of
+        {{ok, Token}, {ok, P}, {ok, N}} -> {ok, {response, Tid, {get_peers, Id, Token, P, N}}};
+        {{error, _} = Err, _, _} -> Err;
+        {_, {error, _} = Err, _} -> Err;
+        {_, _, {error, _} = Err} -> Err
     end.
 
 decode_error(Dict, Tid) ->
@@ -259,8 +271,11 @@ node_list(Bin) when is_binary(Bin) ->
 node_list(_) ->
     {error, bad_nodes}.
 
+%% `values` entries are 6 bytes (IPv4) or 18 bytes (IPv6, BEP-5); the
+%% IPv6 form is well-formed but unusable until the stack speaks IPv6.
 peers([], Acc) -> {ok, lists:reverse(Acc)};
 peers([V | Rest], Acc) when byte_size(V) =:= 6 -> peers(Rest, [parse_peer(V) | Acc]);
+peers([V | Rest], Acc) when byte_size(V) =:= 18 -> peers(Rest, Acc);
 peers([V | _], _) -> {error, {bad_peer, V}}.
 
 field(Dict, Key, Fun) ->

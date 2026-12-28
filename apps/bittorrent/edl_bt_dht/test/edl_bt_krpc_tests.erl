@@ -39,17 +39,28 @@ get_peers_test() ->
     ?assertEqual({ok, {query, <<"aa">>, {get_peers, ?ID1, ?ID2}}}, edl_bt_krpc:decode(Q)),
     %% values: 6-byte compact peers
     Peers = [{{127, 0, 0, 1}, 6881}, {{192, 168, 1, 2}, 12345}],
-    R = edl_bt_krpc:encode({response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, {peers, Peers}}}),
-    ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, {peers, Peers}}}}, edl_bt_krpc:decode(R)),
+    R = edl_bt_krpc:encode({response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, Peers, []}}),
+    ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, Peers, []}}}, edl_bt_krpc:decode(R)),
     %% the BEP's example response (token + one value)
     Beep = <<"d1:rd2:id20:abcdefghij01234567895:token8:aoeusnth6:valuesl6:",
              127, 0, 0, 1, 6881:16, "ee1:t2:aa1:y1:re">>,
-    ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, {peers, [{{127, 0, 0, 1}, 6881}]}}}},
+    ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, [{{127, 0, 0, 1}, 6881}], []}}},
                  edl_bt_krpc:decode(Beep)),
     %% nodes instead of values (no peers known)
-    R2 = edl_bt_krpc:encode({response, <<"aa">>, {get_peers, ?ID1, ?TOKEN,
-                                                {nodes, [{?ID2, {127, 0, 0, 1}, 6881}]}}}),
-    ?assertMatch({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, {nodes, _}}}}, edl_bt_krpc:decode(R2)),
+    Nodes = [{?ID2, {127, 0, 0, 1}, 6881}],
+    R2 = edl_bt_krpc:encode({response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, [], Nodes}}),
+    ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, [], Nodes}}}, edl_bt_krpc:decode(R2)),
+    ?assertEqual(nomatch, binary:match(R2, <<"6:values">>)),
+    %% a node with peers may still name closer nodes: both survive the round trip
+    Both = edl_bt_krpc:encode({response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, Peers, Nodes}}),
+    ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, Peers, Nodes}}}, edl_bt_krpc:decode(Both)),
+    ?assertNotEqual(nomatch, binary:match(Both, <<"6:values">>)),
+    ?assertNotEqual(nomatch, binary:match(Both, <<"5:nodes">>)),
+    %% an 18-byte (IPv6) value is well-formed but unusable: skipped, not an error
+    V6 = <<"d1:rd2:id20:abcdefghij01234567895:token8:aoeusnth6:valuesl18:", 0:128, 6881:16,
+           "6:", 127, 0, 0, 1, 6881:16, "ee1:t2:aa1:y1:re">>,
+    ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, [{{127, 0, 0, 1}, 6881}], []}}},
+                 edl_bt_krpc:decode(V6)),
     ok.
 
 announce_peer_test() ->
@@ -87,9 +98,28 @@ malformed_test() ->
               <<"d1:eli201e1:t2:aa1:y1:ee">>,                               %% error without message
               binary:copy(<<"d">>, 1500)]],                                 %% oversize
     %% a nodes list longer than one datagram can hold
-    ?assertMatch({error, {too_many_nodes, 52}},
-                 edl_bt_krpc:parse_nodes(binary:copy(<<0>>, 26 * 52), edl_bt_krpc:max_nodes())),
+    ?assertMatch({error, {too_many_nodes, 51}},
+                 edl_bt_krpc:parse_nodes(binary:copy(<<0>>, 26 * 51), edl_bt_krpc:max_nodes())),
     ?assertMatch({error, {bad_node_info, 25}}, edl_bt_krpc:parse_nodes(<<0:25/unit:8>>, 64)),
     ?assertEqual(0, edl_bt_krpc:distance(?ID1, ?ID1)),
     ?assertEqual(16#7F, edl_bt_krpc:distance(<<0:160>>, <<127:160>>)),
+    ok.
+
+%% The largest response this codec emits must stay below MAX_MESSAGE or
+%% its own decoder (and every peer's) would drop it: max_nodes() entries,
+%% an 8-byte token and a 20-byte transaction id.
+max_response_size_test() ->
+    Nodes = [{<<N:160>>, {10, 0, 0, N rem 256}, 6881} || N <- lists:seq(1, edl_bt_krpc:max_nodes())],
+    Max = edl_bt_krpc:encode({response, binary:copy(<<"t">>, 20),
+                              {get_peers, ?ID1, binary:copy(<<"s">>, 8), [], Nodes}}),
+    ?assert(byte_size(Max) =< 1400),
+    ?assertMatch({ok, {response, _, {get_peers, _, _, [], _}}}, edl_bt_krpc:decode(Max)),
+    OneMore = [{<<0:160>>, {10, 0, 0, 0}, 6881} | Nodes],
+    TooBig = edl_bt_krpc:encode({response, binary:copy(<<"t">>, 20),
+                                 {get_peers, ?ID1, binary:copy(<<"s">>, 8), [], OneMore}}),
+    ?assert(byte_size(TooBig) > 1400),
+    ?assertMatch({error, {message_too_large, _}}, edl_bt_krpc:decode(TooBig)),
+    %% compact_nodes rejects a malformed entry instead of encoding nothing
+    ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 6881, 0}])),
+    ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 70000}])),
     ok.
