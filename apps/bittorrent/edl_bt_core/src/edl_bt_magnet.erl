@@ -1,7 +1,7 @@
-%% Magnet URI parsing (v1 info_hash only; v2/btmh xt is rejected).
-%% Metadata exchange (BEP-9) is a later milestone: the codec is complete
-%% and tested, but nothing wires it into the engine yet, and the API
-%% rejects magnet links until then.
+%% Magnet URI parsing (v1 info_hash only; v2/btmh xt is rejected): xt
+%% info hash, dn name, repeated tr trackers and x.pe explicit peer
+%% addresses. The metadata itself arrives over BEP-9 once peers are
+%% connected.
 -module(edl_bt_magnet).
 
 -export([parse/1]).
@@ -15,7 +15,9 @@ parse(<<"magnet:?", Query/binary>>) ->
             {ok, #{
                 info_hash => InfoHash,
                 name => first(<<"dn">>, KVs),
-                trackers => [V || {<<"tr">>, V} <- KVs]
+                trackers => [V || {<<"tr">>, V} <- KVs],
+                %% x.pe addresses that do not parse are skipped, not fatal
+                peers => [P || {ok, P} <- [peer(V) || {<<"x.pe">>, V} <- KVs]]
             }};
         {error, _Reason} = Err ->
             Err
@@ -27,6 +29,20 @@ kv(Pair) ->
     case binary:split(Pair, <<"=">>) of
         [K, V] -> {percent_decode(K), percent_decode(V)};
         [K] -> {percent_decode(K), <<>>}
+    end.
+
+%% "host:port" or "[ipv6]:port" (BEP-9 magnet peer addresses)
+peer(Spec) ->
+    case uri_string:parse(<<"//", Spec/binary>>) of
+        #{host := Host, port := Port} when is_integer(Port), Port > 0, Port =< 65535 ->
+            Host1 = binary:replace(Host, <<"[">>, <<>>, [global]),
+            Host2 = binary:replace(Host1, <<"]">>, <<>>, [global]),
+            case inet:parse_address(binary_to_list(Host2)) of
+                {ok, Addr} -> {ok, {Addr, Port}};
+                _ -> error
+            end;
+        _ ->
+            error
     end.
 
 first(Key, KVs) ->

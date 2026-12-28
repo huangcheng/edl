@@ -25,11 +25,25 @@ handshake_golden_test() ->
 
 metadata_test() ->
     Req = edl_bt_ext:encode_metadata_request(3),
-    {ok, 0, 3, <<>>} = edl_bt_ext:decode_metadata(Req),
+    {ok, 0, 3, undefined, <<>>} = edl_bt_ext:decode_metadata(Req),
     Data = edl_bt_ext:encode_metadata_data(3, 100, <<"abc">>),
-    {ok, 1, 3, <<"abc">>} = edl_bt_ext:decode_metadata(Data),
+    {ok, 1, 3, 100, <<"abc">>} = edl_bt_ext:decode_metadata(Data),
     Reject = edl_bt_ext:encode_metadata_reject(4),
-    {ok, 2, 4, <<>>} = edl_bt_ext:decode_metadata(Reject),
+    {ok, 2, 4, undefined, <<>>} = edl_bt_ext:decode_metadata(Reject),
+    ok.
+
+%% BEP-9: 16 KiB pieces of the raw info dict, the last one shorter; the
+%% whole metadata is capped at 4 MiB.
+metadata_piece_math_test() ->
+    ?assertEqual(1, edl_bt_ext:metadata_pieces(1)),
+    ?assertEqual(1, edl_bt_ext:metadata_pieces(16384)),
+    ?assertEqual(2, edl_bt_ext:metadata_pieces(16385)),
+    ?assertEqual(3, edl_bt_ext:metadata_pieces(40000)),
+    ?assertEqual({0, 16384}, edl_bt_ext:metadata_piece(40000, 0)),
+    ?assertEqual({16384, 16384}, edl_bt_ext:metadata_piece(40000, 1)),
+    ?assertEqual({32768, 7232}, edl_bt_ext:metadata_piece(40000, 2)),
+    ?assertError(function_clause, edl_bt_ext:metadata_piece(40000, 3)),
+    ?assertError(function_clause, edl_bt_ext:metadata_pieces((4 bsl 20) + 1)),
     ok.
 
 pex_test() ->

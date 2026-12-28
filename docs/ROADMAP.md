@@ -497,18 +497,21 @@ M8 lands).
 
 ### Acceptance
 
-- [ ] Golden vectors: extended handshake, ut_metadata request/data/reject,
-      PEX messages, KRPC ping/find_node/get_peers/announce_peer, compact
-      node info.
+- [x] Golden vectors: extended handshake, ut_metadata request/data/reject
+      (`edl_bt_ext_tests`); metadata piece math. [ ] PEX messages, KRPC
+      ping/find_node/get_peers/announce_peer, compact node info.
 - [ ] Loopback DHT cluster (3 nodes): bootstrap, get_peers finds the
       announcing peer, announce_peer token enforced, table split/closest.
-- [ ] In-test peer serving metadata: magnet → verified metadata →
-      download completes; hash mismatch rejected; cache reused after
-      restart.
+- [x] In-test peer serving metadata: magnet → verified metadata →
+      download completes; cache reused after remove + re-add
+      (`edl_engine_tests:magnet_test_`, API `review_followups/1`).
+      [ ] Hash-mismatch rejection test (peers that serve wrong metadata).
 - [ ] PEX added/dropped exchange; private torrent sends no PEX and makes
       no DHT queries.
 - [ ] Trackerless magnet download through loopback DHT + test peer.
-- [ ] Magnet add via API; state transitions visible over SSE.
+- [x] Magnet add via API (`{"magnet": ...}` or `"url": "magnet:..."`),
+      `metadata` state with metadata progress fields. [ ] SSE transition
+      assertions for metadata → checking → downloading.
 
 ---
 

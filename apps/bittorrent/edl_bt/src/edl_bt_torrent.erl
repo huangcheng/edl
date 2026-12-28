@@ -33,6 +33,9 @@
 -define(OPTIMISTIC_INTERVAL, 30000).
 -define(ENDGAME_BLOCKS, 32).
 -define(MAX_BAD_PIECES, 3).     %% corrupt pieces tolerated per peer before it is dropped
+-define(UT_METADATA, 1).         %% our extension id for ut_metadata (BEP-9)
+-define(METADATA_OUTSTANDING, 4). %% metadata pieces requested per peer at once
+-define(METADATA_TIMEOUT, 10000). %% ms before an unanswered metadata request is retried elsewhere
 
 -record(state, {
     id :: binary(),
@@ -71,6 +74,15 @@
     contributors = #{} :: #{non_neg_integer() => #{non_neg_integer() => pid()}},
     %% Index => {Failures, LastFailureMs}: pieces that failed verification
     failed = #{} :: #{non_neg_integer() => {pos_integer(), integer()}},
+    %% magnet-only downloads (BEP-9): metainfo/hashes/piece_count/storage
+    %% are undefined until every metadata piece arrived and verified
+    state_dir :: binary(),
+    metadata = undefined ::
+        undefined | #{size => non_neg_integer() | undefined,
+                      pieces => #{non_neg_integer() => binary()},
+                      requested => #{non_neg_integer() => {pid(), integer()}},
+                      refused => #{non_neg_integer() => [pid()]},
+                      trackers => [binary()]},
     %% Pid => #{addr, ref, choking, interested, bitfield,
     %%           am_choking, am_interested, down, up, last_down, last_up, bad}
     peers = #{} :: #{pid() => map()},
@@ -79,7 +91,7 @@
     down_limiter :: term(),
     up_limiter :: term(),
     tried = #{} :: #{term() => integer()},
-    status = checking :: checking | downloading | seeding | paused | error,
+    status = checking :: metadata | checking | downloading | seeding | paused | error,
     seed_peers = [] :: [{term(), inet:port_number()}],
     sweep_timer :: reference() | undefined,
     choke_timer :: reference() | undefined,
@@ -89,9 +101,11 @@
     serve_refs = #{} :: #{reference() => pid()}
 }).
 
-start_link(#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
-             announce := Announce, seed_peers := SeedPeers, config := Config}) ->
-    gen_server:start_link(?MODULE, [Id, MI, Dir, PeerId, Announce, SeedPeers, Config], []).
+%% Spec: #{id, metainfo => map() | undefined (magnet-only, see below),
+%%         dir, peer_id, announce => boolean(), seed_peers, config} and, for
+%% a magnet-only download, `info_hash` and `trackers` instead of metainfo.
+start_link(Spec) ->
+    gen_server:start_link(?MODULE, [Spec], []).
 
 peer_spec(Pid) ->
     gen_server:call(Pid, peer_spec, 5000).
@@ -100,28 +114,78 @@ peer_spec(Pid) ->
 %% init
 %%-----------------------------------------------------------------------------
 
-init([Id, MI, Dir, PeerId, AnnounceEnabled, SeedPeers, Config]) ->
+init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
+         announce := Announce, seed_peers := SeedPeers, config := Config} = Spec]) ->
     process_flag(trap_exit, true),
+    StateDir = maps:get(state_dir, Config, <<"./state">>),
+    Base = #state{
+        id = Id,
+        dir = Dir,
+        peer_id = PeerId,
+        config = Config,
+        state_dir = StateDir,
+        announce_enabled = Announce,
+        announce_key = rand:uniform(16#7FFFFFFF),
+        seed_peers = SeedPeers,
+        metainfo = MI
+    },
+    SweepTimer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep),
+    ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
+    case MI of
+        #{} ->
+            init_from_metainfo(MI, Base, SweepTimer, ChokeTimer);
+        undefined ->
+            %% magnet-only download (BEP-9): peers supply the metadata
+            #{info_hash := InfoHash, trackers := Trackers} = maps:with([info_hash, trackers], Spec),
+            Metadata = load_metadata(StateDir, Id, InfoHash, Trackers),
+            S = Base#state{
+                info_hash = InfoHash,
+                hashes = #{},
+                piece_count = 0,
+                left = 16#7FFFFFFF,
+                announce_urls = Trackers,
+                metadata = Metadata,
+                status = metadata
+            },
+            _ = publish_status(S),
+            {ok, start_metadata(S#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer})}
+    end.
+
+%% Peers connected before the metadata arrived had their bitfields and
+%% haves parked; apply them now that the piece count is known.
+apply_pending_bitfields(#state{piece_count = Count} = S) ->
+    maps:map(fun(_Pid, Peer) ->
+                     Have = case maps:get(pending_bitfield, Peer, undefined) of
+                                undefined -> 0;
+                                all -> (1 bsl Count) - 1;
+                                Bits ->
+                                    case edl_bt_piece:from_bitfield(Bits, Count) of
+                                        {ok, H} -> H;
+                                        {error, _} -> 0
+                                    end
+                            end,
+                     Haves = maps:get(pending_haves, Peer, []),
+                     Have2 = lists:foldl(fun(I, Acc) when I < Count -> edl_bt_piece:set(Acc, I);
+                                            (_, Acc) -> Acc
+                                        end, Have, Haves),
+                     maps:remove(pending_haves, maps:remove(pending_bitfield, Peer#{bitfield := Have2}))
+             end, S#state.peers).
+
+%% A known metainfo: lay out storage and verify what is on disk.
+init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
     PieceCount = maps:get(piece_count, MI),
     Total = maps:get(total_size, MI),
     Hashes = maps:from_list(
         lists:zip(lists:seq(0, PieceCount - 1), maps:get(hashes, MI))),
-    State0 = #state{
-        id = Id,
+    State0 = Base#state{
         info_hash = maps:get(info_hash, MI),
         metainfo = MI,
-        dir = Dir,
-        peer_id = PeerId,
-        config = Config,
-        announce_enabled = AnnounceEnabled,
         announce_urls = edl_bt_metainfo:announce_urls(MI),
-        announce_key = rand:uniform(16#7FFFFFFF),
         hashes = Hashes,
         piece_count = PieceCount,
-        left = Total,
-        seed_peers = SeedPeers
+        left = Total
     },
-    case edl_bt_storage:new(MI, Dir) of
+    case edl_bt_storage:new(MI, State0#state.dir) of
         {ok, Storage} ->
             %% Creating thousands of files and hashing existing data is disk
             %% work: it runs in a monitored worker so neither this process
@@ -130,15 +194,50 @@ init([Id, MI, Dir, PeerId, AnnounceEnabled, SeedPeers, Config]) ->
                 storage = Storage,
                 status = checking,
                 checking = true,
-                down_limiter = edl_rate_limit:new(maps:get(max_download_rate, Config, 0) * 1024),
-                up_limiter = edl_rate_limit:new(maps:get(max_upload_rate, Config, 0) * 1024)
+                down_limiter = edl_rate_limit:new(maps:get(max_download_rate, State0#state.config, 0) * 1024),
+                up_limiter = edl_rate_limit:new(maps:get(max_upload_rate, State0#state.config, 0) * 1024)
             },
             _ = publish_status(State),
-            SweepTimer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep),
-            ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
             {ok, start_check(State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer})};
         {error, Reason} ->
             {stop, {storage_error, Reason}}
+    end.
+
+%% Cached metadata from a previous run (<state_dir>/<id>.info), accepted
+%% only when it hashes to the info_hash.
+load_metadata(StateDir, Id, InfoHash, Trackers) ->
+    Empty = #{size => undefined, pieces => #{}, requested => #{}, refused => #{}, trackers => Trackers},
+    case file:read_file(filename:join([StateDir, <<Id/binary, ".info">>])) of
+        {ok, Bin} when byte_size(Bin) > 0, byte_size(Bin) =< (4 bsl 20) ->
+            case crypto:hash(sha, Bin) =:= InfoHash of
+                true -> store_metadata(Bin, Empty);
+                false -> Empty
+            end;
+        _ ->
+            Empty
+    end.
+
+store_metadata(Bin, Metadata) ->
+    Size = byte_size(Bin),
+    Pieces = maps:from_list([{N, binary:part(Bin, Off, Len)}
+                             || {N, {Off, Len}} <- metadata_offsets(Size)]),
+    Metadata#{size => Size, pieces => Pieces, requested => #{}, refused => #{}}.
+
+metadata_offsets(Size) ->
+    [{N, edl_bt_ext:metadata_piece(Size, N)} || N <- lists:seq(0, edl_bt_ext:metadata_pieces(Size) - 1)].
+
+%% Enter (or re-enter) the metadata state: announce, connect to seeds and
+%% ask connected peers for pieces; a complete cached metadata goes straight
+%% to the normal check.
+start_metadata(#state{metadata = #{size := Size, pieces := Pieces}} = S) ->
+    Complete = Size =/= undefined andalso maps:size(Pieces) >= edl_bt_ext:metadata_pieces(Size),
+    case Complete of
+        true ->
+            finish_metadata(S);
+        false ->
+            S1 = schedule_initial_announce(S#state{status = metadata}),
+            self() ! connect_seeds,
+            request_metadata(S1)
     end.
 
 %% Spawn the resume hash-check worker and remember its monitor.
@@ -153,6 +252,173 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount}
     end),
     _ = Worker,
     S#state{check_ref = Ref, checking = true, status = checking, error = undefined}.
+
+%% Every metadata piece is here: the assembled bytes must hash to the
+%% info_hash, then the metainfo is built from exactly those bytes and the
+%% download continues like a .torrent add.
+finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := Trackers},
+                       id = Id, info_hash = InfoHash, state_dir = StateDir} = S) ->
+    Raw = iolist_to_binary([maps:get(N, Pieces) || N <- lists:seq(0, edl_bt_ext:metadata_pieces(Size) - 1)]),
+    case byte_size(Raw) =:= Size andalso crypto:hash(sha, Raw) =:= InfoHash of
+        true ->
+            case edl_bt_metainfo:from_info(Raw, Trackers) of
+                {ok, MI} ->
+                    ok = filelib:ensure_dir(filename:join([StateDir, <<Id/binary, ".info">>])),
+                    _ = file:write_file(filename:join([StateDir, <<Id/binary, ".info">>]), Raw),
+                    edl_events:notify(#{<<"type">> => <<"metadata_completed">>,
+                                       <<"id">> => Id,
+                                       <<"info_hash">> => edl_hex:encode(InfoHash)}),
+                    S1 = S#state{announce_urls = lists:usort(edl_bt_metainfo:announce_urls(MI) ++ Trackers),
+                                 status = checking, error = undefined},
+                    {ok, S2} = init_from_metainfo(MI, S1, S#state.sweep_timer, S#state.choke_timer),
+                    S2#state{metadata = undefined, peers = apply_pending_bitfields(S2)};
+                {error, Reason} ->
+                    metadata_failed(S, {invalid_metadata, Reason})
+            end;
+        false ->
+            metadata_failed(S, hash_mismatch)
+    end.
+
+%% Peers disagreed about the metadata: forget what was fetched and start
+%% over; only repeated failures become a reported error.
+metadata_failed(#state{id = Id, metadata = Meta, state_dir = StateDir} = S, Reason) ->
+    Attempts = maps:get(attempts, Meta, 0) + 1,
+    logger:warning("edl[~s] metadata fetch failed (~0p), attempt ~p", [Id, Reason, Attempts]),
+    _ = file:delete(filename:join([StateDir, <<Id/binary, ".info">>])),
+    Fresh = #{size => undefined, pieces => #{}, requested => #{}, refused => #{},
+              trackers => maps:get(trackers, Meta, []), attempts => Attempts},
+    case Attempts >= 5 of
+        true ->
+            notify_state(publish_status(set_error_status(
+                       S#state{metadata = Fresh, error = {metadata, Reason}})));
+        false ->
+            stop_peers(S#state{metadata = Fresh}),
+            start_metadata(S#state{metadata = Fresh, peers = #{}})
+    end.
+
+%% Ask the peers that advertised ut_metadata for the missing pieces, at
+%% most ?METADATA_OUTSTANDING per peer, never a piece the peer refused or
+%% one that was requested elsewhere recently.
+request_metadata(#state{status = metadata, metadata = #{size := Size} = Meta, peers = Peers} = S)
+  when Size =/= undefined ->
+    Now = now_ms(),
+    Holders = [Pid || {Pid, P} <- maps:to_list(Peers), maps:is_key(<<"ut_metadata">>, maps:get(ext, P, #{}))],
+    Missing = [N || N <- lists:seq(0, edl_bt_ext:metadata_pieces(Size) - 1),
+                    not maps:is_key(N, maps:get(pieces, Meta)),
+                    not recently_requested(maps:get(requested, Meta), N, Now)],
+    Assigned = maps:get(requested, Meta),
+    {Assigned2, Sent} =
+        lists:foldl(
+          fun(N, {Acc, Count}) ->
+                  case pick_holder(N, Holders, Acc, Meta, Now) of
+                      {ok, Pid} ->
+                          edl_bt_peer:send(Pid, {extended, maps:get(<<"ut_metadata">>, maps:get(ext, maps:get(Pid, Peers))),
+                                                  edl_bt_ext:encode_metadata_request(N)}),
+                          {maps:put(N, {Pid, Now}, Acc), Count + 1};
+                      none ->
+                          {Acc, Count}
+                  end
+          end, {Assigned, 0}, Missing),
+    _ = Sent,
+    S#state{metadata = Meta#{requested := Assigned2}};
+request_metadata(S) ->
+    S.
+
+recently_requested(Requested, N, Now) ->
+    case maps:find(N, Requested) of
+        {ok, {_Pid, Time}} -> Now - Time < ?METADATA_TIMEOUT;
+        error -> false
+    end.
+
+pick_holder(N, Holders, Assigned, Meta, Now) ->
+    Refused = maps:get(N, maps:get(refused, Meta, #{}), []),
+    Load = fun(Pid) -> length([1 || {_, {P, T}} <- maps:to_list(Assigned), P =:= Pid, Now - T < ?METADATA_TIMEOUT]) end,
+    Candidates = [Pid || Pid <- Holders, not lists:member(Pid, Refused), Load(Pid) < ?METADATA_OUTSTANDING],
+    case Candidates of
+        [] -> none;
+        _ ->
+            {_Load, P} = lists:min(lists:sort([{Load(P), P} || P <- Candidates])),
+            {ok, P}
+    end.
+
+%% BEP-9 messages from a peer whose handshake advertised ut_metadata.
+handle_metadata_msg(Pid, Payload, #state{status = Status} = S) ->
+    case edl_bt_ext:decode_metadata(Payload) of
+        {ok, 0, Piece, _, _} ->
+            serve_metadata(Pid, Piece, S);
+        {ok, 1, Piece, TotalSize, Data} when Status =:= metadata ->
+            accept_metadata(Pid, Piece, TotalSize, Data, S);
+        {ok, 2, Piece, _, _} when Status =:= metadata ->
+            %% rejected: try another peer for that piece
+            #state{metadata = Meta} = S,
+            Refused = maps:update_with(Piece, fun(L) -> lists:usort([Pid | L]) end, [], maps:get(refused, Meta, #{})),
+            request_metadata(S#state{metadata = Meta#{requested => maps:remove(Piece, maps:get(requested, Meta)),
+                                                      refused => Refused}});
+        {ok, _, _, _, _} ->
+            %% data or rejects we never asked for
+            S;
+        {error, Reason} ->
+            logger:info("edl[~s] ignoring malformed metadata message from ~p: ~0p", [S#state.id, Pid, Reason]),
+            S
+    end.
+
+serve_metadata(Pid, Piece, #state{metainfo = MI, peers = Peers, id = Id} = S) ->
+    ExtId = case maps:find(Pid, Peers) of
+                {ok, #{ext := M}} when is_map(M) -> maps:get(<<"ut_metadata">>, M, undefined);
+                _ -> undefined
+            end,
+    Reply = case {ExtId, MI} of
+                {undefined, _} -> none;
+                {_, #{info_raw := Raw}} ->
+                    Size = byte_size(Raw),
+                    case Piece < edl_bt_ext:metadata_pieces(Size) of
+                        true ->
+                            {Off, Len} = edl_bt_ext:metadata_piece(Size, Piece),
+                            {extended, ExtId, edl_bt_ext:encode_metadata_data(Piece, Size, binary:part(Raw, Off, Len))};
+                        false ->
+                            {extended, ExtId, edl_bt_ext:encode_metadata_reject(Piece)}
+                    end;
+                _ ->
+                    {extended, ExtId, edl_bt_ext:encode_metadata_reject(Piece)}
+            end,
+    case Reply of
+        none -> logger:info("edl[~s] metadata request from ~p without an extension handshake ignored", [Id, Pid]);
+        _ -> edl_bt_peer:send(Pid, Reply)
+    end,
+    S.
+
+%% A data piece must have exactly the length its index implies within the
+%% announced total; anything else marks the peer as unreliable for it.
+accept_metadata(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
+    Known = maps:get(size, Meta),
+    SizeOk = (Known =:= undefined orelse Known =:= TotalSize)
+        andalso is_integer(TotalSize) andalso TotalSize > 0 andalso TotalSize =< (4 bsl 20),
+    PieceLen = case SizeOk of
+                   true -> try {ok, element(2, edl_bt_ext:metadata_piece(TotalSize, Piece))}
+                         catch _:_ -> error end;
+                   false -> error
+               end,
+    case PieceLen of
+        {ok, L} when L =:= byte_size(Data) ->
+            Pieces = maps:put(Piece, Data, maps:get(pieces, Meta)),
+            Meta2 = Meta#{size => TotalSize, pieces => Pieces,
+                          requested => maps:remove(Piece, maps:get(requested, Meta))},
+            case maps:size(Pieces) >= edl_bt_ext:metadata_pieces(TotalSize) of
+                true -> finish_metadata(S#state{metadata = Meta2});
+                false -> request_metadata(S#state{metadata = Meta2})
+            end;
+        {ok, _} ->
+            %% wrong size for that piece: the peer is not trustworthy for it
+            logger:warning("edl[~s] bad metadata piece ~p from ~p", [S#state.id, Piece, Pid]),
+            refuse(Pid, Piece, S);
+        error ->
+            refuse(Pid, Piece, S)
+    end.
+
+refuse(Pid, Piece, #state{metadata = Meta} = S) ->
+    Refused = maps:update_with(Piece, fun(L) -> lists:usort([Pid | L]) end, [], maps:get(refused, Meta, #{})),
+    request_metadata(S#state{metadata = Meta#{requested => maps:remove(Piece, maps:get(requested, Meta)),
+                                              refused => Refused}}).
 
 %% Verify whatever is already on disk (resume support). Pieces are hashed
 %% block by block so the worker never holds a whole (possibly 128 MiB)
@@ -214,8 +480,13 @@ handle_call(peer_spec, _From, S) ->
         have => S#state.have,
         need_pieces => S#state.status =/= seeding
     }, S};
+handle_call(get_files, _From, #state{metainfo = undefined} = S) ->
+    %% no file list until the metadata arrived
+    {reply, {error, unsupported}, S};
 handle_call(get_files, _From, S) ->
     {reply, {ok, files_list(S)}, S};
+handle_call({set_files, _Changes}, _From, #state{metainfo = undefined} = S) ->
+    {reply, {error, unsupported}, S};
 handle_call({set_files, Changes}, _From, S) when is_list(Changes) ->
     case valid_file_changes(Changes) of
         true ->
@@ -259,11 +530,24 @@ handle_call(pause, _From, S) ->
     {reply, ok, notify_state(S2)};
 handle_call(resume, _From, #state{status = Status} = S) when Status =/= paused, Status =/= error ->
     {reply, ok, S};
+handle_call(resume, _From, #state{status = paused, metainfo = undefined} = S) ->
+    cancel_timer(S#state.announce_timer),
+    cancel_timer(S#state.choke_timer),
+    ChokeTimer = arm_choke_timer(S),
+    S1 = notify_state(publish_status(start_metadata(
+                     S#state{status = metadata, announce_timer = undefined, choke_timer = ChokeTimer}))),
+    {reply, ok, S1#state{choke_timer = undefined}};
 handle_call(resume, _From, #state{checking = true} = S) ->
     ChokeTimer = arm_choke_timer(S),
     S1 = S#state{status = checking, choke_timer = ChokeTimer},
     _ = publish_status(S1),
     {reply, ok, notify_state(S1)};
+handle_call(resume, _From, #state{status = error, metainfo = undefined} = S) ->
+    %% a failed metadata fetch is retried from peers
+    cancel_timer(S#state.choke_timer),
+    Meta = (S#state.metadata)#{attempts => 0, requested => #{}, refused => #{}},
+    S1 = notify_state(start_metadata(S#state{status = metadata, metadata = Meta, peers = #{}})),
+    {reply, ok, S1#state{choke_timer = undefined}};
 handle_call(resume, _From, #state{status = error} = S) ->
     %% a failed check (or a crashed worker) is retried from scratch
     cancel_timer(S#state.choke_timer),
@@ -297,8 +581,10 @@ handle_cast(_Msg, S) ->
 %%-----------------------------------------------------------------------------
 
 handle_info(connect_seeds, S) ->
+    %% seeds are wanted both while fetching metadata and while downloading
     {noreply, case S#state.status of
         downloading -> maybe_connect(S#state.seed_peers, S);
+        metadata -> maybe_connect(S#state.seed_peers, S);
         _ -> S
     end};
 handle_info({hash_check_result, {ok, {Have, Verified, Bytes}}}, S) ->
@@ -362,10 +648,10 @@ handle_info({serve_result, Worker, Pid, Index, Begin, Length, Result},
                            [S#state.id, Index, Begin, Reason]),
             {noreply, S1}
     end;
-handle_info({peer_ready, Pid, _Handshake, Addr}, S) ->
-    {noreply, handle_peer_ready(Pid, Addr, S)};
-handle_info({peer_ready, Pid, _Handshake}, S) ->
-    {noreply, handle_peer_ready(Pid, {0, 0, 0, 0}, S)};
+handle_info({peer_ready, Pid, Handshake, Addr}, S) ->
+    {noreply, handle_peer_ready(Pid, Handshake, Addr, S)};
+handle_info({peer_ready, Pid, Handshake}, S) ->
+    {noreply, handle_peer_ready(Pid, Handshake, {0, 0, 0, 0}, S)};
 handle_info({peer_failed, Pid, Reason}, S) ->
     logger:info("edl[~s] peer down: ~0p", [S#state.id, Reason]),
     {noreply, drop_peer(Pid, S)};
@@ -407,6 +693,8 @@ handle_info({'DOWN', Ref, process, Worker, Reason}, #state{writing = Writing} = 
     end;
 handle_info(sweep, #state{status = paused} = S) ->
     {noreply, S#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)}};
+handle_info(sweep, #state{status = metadata} = S) ->
+    {noreply, request_metadata(S#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)})};
 handle_info(sweep, S) ->
     Now = now_ms(),
     Active2 = maps:map(
@@ -465,7 +753,7 @@ arm_choke_timer(#state{choke_timer = Old}) ->
 set_error_status(S) ->
     S#state{status = error}.
 
-handle_peer_ready(Pid, Addr, #state{peers = Peers, config = Config, status = Status} = S) ->
+handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, status = Status} = S) ->
     Max = maps:get(max_peers, Config, 30),
     Known = maps:is_key(Pid, Peers),
     %% the cap covers inbound peers too: a paused torrent holds no
@@ -482,10 +770,39 @@ handle_peer_ready(Pid, Addr, #state{peers = Peers, config = Config, status = Sta
                     Ref = erlang:monitor(process, Pid),
                     S#state{peers = maps:put(Pid, new_peer(Addr, Ref), Peers)}
             end,
-            S2 = update_interest(Pid, S1),
-            S3 = run_choke_algorithm(S2),
-            publish_status(need_work(Pid, S3))
+            %% BEP-10: a peer that set the extension-protocol bit gets our
+            %% extended handshake (our id table and, if known, metadata size)
+            S2 = case supports_ltep(Handshake) of
+                     true ->
+                         edl_bt_peer:send(Pid, {extended, 0, our_extended_handshake(S1)}),
+                         S1;
+                     false ->
+                         S1
+                 end,
+            S3 = case S1#state.status of
+                     metadata -> request_metadata(S2);
+                     _ -> S2
+                 end,
+            S4 = update_interest(Pid, S3),
+            S5 = run_choke_algorithm(S4),
+            publish_status(need_work(Pid, S5))
     end.
+
+supports_ltep(#{reserved := <<_:5/binary, Byte5, _/binary>>}) when Byte5 band 16#10 =/= 0 -> true;
+supports_ltep(_) ->
+    false.
+
+%% Our extension handshake (BEP-10): we speak ut_metadata (id 1) and tell
+%% the peer how large our metadata is when we have one.
+our_extended_handshake(S) ->
+    Size = case S#state.metainfo of
+               #{info_raw := Raw} -> byte_size(Raw);
+               _ -> 0
+           end,
+    edl_bt_ext:encode_handshake(#{m => #{<<"ut_metadata">> => ?UT_METADATA},
+                                  metadata_size => Size,
+                                  reqq => ?MAX_OUTSTANDING,
+                                  v => <<"edl 0.1.0">>}).
 
 new_peer(Addr, Ref) ->
     #{addr => Addr, ref => Ref, choking => true, interested => false,
@@ -727,16 +1044,17 @@ maybe_connect_one(Addr, #state{tried = Tried, config = Config, peers = Peers} = 
             end
     end.
 
-start_peer(Addr, #state{metainfo = MI, peer_id = PeerId, have = Have, status = Status}) ->
+start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = PeerId,
+                      have = Have, status = Status}) ->
     Spec = #{
         addr => Addr,
-        info_hash => maps:get(info_hash, MI),
+        info_hash => InfoHash,
         peer_id => PeerId,
-        %% advertise only what is implemented: LTEP (BEP-10), FAST (BEP-6)
-        %% and DHT (BEP-5) are decoded but not answered, so their reserved
-        %% bits stay clear until M7 wires them (the inbound listener agrees)
-        reserved => <<0:64>>,
-        piece_count => maps:get(piece_count, MI),
+        %% advertise only what is implemented: the extension protocol
+        %% (BEP-10, with ut_metadata) is answered; FAST (BEP-6) and DHT
+        %% (BEP-5) bits stay clear until those land (the listener agrees)
+        reserved => <<0:40, 16#10:8, 0:8, 0:8>>,
+        piece_count => Count,
         have => Have,
         need_pieces => Status =/= seeding
     },
@@ -800,6 +1118,12 @@ do_peer_msg(Pid, interested, S) ->
     need_work(Pid, run_choke_algorithm(S1));
 do_peer_msg(Pid, not_interested, S) ->
     run_choke_algorithm(update_peer(Pid, #{interested => false}, S));
+do_peer_msg(Pid, {bitfield, Bits}, #state{metainfo = undefined} = S) ->
+    %% the piece count is unknown until the metadata arrives: keep the
+    %% bitfield and apply it then
+    update_peer(Pid, fun(P) -> P#{pending_bitfield => Bits} end, S);
+do_peer_msg(Pid, {have, Index}, #state{metainfo = undefined} = S) ->
+    update_peer(Pid, fun(P) -> P#{pending_haves => [Index | maps:get(pending_haves, P, [])]} end, S);
 do_peer_msg(Pid, {bitfield, Bits}, #state{piece_count = Count} = S) ->
     case edl_bt_piece:from_bitfield(Bits, Count) of
         {ok, PeerHave} ->
@@ -817,6 +1141,8 @@ do_peer_msg(Pid, {have, Index}, #state{piece_count = Count} = S) when Index < Co
                      end,
                      S),
     need_work(Pid, update_interest(Pid, S1));
+do_peer_msg(Pid, have_all, #state{metainfo = undefined} = S) ->
+    update_peer(Pid, fun(P) -> P#{pending_bitfield => all} end, S);
 do_peer_msg(Pid, have_all, #state{piece_count = Count} = S) ->
     All = (1 bsl Count) - 1,
     S1 = update_peer(Pid, #{bitfield => All}, S),
@@ -833,7 +1159,50 @@ do_peer_msg(_Pid, {allowed_fast, _Index}, S) ->
 %% BEP-5 port announcement from a DHT-capable peer; no DHT yet (M7)
 do_peer_msg(_Pid, {dht_port, _Port}, S) ->
     S;
-do_peer_msg(_Pid, {extended, _ExtId, _Payload}, S) ->
+do_peer_msg(Pid, {extended, 0, Payload}, #state{id = Id} = S) ->
+    %% BEP-10 extended handshake: remember the peer's extension ids; its
+    %% reqq caps our outstanding requests
+    case edl_bt_ext:decode_handshake(Payload) of
+        {ok, #{m := M} = Hs} when is_map(M) ->
+            Reqq = case maps:get(reqq, Hs, undefined) of
+                       R when is_integer(R), R > 0 -> erlang:min(?MAX_OUTSTANDING, R);
+                       _ -> ?MAX_OUTSTANDING
+                   end,
+            S1 = update_peer(Pid, fun(P) -> P#{ext => M, reqq => Reqq} end, S),
+            %% the handshake tells how large the metadata is (BEP-9); the
+            %% first peer to do so fixes the piece count we ask for
+            S1a = case {S1#state.status, S1#state.metadata, maps:get(metadata_size, Hs, undefined)} of
+                      {metadata, #{size := undefined} = Meta, Sz}
+                        when is_integer(Sz), Sz > 0, Sz =< (4 bsl 20) ->
+                          S1#state{metadata = Meta#{size := Sz}};
+                      _ ->
+                          S1
+                  end,
+            case S1a#state.status of
+                metadata -> request_metadata(S1a);
+                _ -> S1a
+            end;
+        _ ->
+            logger:info("edl[~s] ignoring malformed extended handshake from ~p", [Id, Pid]),
+            S
+    end;
+do_peer_msg(Pid, {extended, ExtId, Payload}, #state{peers = Peers} = S) ->
+    %% route by the id the peer assigned to ut_metadata in its handshake;
+    %% unknown ids and peers without a handshake are ignored (BEP-10)
+    case maps:find(Pid, Peers) of
+        {ok, #{ext := M}} when is_map(M), is_integer(ExtId) ->
+            case maps:get(<<"ut_metadata">>, M, undefined) of
+                ExtId -> handle_metadata_msg(Pid, Payload, S);
+                _ -> S
+            end;
+        _ ->
+            S
+    end;
+%% Nothing to say about pieces until the metadata arrived: bitfields and
+%% haves from peers are kept out of the piece bookkeeping.
+do_peer_msg(_Pid, {piece, _Index, _Begin, _Data}, #state{metainfo = undefined} = S) ->
+    S;
+do_peer_msg(_Pid, {request, _Index, _Begin, _Length}, #state{metainfo = undefined} = S) ->
     S;
 do_peer_msg(Pid, {have, _Index}, S) ->
     %% Piece index out of range is a protocol violation.
@@ -1319,28 +1688,35 @@ notify_state(S) ->
 status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
                   verified = Verified, piece_count = Count, downloaded = D,
                   uploaded = U, left = Left, peers = Peers, error = Error,
-                  limits = Limits,
+                  limits = Limits, metadata = Metadata, info_hash = InfoHash,
                   announce_error = AnnounceError, interval = Interval}) ->
     #{
         id => Id,
         protocol => bittorrent,
-        name => maps:get(name, MI),
-        info_hash => edl_hex:encode(maps:get(info_hash, MI)),
+        name => (case MI of #{name := N} -> N; _ -> Id end),
+        info_hash => edl_hex:encode(InfoHash),
         state => Status,
         dir => Dir,
-        progress => case Count of 0 -> 1.0; _ -> Verified / Count end,
+        progress => case Count of 0 -> 0.0; _ -> Verified / Count end,
         pieces => Count,
         have => Verified,
         downloaded => D,
         uploaded => U,
         left => Left,
-        total_size => maps:get(total_size, MI),
+        total_size => (case MI of #{total_size := T} -> T; _ -> 0 end),
         peers => maps:size(Peers),
         download_limit => maps:get(down, Limits),
         upload_limit => maps:get(up, Limits),
         error => Error,
         announce_interval => Interval,
-        announce_error => AnnounceError
+        announce_error => AnnounceError,
+        %% BEP-9 progress for magnet-only downloads
+        metadata_size => (case Metadata of #{size := Sz} when is_integer(Sz) -> Sz; _ -> 0 end),
+        metadata_pieces => (case Metadata of
+                               #{size := Sz} when is_integer(Sz) -> edl_bt_ext:metadata_pieces(Sz);
+                               _ -> 0
+                           end),
+        metadata_have => (case Metadata of #{pieces := P} -> maps:size(P); _ -> 0 end)
     }.
 
 now_ms() ->

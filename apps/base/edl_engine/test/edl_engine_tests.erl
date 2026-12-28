@@ -215,6 +215,64 @@ behaviour_test_() ->
           {"inbound peers beyond max_peers_per_torrent are refused",
            {timeout, 60, fun() -> inbound_peer_cap(Dir) end}}]
      end}.
+%% M7 slice 1: a magnet-only download fetches its metadata over BEP-10/9
+%% from a peer, verifies it against the info_hash and downloads normally;
+%% the cached metadata survives remove + re-add.
+magnet_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         {ok, _} = application:ensure_all_started(edl_engine),
+         {StateDir, edl_bt_test_lib:mk_tmp_dir()}
+     end,
+     fun({StateDir, Dir}) ->
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({_StateDir, Dir}) ->
+         [{"magnet -> metadata over ut_metadata -> download; cache reuse",
+           {timeout, 90, fun() -> magnet_download(Dir) end}}]
+     end}.
+
+magnet_download(Dir) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    InfoHash = maps:get(info_hash, MI),
+    {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
+                                          #{info_raw => maps:get(info_raw, MI)}),
+    try
+        Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
+        ?assertMatch({error, {invalid_magnet, _}},
+                     edl_engine:add_magnet(<<"magnet:?xt=urn:btmh:1220abcd">>, #{})),
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, seed_peers => [edl_bt_test_peer:addr(Seeder)]}),
+        ?assertEqual(Id, edl_hex:encode(InfoHash)),
+        %% the download starts without a metainfo and still shows in the list
+        {ok, L} = edl_engine:list(),
+        ?assert(lists:any(fun(#{id := I}) -> I =:= Id end, L)),
+        ok = wait_for_state(Id, seeding, 600),
+        Status = edl_engine:status(Id),
+        ?assertEqual(edl_hex:encode(InfoHash), maps:get(info_hash, Status)),
+        ?assertEqual(2, maps:get(have, Status)),
+        {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
+        {ok, StateDir} = application:get_env(edl_engine, state_dir),
+        ?assert(filelib:is_regular(filename:join([StateDir, <<Id/binary, ".info">>]))),
+        ok = edl_engine:remove(Id),
+        %% re-added without any peer: the cached metadata is used and the
+        %% data on disk verifies straight to seeding
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, announce => false}),
+        ok = wait_for_state(Id, seeding, 300),
+        ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
+        ok = edl_engine:remove(Id)
+    after
+        edl_bt_test_peer:stop(Seeder)
+    end.
+
 
 multi_block_download_and_seed(Dir) ->
     PieceLength = 32768,

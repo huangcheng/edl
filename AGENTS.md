@@ -261,10 +261,11 @@ interoperable client, not a subset:
 ## Current status and next work
 
 - BitTorrent v1 core, HTTP/HTTPS and FTP downloads work end to end; inbound
-  peer listening, async resume hash-checking and streaming URL downloads
+  peer listening, async resume hash-checking, streaming URL downloads and
+  magnet-only downloads (BEP-10/9 ut_metadata from tracker or seed peers)
   have landed.
-- Still open in M3/M6: rarest-first piece selection, HTTP redirects and
-  web seeds, FTP in CI on IPv6.
+- Still open in M3/M6/M7: rarest-first piece selection, HTTP redirects and
+  web seeds, FTP in CI on IPv6, DHT (BEP-5/42) and PEX (BEP-11).
 - ed2k has link/hash codecs only; DHT is a placeholder; see
   `docs/ROADMAP.md` for the approved stage specs.
 - Do not implement future milestones speculatively; follow the roadmap and

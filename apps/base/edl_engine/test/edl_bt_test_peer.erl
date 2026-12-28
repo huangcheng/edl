@@ -1,14 +1,20 @@
 %% Minimal in-memory seeder used as the remote side in engine tests.
 %% Accepts connections, completes the handshake, advertises every piece,
-%% unchokes, and serves requested blocks from the provided payload.
+%% unchokes, and serves requested blocks from the provided payload. With
+%% `info_raw` (the raw bencoded info dict) it also speaks BEP-10/9: it sets
+%% the extension-protocol bit, sends an extended handshake and serves the
+%% metadata pieces, which is what a magnet-only download needs.
 -module(edl_bt_test_peer).
--export([start/3, stop/1, addr/1]).
+-export([start/3, start/4, stop/1, addr/1]).
 
 start(InfoHash, Data, PieceLength) ->
+    start(InfoHash, Data, PieceLength, #{}).
+
+start(InfoHash, Data, PieceLength, Opts) ->
     {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false},
                                      {ip, {127, 0, 0, 1}}, {reuseaddr, true}]),
     {ok, Port} = inet:port(LSock),
-    Pid = spawn(fun() -> accept_loop(LSock, InfoHash, Data, PieceLength) end),
+    Pid = spawn(fun() -> accept_loop(LSock, InfoHash, Data, PieceLength, Opts) end),
     {ok, #{sock => LSock, pid => Pid, addr => {{127, 0, 0, 1}, Port}}}.
 
 addr(#{addr := A}) -> A.
@@ -18,28 +24,40 @@ stop(#{sock := LSock, pid := Pid}) ->
     exit(Pid, kill),
     ok.
 
-accept_loop(LSock, InfoHash, Data, PieceLength) ->
+accept_loop(LSock, InfoHash, Data, PieceLength, Opts) ->
     case gen_tcp:accept(LSock) of
         {ok, Sock} ->
-            _ = spawn(fun() -> serve(Sock, InfoHash, Data, PieceLength) end),
-            accept_loop(LSock, InfoHash, Data, PieceLength);
+            _ = spawn(fun() -> serve(Sock, InfoHash, Data, PieceLength, Opts) end),
+            accept_loop(LSock, InfoHash, Data, PieceLength, Opts);
         {error, closed} ->
             ok
     end.
 
-serve(Sock, InfoHash, Data, PieceLength) ->
+serve(Sock, InfoHash, Data, PieceLength, Opts) ->
     PeerId = <<"-EDLTESTSEED12345678">>,
-    gen_tcp:send(Sock, edl_bt_wire:encode_handshake(<<0:64>>, InfoHash, PeerId)),
+    %% extension-protocol bit when we can serve metadata (BEP-10)
+    Reserved = case maps:get(info_raw, Opts, undefined) of
+                   undefined -> <<0:64>>;
+                   _ -> <<0:40, 16#10:8, 0:8, 0:8>>
+               end,
+    gen_tcp:send(Sock, edl_bt_wire:encode_handshake(Reserved, InfoHash, PeerId)),
     case gen_tcp:recv(Sock, 68, 10000) of
         {ok, HsBin} ->
             case edl_bt_wire:decode_handshake(HsBin) of
                 {ok, #{info_hash := InfoHash}, _Rest} ->
+                    case maps:get(info_raw, Opts, undefined) of
+                        undefined -> ok;
+                        Raw ->
+                            Hs = edl_bt_ext:encode_handshake(#{m => #{<<"ut_metadata">> => 1},
+                                                                metadata_size => byte_size(Raw)}),
+                            ok = gen_tcp:send(Sock, edl_bt_wire:encode({extended, 0, Hs}))
+                    end,
                     Count = edl_bt_piece:count(byte_size(Data), PieceLength),
                     ok = gen_tcp:send(Sock,
                         edl_bt_wire:encode({bitfield, edl_bt_piece:bitfield(all_on(Count), Count)})),
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(unchoke)),
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(interested)),
-                    serve_loop(Sock, Data, PieceLength);
+                    serve_loop(Sock, Data, PieceLength, Opts);
                 _ ->
                     gen_tcp:close(Sock)
             end;
@@ -47,7 +65,7 @@ serve(Sock, InfoHash, Data, PieceLength) ->
             gen_tcp:close(Sock)
     end.
 
-serve_loop(Sock, Data, PieceLength) ->
+serve_loop(Sock, Data, PieceLength, Opts) ->
     case gen_tcp:recv(Sock, 4, 60000) of
         {ok, <<Len:32>>} when Len >= 1 ->
             case gen_tcp:recv(Sock, Len, 60000) of
@@ -56,14 +74,38 @@ serve_loop(Sock, Data, PieceLength) ->
                     Piece = binary:part(Data, Index * PieceLength, PieceSize),
                     Block = binary:part(Piece, Begin, BlockLen),
                     gen_tcp:send(Sock, edl_bt_wire:encode({piece, Index, Begin, Block})),
-                    serve_loop(Sock, Data, PieceLength);
+                    serve_loop(Sock, Data, PieceLength, Opts);
+                %% BEP-9: our ut_metadata id is 1; serve requested pieces
+                {ok, <<20:8, 1:8, Payload/binary>>} ->
+                    case maps:get(info_raw, Opts, undefined) of
+                        Raw when is_binary(Raw) ->
+                            case edl_bt_ext:decode_metadata(Payload) of
+                                {ok, 0, Piece, _, _} ->
+                                    Size = byte_size(Raw),
+                                    case Piece < edl_bt_ext:metadata_pieces(Size) of
+                                        true ->
+                                            {Off, L} = edl_bt_ext:metadata_piece(Size, Piece),
+                                            gen_tcp:send(Sock, edl_bt_wire:encode(
+                                                {extended, 1, edl_bt_ext:encode_metadata_data(
+                                                    Piece, Size, binary:part(Raw, Off, L))}));
+                                        false ->
+                                            gen_tcp:send(Sock, edl_bt_wire:encode(
+                                                {extended, 1, edl_bt_ext:encode_metadata_reject(Piece)}))
+                                    end;
+                                _ ->
+                                    ok
+                            end;
+                        undefined ->
+                            ok
+                    end,
+                    serve_loop(Sock, Data, PieceLength, Opts);
                 {ok, _Other} ->
-                    serve_loop(Sock, Data, PieceLength);
+                    serve_loop(Sock, Data, PieceLength, Opts);
                 {error, _} ->
                     gen_tcp:close(Sock)
             end;
         {ok, <<0:32>>} ->
-            serve_loop(Sock, Data, PieceLength);
+            serve_loop(Sock, Data, PieceLength, Opts);
         {error, _} ->
             gen_tcp:close(Sock)
     end.

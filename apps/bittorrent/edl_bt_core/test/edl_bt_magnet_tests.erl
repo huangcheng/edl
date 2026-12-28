@@ -49,3 +49,14 @@ reject_test() ->
     ?assertMatch({error, {unsupported_xt, _}},
                  edl_bt_magnet:parse(<<"magnet:?xt=urn:btmh:1220abcd">>)),
     ok.
+
+%% x.pe lists explicit peers (BEP-9); unparsable entries are skipped.
+x_pe_test() ->
+    Xt = <<"magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>,
+    {ok, M} = edl_bt_magnet:parse(<<Xt/binary,
+        "&x.pe=127.0.0.1:6881&x.pe=[::1]:6882&x.pe=not-an-address&tr=http://t/announce">>),
+    ?assertEqual([{{127, 0, 0, 1}, 6881}, {{0, 0, 0, 0, 0, 0, 0, 1}, 6882}], maps:get(peers, M)),
+    ?assertEqual([<<"http://t/announce">>], maps:get(trackers, M)),
+    {ok, M2} = edl_bt_magnet:parse(Xt),
+    ?assertEqual([], maps:get(peers, M2)),
+    ok.

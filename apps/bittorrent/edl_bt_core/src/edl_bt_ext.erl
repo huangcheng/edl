@@ -8,7 +8,24 @@
 -export([encode_handshake/1, decode_handshake/1,
          encode_metadata_request/1, encode_metadata_data/3,
          encode_metadata_reject/1, decode_metadata/1,
-         encode_pex/1, decode_pex/1]).
+         encode_pex/1, decode_pex/1,
+         metadata_pieces/1, metadata_piece/2]).
+
+%% BEP-9 splits the metadata (the raw bencoded `info` dict) into 16 KiB
+%% pieces; the last one may be shorter.
+-define(METADATA_PIECE, 16384).
+-define(MAX_METADATA, (4 bsl 20)).
+
+-spec metadata_pieces(pos_integer()) -> pos_integer().
+metadata_pieces(Size) when is_integer(Size), Size > 0, Size =< ?MAX_METADATA ->
+    (Size + ?METADATA_PIECE - 1) div ?METADATA_PIECE.
+
+%% {Offset, Length} of piece N inside a metadata of Size bytes.
+-spec metadata_piece(pos_integer(), non_neg_integer()) -> {non_neg_integer(), pos_integer()}.
+metadata_piece(Size, N) when is_integer(Size), Size > 0, Size =< ?MAX_METADATA,
+                             is_integer(N), N >= 0, N * ?METADATA_PIECE < Size ->
+    Offset = N * ?METADATA_PIECE,
+    {Offset, erlang:min(?METADATA_PIECE, Size - Offset)}.
 
 -type error() :: {error, term()}.
 
@@ -46,19 +63,27 @@ encode_metadata_data(Piece, TotalSize, Data) ->
 encode_metadata_reject(Piece) ->
     edl_bt_bencode:encode_bin(#{<<"msg_type">> => 2, <<"piece">> => Piece}).
 
-%% BEP-9 metadata message: {ok, MsgType, Piece, RawData}; 0 = request,
-%% 1 = data (raw bytes follow the dictionary), 2 = reject.
--spec decode_metadata(binary()) -> {ok, 0 | 1 | 2, non_neg_integer(), binary()} | error().
+%% BEP-9 metadata message: {ok, MsgType, Piece, TotalSize, RawData};
+%% 0 = request, 1 = data (total_size and the raw bytes follow the
+%% dictionary), 2 = reject. TotalSize is undefined unless the message is
+%% data; RawData is empty unless it is data.
+-spec decode_metadata(binary()) -> {ok, 0 | 1 | 2, non_neg_integer(),
+                                     non_neg_integer() | undefined, binary()} | error().
 decode_metadata(Bin) ->
     case decode_dict(Bin, tail) of
         {ok, Dict, Data} ->
-            case {field(Dict, <<"msg_type">>, fun int_field/1), field(Dict, <<"piece">>, fun int_field/1)} of
-                {{ok, MsgType}, {ok, Piece}} when MsgType >= 0, MsgType =< 2 ->
-                    {ok, MsgType, Piece, Data};
-                {{ok, _}, {ok, _}} ->
+            case {field(Dict, <<"msg_type">>, fun int_field/1),
+                  field(Dict, <<"piece">>, fun int_field/1),
+                  field(Dict, <<"total_size">>, fun int_field/1, undefined)} of
+                {{ok, 1}, {ok, Piece}, {ok, TotalSize}} when is_integer(TotalSize) ->
+                    {ok, 1, Piece, TotalSize, Data};
+                {{ok, MsgType}, {ok, Piece}, _} when MsgType =:= 0; MsgType =:= 2 ->
+                    {ok, MsgType, Piece, undefined, Data};
+                {{ok, _}, {ok, _}, _} ->
                     {error, {bad_ext, <<"msg_type">>, maps:get(<<"msg_type">>, Dict)}};
-                {Err, _} when element(1, Err) =:= error -> Err;
-                {_, Err} -> Err
+                {Err, _, _} when element(1, Err) =:= error -> Err;
+                {_, Err, _} when element(1, Err) =:= error -> Err;
+                {_, _, Err} -> Err
             end;
         _ ->
             {error, {bad_ext, metadata, Bin}}

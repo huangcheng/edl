@@ -109,10 +109,11 @@
       },
       "AddDownload": {
         "type": "object",
-        "oneOf": [{"required": ["torrent"]}, {"required": ["url"]}],
+        "oneOf": [{"required": ["torrent"]}, {"required": ["url"]}, {"required": ["magnet"]}],
         "properties": {
           "torrent": {"type": "string", "format": "byte", "description": "Base64 .torrent"},
-          "url": {"type": "string", "description": "http/https/ftp URL"},
+          "url": {"type": "string", "description": "http/https/ftp URL or magnet: link"},
+          "magnet": {"type": "string", "description": "magnet: link (v1 info hash); metadata is fetched from peers"},
           "dir": {"type": "string", "description": "Target directory (must be inside edl_engine.allowed_dirs when set)"},
           "peers": {"type": "array", "items": {"type": "array", "items": {}}}
         }
@@ -156,7 +157,10 @@
           "upload_limit": {"type": "integer"},
           "error": {"type": ["string", "null"]},
           "announce_interval": {"type": ["integer", "null"]},
-          "announce_error": {"type": ["string", "null"]}
+          "announce_error": {"type": ["string", "null"]},
+          "metadata_size": {"type": "integer"},
+          "metadata_pieces": {"type": "integer"},
+          "metadata_have": {"type": "integer"}
         }
       },
       "Error": {"type": "object", "properties": {"error": {}}}

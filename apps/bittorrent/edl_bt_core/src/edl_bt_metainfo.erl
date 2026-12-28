@@ -12,7 +12,8 @@
 %%                  %%  absolute offset}; single-file torrents use []
 %%     announce   => binary() | undefined,
 %%     announce_list => [binary()],     %% flattened tiers
-%%     private    => boolean()}
+%%     private    => boolean(),
+%%     info_raw   => binary()}          %% exact `info` byte span (BEP-9 serving)
 %%
 %% `info_hash` is computed over the exact byte span of the `info` dict in
 %% the source file, never over a re-encoded copy (BEP-3).
@@ -22,7 +23,7 @@
 %% never be able to write outside its download directory.
 -module(edl_bt_metainfo).
 
--export([parse/1, piece_size/2, announce_urls/1, info_hash_hex/1,
+-export([parse/1, from_info/2, piece_size/2, announce_urls/1, info_hash_hex/1,
          valid_component/1, piece_files/2]).
 
 -spec parse(binary()) -> {ok, map()} | {error, term()}.
@@ -30,7 +31,7 @@ parse(Bin) when is_binary(Bin) ->
     case top_dict(Bin) of
         {ok, Top, {InfoStart, InfoEnd}} ->
             InfoBin = binary:part(Bin, InfoStart, InfoEnd - InfoStart),
-            build(crypto:hash(sha, InfoBin), Top);
+            build(crypto:hash(sha, InfoBin), Top, InfoBin);
         {ok, _Top, undefined} ->
             {error, {missing_key, <<"info">>}};
         {error, _Reason} = Err ->
@@ -38,6 +39,22 @@ parse(Bin) when is_binary(Bin) ->
     end;
 parse(_) ->
     {error, not_a_binary}.
+
+%% Build a metainfo from the raw `info` dict exchanged over ut_metadata
+%% (BEP-9): the info_hash is the SHA-1 of exactly these bytes and the
+%% trackers come from the magnet link. Nothing else is trusted.
+-spec from_info(binary(), [binary()]) -> {ok, map()} | {error, term()}.
+from_info(InfoBin, Trackers) when is_binary(InfoBin), is_list(Trackers) ->
+    case edl_bt_bencode:decode(InfoBin) of
+        {ok, Info, <<>>} when is_map(Info) ->
+            Top = case Trackers of
+                      [] -> #{<<"info">> => Info};
+                      _ -> #{<<"info">> => Info, <<"announce-list">> => [[T] || T <- Trackers]}
+                  end,
+            build(crypto:hash(sha, InfoBin), Top, InfoBin);
+        _ ->
+            {error, invalid_info}
+    end.
 
 -spec piece_size(map(), non_neg_integer()) -> pos_integer().
 piece_size(MI, Index) ->
@@ -116,7 +133,7 @@ top_dict(Bin, Pos, Map, InfoSpan, PrevKey) ->
             end
     end.
 
-build(InfoHash, Top) ->
+build(InfoHash, Top, InfoBin) ->
     case maps:get(<<"info">>, Top, undefined) of
         Info when is_map(Info) ->
             case maps:find(<<"meta version">>, Info) of
@@ -124,18 +141,18 @@ build(InfoHash, Top) ->
                     %% BitTorrent v2 / hybrid metafiles (BEP-52) are a later milestone.
                     {error, {unsupported_meta_version, V}};
                 error ->
-                    build_v1(InfoHash, Info, Top)
+                    build_v1(InfoHash, Info, Top, InfoBin)
             end;
         Other ->
             {error, {invalid_info, Other}}
     end.
 
-build_v1(InfoHash, Info, Top) ->
+build_v1(InfoHash, Info, Top, InfoBin) ->
     PieceLength = maps:get(<<"piece length">>, Info, 0),
     Pieces = maps:get(<<"pieces">>, Info, <<>>),
     Name = maps:get(<<"name">>, Info, <<>>),
     case valid_header(PieceLength, Pieces, Name) of
-        ok -> build_files(InfoHash, Info, Top, PieceLength, Pieces, Name);
+        ok -> build_files(InfoHash, Info, Top, PieceLength, Pieces, Name, InfoBin);
         {error, _Reason} = Err -> Err
     end.
 
@@ -154,7 +171,7 @@ valid_header(PL, Pieces, Name)
 valid_header(PL, Pieces, Name) ->
     {error, {invalid_info, {piece_length, PL}, {pieces, Pieces}, {name, Name}}}.
 
-build_files(InfoHash, Info, Top, PL, Pieces, Name) ->
+build_files(InfoHash, Info, Top, PL, Pieces, Name, InfoBin) ->
     case files_from_info(Info, Name) of
         {ok, Files, Total} ->
             PieceCount = edl_bt_piece:count(Total, PL),
@@ -171,7 +188,8 @@ build_files(InfoHash, Info, Top, PL, Pieces, Name) ->
                         files => Files,
                         announce => announce_value(Top),
                         announce_list => announce_list(Top),
-                        private => maps:get(<<"private">>, Info, 0) =:= 1
+                        private => maps:get(<<"private">>, Info, 0) =:= 1,
+                        info_raw => InfoBin
                     }};
                 false ->
                     {error, {piece_count_mismatch, PieceCount, byte_size(Pieces)}}

@@ -35,6 +35,51 @@ init([]) ->
     Torrents = rebuild_registry(),
     {ok, #{torrents => Torrents, peer_id => PeerId, config => Config}}.
 
+handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Config} = S) ->
+    case edl_bt_magnet:parse(Magnet) of
+        {ok, #{info_hash := InfoHash, trackers := Trackers, peers := Peers}} ->
+            Id = edl_hex:encode(InfoHash),
+            case ets:member(?TABLE, Id) of
+                true ->
+                    {reply, {error, already_exists}, S};
+                false ->
+                    case validate_dir(Opts, Config) of
+                        {ok, Dir} ->
+                            SeedPeers = maps:get(seed_peers, Opts, []) ++ Peers,
+                            Child = #{id => Id,
+                                      start => {edl_bt_torrent, start_link,
+                                                [#{id => Id,
+                                                   metainfo => undefined,
+                                                   info_hash => InfoHash,
+                                                   trackers => Trackers,
+                                                   dir => Dir,
+                                                   peer_id => PeerId,
+                                                   announce => maps:get(announce, Opts, true),
+                                                   seed_peers => SeedPeers,
+                                                   config => Config}]},
+                                      restart => temporary,
+                                      shutdown => 10000,
+                                      type => worker},
+                            case safe_start_child(Child) of
+                                {ok, Pid} ->
+                                    Ref = erlang:monitor(process, Pid),
+                                    ets:insert(?TABLE, {Id, Pid, bittorrent, InfoHash}),
+                                    Torrents2 = maps:put(Id, {Pid, Ref}, maps:get(torrents, S)),
+                                    S1 = S#{torrents := Torrents2},
+                                    notify_added(Id, bittorrent),
+                                    {reply, {ok, Id}, S1};
+                                {error, {already_started, _Pid}} ->
+                                    {reply, {error, already_exists}, S};
+                                {error, Reason} ->
+                                    {reply, {error, Reason}, S}
+                            end;
+                        {error, _Reason} = Err ->
+                            {reply, Err, S}
+                    end
+            end;
+        {error, Reason} ->
+            {reply, {error, {invalid_magnet, Reason}}, S}
+    end;
 handle_call({add_url, Url, Opts}, _From, #{config := Config} = S) ->
     case url_protocol(Url) of
         {ok, Protocol, Module} ->

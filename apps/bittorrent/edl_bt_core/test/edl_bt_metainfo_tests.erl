@@ -163,3 +163,24 @@ windows_device_names_rejected_test() ->
                                                           <<"path">> => [Comp]}]}})))
      || Comp <- [<<"NUL">>, <<"con.txt">>, <<"lpt9">>, <<"a:b">>]],
     ok.
+
+%% The raw `info` span is kept so torrents can serve it over BEP-9, and a
+%% metainfo rebuilt from exactly those bytes equals the parsed one.
+from_info_test() ->
+    Data = crypto:strong_rand_bytes(2500),
+    Bin = make_torrent(1024, Data),
+    {ok, MI} = edl_bt_metainfo:parse(Bin),
+    Raw = maps:get(info_raw, MI),
+    ?assertEqual(crypto:hash(sha, Raw), maps:get(info_hash, MI)),
+    ?assertMatch({ok, #{<<"name">> := <<"test.bin">>}, <<>>}, edl_bt_bencode:decode(Raw)),
+    {ok, MI2} = edl_bt_metainfo:from_info(Raw, [<<"http://dht/announce">>]),
+    ?assertEqual(maps:get(info_hash, MI), maps:get(info_hash, MI2)),
+    ?assertEqual(maps:get(name, MI), maps:get(name, MI2)),
+    ?assertEqual(maps:get(files, MI), maps:get(files, MI2)),
+    ?assertEqual(maps:get(hashes, MI), maps:get(hashes, MI2)),
+    ?assertEqual(Raw, maps:get(info_raw, MI2)),
+    ?assertEqual([<<"http://dht/announce">>], edl_bt_metainfo:announce_urls(MI2)),
+    %% not an info dict
+    ?assertEqual({error, invalid_info}, edl_bt_metainfo:from_info(<<"i1e">>, [])),
+    ?assertEqual({error, invalid_info}, edl_bt_metainfo:from_info(<<"d1:ai1eex">>, [])),
+    ok.

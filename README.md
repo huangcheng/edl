@@ -177,7 +177,7 @@ which handler owns it.
 | GET | `/api/openapi.json` | OpenAPI 3.1 description |
 | GET/PATCH | `/api/config` | download folder and global bandwidth limits (KiB/s; 0 = unlimited; applies to downloads added afterwards) |
 | GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
-| POST | `/api/downloads` | add a download (JSON below, or raw `.torrent` body); 409 when it already exists |
+| POST | `/api/downloads` | add a download (JSON below, raw `.torrent` body, or a magnet link); 409 when it already exists |
 | GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` is BitTorrent only) |
 | DELETE | `/api/downloads/:id` | remove download (files are kept; URL resume state is dropped) |
 | GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
@@ -205,6 +205,16 @@ curl -X POST http://127.0.0.1:37878/api/downloads \
 ```
 
 Optional `"peers": [["1.2.3.4", 6881]]` seeds explicit BitTorrent peers.
+
+Magnet links (BitTorrent v1) start a download without a `.torrent`:
+`{"magnet": "magnet:?xt=urn:btih:..."}` (or `"url"` set to the magnet).
+The metadata is fetched from peers over the extension protocol (BEP-10 /
+BEP-9 ut_metadata), verified against the info hash, cached in the state
+directory and then downloaded like any torrent. Until it arrives the
+download is in state `metadata` with `metadata_have` / `metadata_pieces`
+progress; peers come from the magnet's `tr` trackers, `x.pe` addresses
+and the `peers` option. DHT discovery (BEP-5) is the next step.
+
 `id` is the lowercase hex info_hash for BitTorrent, or the SHA-1 hex of the
 canonical URL (scheme/host lower-cased, default port and fragment dropped)
 for HTTP/HTTPS/FTP, so spellings of one resource share one download. URL
@@ -234,9 +244,10 @@ curl -N http://127.0.0.1:37878/api/events
 | BEP-23 compact tracker peer lists | ✅ |
 | BEP-15 UDP tracker protocol | ✅ |
 | BEP-20 peer ID conventions (`-ED0001-…`) | ✅ |
-| Magnet URI parsing (v1 xt) | ✅ parse only (needs BEP-9 to download) |
-| BEP-5 / BEP-42 DHT + security | ⬜ M7 |
-| BEP-10 extension protocol · BEP-9 ut_metadata · BEP-11 PEX | ⬜ M7 |
+| Magnet URI parsing (v1 xt) | ✅ |
+| BEP-5 / BEP-42 DHT + security | ⬜ M7 (next) |
+| BEP-10 extension protocol · BEP-9 ut_metadata | ✅ magnet-only downloads from tracker/seed peers |
+| BEP-11 PEX | ⬜ M7 |
 | BEP-6 fast extension · BEP-52 BitTorrent v2 | ⬜ M9 |
 | HTTP/HTTPS downloads | ✅ M6 (streamed, segmented, resume; no web seeds) |
 | FTP downloads | ✅ M6 (EPSV/PASV, REST resume, rate limit) |
@@ -248,10 +259,9 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 ## Current limitations (honest list)
 
-- **No DHT / PEX / magnet metadata exchange yet** (M7); magnets are
-  not accepted yet — add a
-  `.torrent` file or explicit seed peers. Extension-protocol and
-  fast-extension codecs are present but not wired into transfers.
+- **No DHT / PEX yet** (M7): a magnet download needs trackers in the
+  link or explicit seed peers to find someone who has the metadata.
+  Fast-extension codecs are present but not wired into transfers.
 - **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
   layers are not implemented yet (M8).
 - **BEP-52 BitTorrent v2 / hybrid is not implemented** (M9).

@@ -40,6 +40,8 @@ api_test_() ->
           {"remove drops a URL download's resume state", {timeout, 30, fun() -> remove_drops_state(Port, Dir) end}},
           {"auth, CORS, OpenAPI, files, config, limits",
            {timeout, 30, fun() -> api_features(Port) end}},
+          {"review follow-ups: wildcard CORS, proxy host, credentials, magnet add",
+           {timeout, 60, fun() -> review_followups(Port) end}},
           {"download folder choice and remembered default",
            {timeout, 30, fun() -> folder_behavior(Port) end}},
           {"HTTP segmented download", {timeout, 60, fun() -> http_download(Port) end}},
@@ -616,6 +618,48 @@ remove_drops_state(Port, Dir) ->
     after
         gen_tcp:close(LSock)
     end.
+
+review_followups(Port) ->
+    %% a wildcard CORS origin opens reads, it never disables CSRF protection
+    application:set_env(edl_api, cors_origins, <<"*">>),
+    {403, _} = patch(Port, "/api/config", #{<<"max_upload_rate">> => 3},
+                     [{"origin", "http://evil.example"}]),
+    application:unset_env(edl_api, cors_origins),
+    %% an allow-listed proxy host keeps loopback access working
+    application:set_env(edl_api, allowed_hosts, [<<"proxy.example">>]),
+    {200, _} = patch(Port, "/api/config", #{<<"max_upload_rate">> => 0},
+                     [{"origin", iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port)])}]),
+    application:unset_env(edl_api, allowed_hosts),
+    %% URL credentials never reach a status snapshot
+    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}, {reuseaddr, true}]),
+    {ok, HPort} = inet:port(LSock),
+    try
+        Url = iolist_to_binary(["http://user:secret@127.0.0.1:", integer_to_binary(HPort), "/x.bin"]),
+        {201, #{<<"id">> := Id}} = post(Port, "/api/downloads", "application/json",
+                                         json:encode(#{<<"url">> => Url}), []),
+        {200, Status} = get(Port, "/api/downloads/" ++ binary_to_list(Id)),
+        ?assertEqual(iolist_to_binary(["http://127.0.0.1:", integer_to_binary(HPort), "/x.bin"]),
+                     maps:get(<<"url">>, Status)),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id))
+    after
+        gen_tcp:close(LSock)
+    end,
+    %% a magnet link starts a metadata-only download (no peers: it waits)
+    InfoHash = binary:copy(<<16#5A>>, 20),
+    Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
+    {201, #{<<"id">> := MId}} = post(Port, "/api/downloads", "application/json",
+                                      json:encode(#{<<"magnet">> => Magnet}), []),
+    ?assertEqual(MId, edl_hex:encode(InfoHash)),
+    {200, #{<<"state">> := <<"metadata">>, <<"protocol">> := <<"bittorrent">>,
+            <<"metadata_pieces">> := 0}} = get(Port, "/api/downloads/" ++ binary_to_list(MId)),
+    {409, #{<<"error">> := <<"already_exists">>}} =
+        post(Port, "/api/downloads", "application/json",
+             json:encode(#{<<"url">> => Magnet}), []),
+    {400, #{<<"error">> := _}} =
+        post(Port, "/api/downloads", "application/json",
+             json:encode(#{<<"magnet">> => <<"magnet:?xt=urn:btmh:1220abcd">>}), []),
+    {404, _} = get(Port, "/api/downloads/" ++ binary_to_list(MId) ++ "/files"),
+    {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(MId)).
 
 %%-----------------------------------------------------------------------------
 %% Helpers
