@@ -170,7 +170,7 @@ handle_handshake(Sock, Data) ->
                     case edl_bt_torrent:peer_spec(TorrentPid) of
                         #{info_hash := InfoHash, peer_id := PeerId} = Spec ->
                             case gen_tcp:send(Sock,
-                                              edl_bt_wire:encode_handshake(<<0:64>>, InfoHash, PeerId)) of
+                                              edl_bt_wire:encode_handshake(<<0:40, 16#10:8, 0:8, 0:8>>, InfoHash, PeerId)) of
                                 ok ->
                                     case edl_bt_peer:start_inbound(TorrentPid, Spec) of
                                         {ok, Peer} ->

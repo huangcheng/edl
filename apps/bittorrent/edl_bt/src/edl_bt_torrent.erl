@@ -36,6 +36,7 @@
 -define(UT_METADATA, 1).         %% our extension id for ut_metadata (BEP-9)
 -define(METADATA_OUTSTANDING, 4). %% metadata pieces requested per peer at once
 -define(METADATA_TIMEOUT, 10000). %% ms before an unanswered metadata request is retried elsewhere
+-define(MAX_PARKED_HAVES, 4096). %% parked haves per peer while the metadata is unknown
 
 -record(state, {
     id :: binary(),
@@ -263,7 +264,7 @@ finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := 
         true ->
             case edl_bt_metainfo:from_info(Raw, Trackers) of
                 {ok, MI} ->
-                    ok = filelib:ensure_dir(filename:join([StateDir, <<Id/binary, ".info">>])),
+                    _ = filelib:ensure_dir(filename:join([StateDir, <<Id/binary, ".info">>])),
                     _ = file:write_file(filename:join([StateDir, <<Id/binary, ".info">>]), Raw),
                     edl_events:notify(#{<<"type">> => <<"metadata_completed">>,
                                        <<"id">> => Id,
@@ -292,8 +293,8 @@ metadata_failed(#state{id = Id, metadata = Meta, state_dir = StateDir} = S, Reas
             notify_state(publish_status(set_error_status(
                        S#state{metadata = Fresh, error = {metadata, Reason}})));
         false ->
-            stop_peers(S#state{metadata = Fresh}),
-            start_metadata(S#state{metadata = Fresh, peers = #{}})
+            S1 = stop_peers(S#state{metadata = Fresh}),
+            start_metadata(S1#state{peers = #{}, tried = #{}})
     end.
 
 %% Ask the peers that advertised ut_metadata for the missing pieces, at
@@ -349,11 +350,19 @@ handle_metadata_msg(Pid, Payload, #state{status = Status} = S) ->
         {ok, 1, Piece, TotalSize, Data} when Status =:= metadata ->
             accept_metadata(Pid, Piece, TotalSize, Data, S);
         {ok, 2, Piece, _, _} when Status =:= metadata ->
-            %% rejected: try another peer for that piece
-            #state{metadata = Meta} = S,
-            Refused = maps:update_with(Piece, fun(L) -> lists:usort([Pid | L]) end, [], maps:get(refused, Meta, #{})),
-            request_metadata(S#state{metadata = Meta#{requested => maps:remove(Piece, maps:get(requested, Meta)),
-                                                      refused => Refused}});
+            #state{metadata = #{size := Known}} = S,
+            case is_integer(Known) andalso Piece >= edl_bt_ext:metadata_pieces(Known) of
+                true ->
+                    %% out-of-range rejects are ignored: they must not grow
+                    %% the refused map
+                    S;
+                false ->
+                    %% rejected: try another peer for that piece
+                    #state{metadata = Meta} = S,
+                    Refused = maps:update_with(Piece, fun(L) -> lists:usort([Pid | L]) end, [], maps:get(refused, Meta, #{})),
+                    request_metadata(S#state{metadata = Meta#{requested => maps:remove(Piece, maps:get(requested, Meta)),
+                                                              refused => Refused}})
+            end;
         {ok, _, _, _, _} ->
             %% data or rejects we never asked for
             S;
@@ -369,7 +378,7 @@ serve_metadata(Pid, Piece, #state{metainfo = MI, peers = Peers, id = Id} = S) ->
             end,
     Reply = case {ExtId, MI} of
                 {undefined, _} -> none;
-                {_, #{info_raw := Raw}} ->
+                {_, #{info_raw := Raw}} when byte_size(Raw) =< (4 bsl 20) ->
                     Size = byte_size(Raw),
                     case Piece < edl_bt_ext:metadata_pieces(Size) of
                         true ->
@@ -391,8 +400,17 @@ serve_metadata(Pid, Piece, #state{metainfo = MI, peers = Peers, id = Id} = S) ->
 %% announced total; anything else marks the peer as unreliable for it.
 accept_metadata(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
     Known = maps:get(size, Meta),
-    SizeOk = (Known =:= undefined orelse Known =:= TotalSize)
-        andalso is_integer(TotalSize) andalso TotalSize > 0 andalso TotalSize =< (4 bsl 20),
+    case is_integer(Known) andalso Known =/= TotalSize of
+        true ->
+            %% peers disagree about the metadata: the first size was wrong
+            %% or a peer is lying; start over instead of pinning either
+            metadata_failed(S, {metadata_size_mismatch, Known, TotalSize});
+        false ->
+            accept_metadata_1(Pid, Piece, TotalSize, Data, S)
+    end.
+
+accept_metadata_1(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
+    SizeOk = is_integer(TotalSize) andalso TotalSize > 0 andalso TotalSize =< (4 bsl 20),
     PieceLen = case SizeOk of
                    true -> try {ok, element(2, edl_bt_ext:metadata_piece(TotalSize, Piece))}
                          catch _:_ -> error end;
@@ -532,11 +550,10 @@ handle_call(resume, _From, #state{status = Status} = S) when Status =/= paused, 
     {reply, ok, S};
 handle_call(resume, _From, #state{status = paused, metainfo = undefined} = S) ->
     cancel_timer(S#state.announce_timer),
-    cancel_timer(S#state.choke_timer),
     ChokeTimer = arm_choke_timer(S),
-    S1 = notify_state(publish_status(start_metadata(
-                     S#state{status = metadata, announce_timer = undefined, choke_timer = ChokeTimer}))),
-    {reply, ok, S1#state{choke_timer = undefined}};
+    S0 = S#state{status = metadata, announce_timer = undefined, choke_timer = ChokeTimer, tried = #{}},
+    S1 = notify_state(publish_status(start_metadata(stop_peers(S0)))),
+    {reply, ok, S1};
 handle_call(resume, _From, #state{checking = true} = S) ->
     ChokeTimer = arm_choke_timer(S),
     S1 = S#state{status = checking, choke_timer = ChokeTimer},
@@ -546,7 +563,8 @@ handle_call(resume, _From, #state{status = error, metainfo = undefined} = S) ->
     %% a failed metadata fetch is retried from peers
     cancel_timer(S#state.choke_timer),
     Meta = (S#state.metadata)#{attempts => 0, requested => #{}, refused => #{}},
-    S1 = notify_state(start_metadata(S#state{status = metadata, metadata = Meta, peers = #{}})),
+    S0 = stop_peers(S#state{status = metadata}),
+    S1 = notify_state(start_metadata(S0#state{metadata = Meta, tried = #{}})),
     {reply, ok, S1#state{choke_timer = undefined}};
 handle_call(resume, _From, #state{status = error} = S) ->
     %% a failed check (or a crashed worker) is retried from scratch
@@ -1122,8 +1140,16 @@ do_peer_msg(Pid, {bitfield, Bits}, #state{metainfo = undefined} = S) ->
     %% the piece count is unknown until the metadata arrives: keep the
     %% bitfield and apply it then
     update_peer(Pid, fun(P) -> P#{pending_bitfield => Bits} end, S);
-do_peer_msg(Pid, {have, Index}, #state{metainfo = undefined} = S) ->
-    update_peer(Pid, fun(P) -> P#{pending_haves => [Index | maps:get(pending_haves, P, [])]} end, S);
+do_peer_msg(Pid, {have, Index}, #state{metainfo = undefined} = S) when Index < ?MAX_PARKED_HAVES ->
+    %% parked until the piece count is known; deduplicated and bounded so
+    %% a peer cannot grow the list without limit
+    update_peer(Pid, fun(P) ->
+                             Haves = maps:get(pending_haves, P, []),
+                             case lists:member(Index, Haves) of
+                                 true -> P;
+                                 false -> P#{pending_haves => [Index | Haves]}
+                             end
+                     end, S);
 do_peer_msg(Pid, {bitfield, Bits}, #state{piece_count = Count} = S) ->
     case edl_bt_piece:from_bitfield(Bits, Count) of
         {ok, PeerHave} ->
@@ -1187,14 +1213,12 @@ do_peer_msg(Pid, {extended, 0, Payload}, #state{id = Id} = S) ->
             S
     end;
 do_peer_msg(Pid, {extended, ExtId, Payload}, #state{peers = Peers} = S) ->
-    %% route by the id the peer assigned to ut_metadata in its handshake;
-    %% unknown ids and peers without a handshake are ignored (BEP-10)
+    %% BEP-10: a peer addresses an extension by the id WE advertised in our
+    %% extended handshake; its own `m` table is what we use when sending
+    %% to it. Unknown ids and peers without a handshake are ignored.
     case maps:find(Pid, Peers) of
-        {ok, #{ext := M}} when is_map(M), is_integer(ExtId) ->
-            case maps:get(<<"ut_metadata">>, M, undefined) of
-                ExtId -> handle_metadata_msg(Pid, Payload, S);
-                _ -> S
-            end;
+        {ok, Peer} when is_map(Peer), ExtId =:= ?UT_METADATA ->
+            handle_metadata_msg(Pid, Payload, S);
         _ ->
             S
     end;

@@ -3,7 +3,9 @@
 %% unchokes, and serves requested blocks from the provided payload. With
 %% `info_raw` (the raw bencoded info dict) it also speaks BEP-10/9: it sets
 %% the extension-protocol bit, sends an extended handshake and serves the
-%% metadata pieces, which is what a magnet-only download needs.
+%% metadata pieces, which is what a magnet-only download needs. Its own
+%% ut_metadata id is 3 (not 1) so the test proves BEP-10 routing both ways:
+%% requests to it carry 3, its replies carry the id edl advertised (1).
 -module(edl_bt_test_peer).
 -export([start/3, start/4, stop/1, addr/1]).
 
@@ -48,7 +50,7 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
                     case maps:get(info_raw, Opts, undefined) of
                         undefined -> ok;
                         Raw ->
-                            Hs = edl_bt_ext:encode_handshake(#{m => #{<<"ut_metadata">> => 1},
+                            Hs = edl_bt_ext:encode_handshake(#{m => #{<<"ut_metadata">> => 3},
                                                                 metadata_size => byte_size(Raw)}),
                             ok = gen_tcp:send(Sock, edl_bt_wire:encode({extended, 0, Hs}))
                     end,
@@ -75,8 +77,8 @@ serve_loop(Sock, Data, PieceLength, Opts) ->
                     Block = binary:part(Piece, Begin, BlockLen),
                     gen_tcp:send(Sock, edl_bt_wire:encode({piece, Index, Begin, Block})),
                     serve_loop(Sock, Data, PieceLength, Opts);
-                %% BEP-9: our ut_metadata id is 1; serve requested pieces
-                {ok, <<20:8, 1:8, Payload/binary>>} ->
+                %% BEP-9: requests to us carry our ut_metadata id (3)
+                {ok, <<20:8, 3:8, Payload/binary>>} ->
                     case maps:get(info_raw, Opts, undefined) of
                         Raw when is_binary(Raw) ->
                             case edl_bt_ext:decode_metadata(Payload) of

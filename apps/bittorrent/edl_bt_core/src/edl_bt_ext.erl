@@ -77,13 +77,15 @@ decode_metadata(Bin) ->
                   field(Dict, <<"total_size">>, fun int_field/1, undefined)} of
                 {{ok, 1}, {ok, Piece}, {ok, TotalSize}} when is_integer(TotalSize) ->
                     {ok, 1, Piece, TotalSize, Data};
+                {{ok, 1}, {ok, _Piece}, Err} when element(1, Err) =:= error ->
+                    %% data without a usable total_size
+                    Err;
                 {{ok, MsgType}, {ok, Piece}, _} when MsgType =:= 0; MsgType =:= 2 ->
                     {ok, MsgType, Piece, undefined, Data};
                 {{ok, _}, {ok, _}, _} ->
                     {error, {bad_ext, <<"msg_type">>, maps:get(<<"msg_type">>, Dict)}};
                 {Err, _, _} when element(1, Err) =:= error -> Err;
-                {_, Err, _} when element(1, Err) =:= error -> Err;
-                {_, _, Err} -> Err
+                {_, Err, _} when element(1, Err) =:= error -> Err
             end;
         _ ->
             {error, {bad_ext, metadata, Bin}}
