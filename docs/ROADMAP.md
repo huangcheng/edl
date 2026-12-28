@@ -216,7 +216,10 @@ documented, and exposes bandwidth limits and BitTorrent file selection.
   `{"max_download_rate": n, "max_upload_rate": n}`.
 - Enforcement: BitTorrent peer sockets (pace outgoing sends with a
   queue + timer; throttle incoming by gating `{active, once}` on tokens);
-  HTTP/FTP/ed2k workers use the same limiter API.
+  HTTP/FTP workers use the same limiter (the coordinator grants each
+  chunk; ed2k is pending). Limits changed globally apply to downloads
+  added afterwards; per-download limits apply at once. Omitted keys in a
+  per-download PATCH keep their value.
 
 **File selection (BitTorrent)**
 
@@ -404,14 +407,19 @@ M8 lands).
 
 ### Acceptance
 
-- [ ] In-test HTTP server covers plain GET, ranged 206, chunked,
-      redirects, `Content-Disposition`, ETag, and a range-ignoring server:
-      full download, segmented download, kill-and-resume in each mode,
-      stale validator restarts cleanly, pause/resume.
+- [x] In-test HTTP server covers plain GET, ranged 206, ETag and a
+      range-ignoring server: full download, segmented download (streamed
+      to disk before completion), resume after a failed probe, stale
+      validator restarts cleanly, pause during a pending probe, 404
+      status, rate limit (`apps/http/edl_http/test`).
+- [ ] Remaining: chunked transfer-coding, redirects, `Content-Disposition`,
+      kill-and-resume per mode.
 - [ ] HTTPS test with a local CA: `verify_peer` on, untrusted cert rejected.
-- [ ] In-test minimal FTP server (login, TYPE I, SIZE, EPSV/PASV, REST,
-      RETR): download, resume, pause/resume.
-- [ ] `POST /api/downloads {"url": ...}` for http/https/ftp works; status
+- [x] In-test minimal FTP server (login, TYPE I, SIZE, EPSV/PASV, REST,
+      RETR): download with size/progress, PASV fallback, truncated transfer
+      → error → resume, PASV bounce refused, rate limit, killed worker
+      (`apps/ftp/edl_ftp/test`).
+- [x] `POST /api/downloads {"url": ...}` for http/https/ftp works; status
       and SSE carry the right `protocol`; duplicate URL → 409; bad scheme
       → 400.
 - [ ] A slow/stalled download does not block API or other downloads.

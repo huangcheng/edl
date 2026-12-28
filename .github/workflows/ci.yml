@@ -40,3 +40,18 @@ jobs:
 
       - name: EUnit
         run: rebar3 eunit
+
+      # Every app's suite must also run standalone (AGENTS.md); a suite
+      # eunit cannot discover would silently run zero tests here.
+      - name: EUnit per app
+        run: |
+          set -e
+          for app in edl_core edl_engine edl_api edl_daemon edl_bt_core edl_bt edl_bt_dht edl_http edl_ftp edl_ed2k; do
+            echo "== $app"
+            out="$(rebar3 eunit --app="$app" 2>&1)"
+            echo "$out" | tail -n 3
+            if echo "$out" | grep -q "There were no tests to run" && [ "$app" != "edl_daemon" ] && [ "$app" != "edl_bt_dht" ]; then
+              echo "::error::no tests discovered for $app"
+              exit 1
+            fi
+          done

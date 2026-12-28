@@ -11,9 +11,9 @@ output or artifacts. See [Privacy is a hard constraint](#privacy-is-a-hard-const
 ## What this project is
 
 edl is a headless downloader daemon with one HTTP API (REST + SSE) for
-BitTorrent, ed2k, HTTP/HTTPS and FTP. The current implementation is a
-walking skeleton with a working BitTorrent v1 core; ed2k, HTTP and FTP are
-placeholders for later milestones.
+BitTorrent, ed2k, HTTP/HTTPS and FTP. BitTorrent v1, HTTP/HTTPS and FTP
+downloads work end to end behind the one API; ed2k has codecs only and
+DHT is a placeholder for later milestones.
 
 - User-facing documentation: `README.md`
 - Milestone plans, specs and acceptance criteria: `docs/ROADMAP.md`
@@ -34,8 +34,8 @@ apps/
 │   ├── edl_bt/        behavior: torrent/peer processes, announcer,
 │   │                  storage, inbound listener
 │   └── edl_bt_dht/    DHT placeholder (M7)
-├── http/edl_http/     HTTP/HTTPS placeholder (M6)
-├── ftp/edl_ftp/       FTP placeholder (M6)
+├── http/edl_http/     HTTP/HTTPS downloads (streamed, segmented, resume)
+├── ftp/edl_ftp/       FTP downloads (EPSV/PASV, REST resume)
 └── ed2k/edl_ed2k/     ed2k placeholder (M8)
 ```
 
@@ -94,10 +94,14 @@ be complete git checkouts at the pinned versions if used.
 
 ## API rules
 
-- The API currently has **no authentication**; bind it to loopback or a
-  trusted reverse proxy.
-- Mutating requests reject cross-site browser origins (`Origin` /
-  `Sec-Fetch-Site`) as CSRF hardening.
+- The API runs without authentication unless `edl_api.auth_token` is set;
+  bind it to loopback or a trusted reverse proxy.
+- Mutating requests from browsers must be same-origin or come from an
+  origin in `edl_api.cors_origins` (`Origin` / `Sec-Fetch-Site`); on a
+  loopback listener a browser request must also carry a loopback `Host`
+  (or one in `edl_api.allowed_hosts`) — the DNS-rebinding defence.
+- Error replies go through `edl_api_json:reply_error/3`, the single place
+  that maps engine reasons to status codes and renders them UTF-8-safe.
 - Request bodies are capped by `edl_api.max_body` (default 20 MB); larger
   bodies return 413.
 - Use the shared JSON error shape (`{"error": ...}`) and map `not_found` to
@@ -256,11 +260,12 @@ interoperable client, not a subset:
 
 ## Current status and next work
 
-- BitTorrent v1 core works end to end; inbound peer listening and async
-  resume hash-checking have landed.
-- Still open in M3: upload choking algorithm, rarest-first piece selection,
-  endgame mode.
-- ed2k, HTTP/HTTPS, FTP and DHT remain placeholders; see
+- BitTorrent v1 core, HTTP/HTTPS and FTP downloads work end to end; inbound
+  peer listening, async resume hash-checking and streaming URL downloads
+  have landed.
+- Still open in M3/M6: rarest-first piece selection, HTTP redirects and
+  web seeds, FTP in CI on IPv6.
+- ed2k has link/hash codecs only; DHT is a placeholder; see
   `docs/ROADMAP.md` for the approved stage specs.
 - Do not implement future milestones speculatively; follow the roadmap and
   keep each change within its milestone's acceptance criteria.

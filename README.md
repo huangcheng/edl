@@ -38,8 +38,8 @@ apps/
 │   │                  wire codec, piece math, HTTP+UDP tracker codecs
 │   ├── edl_bt/        behavior: torrent + peer processes, announcer, storage
 │   └── edl_bt_dht/    BEP-5 Kademlia + BEP-42 (placeholder, M7)
-├── http/          edl_http/   HTTP/HTTPS handler (placeholder, M6)
-├── ftp/           edl_ftp/    FTP handler (placeholder, M6)
+├── http/          edl_http/   HTTP/HTTPS downloads: ranged segmented transfers
+├── ftp/           edl_ftp/    FTP downloads: EPSV/PASV with REST resume
 └── ed2k/          edl_ed2k/   eDonkey2000 handler (placeholder, M8)
 ```
 
@@ -128,14 +128,15 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
 | `edl_engine.state_dir` | `"./state"` | resume state for URL downloads |
 | `edl_engine.http_connections` | `4` | segmented HTTP/HTTPS connections |
-| `edl_engine.allowed_dirs` | `[]` | directories the API `dir` option may write to; empty = unrestricted |
-| `edl_engine.max_download_rate` | `0` | global download limit in KiB/s (0 = unlimited) |
-| `edl_engine.max_upload_rate` | `0` | global upload limit in KiB/s (0 = unlimited) |
+| `edl_engine.allowed_dirs` | `[]` | directories `download_dir` and the API `dir` option may write to (paths are normalised, so `..` cannot escape); empty = unrestricted |
+| `edl_engine.max_download_rate` | `0` | global download limit in KiB/s (0 = unlimited); applies to downloads added after a change |
+| `edl_engine.max_upload_rate` | `0` | global upload limit in KiB/s (0 = unlimited; BitTorrent); applies to downloads added after a change |
 | `edl_api.ip` | `{127,0,0,1}` | API bind address |
 | `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
 | `edl_api.max_body` | `20000000` | maximum request body bytes; larger uploads get 413 |
-| `edl_api.auth_token` | unset | when set, all `/api/*` routes except `/api/health` require `Authorization: Bearer <token>`; SSE also accepts `?token=` |
-| `edl_api.cors_origins` | `[]` | allowed browser origins (exact match, or `"*"`); empty = no CORS headers |
+| `edl_api.auth_token` | unset | when set, all `/api/*` routes except `/api/health` require `Authorization: Bearer <token>`; SSE also accepts `?token=`. A value of any other type than string/binary refuses every request |
+| `edl_api.cors_origins` | `[]` | browser origins allowed to use the API from another site (exact match, or `"*"`); empty = same-origin only. Allow-listed origins may also mutate |
+| `edl_api.allowed_hosts` | `[]` | Host names a browser request may carry; empty = `localhost`, `127.0.0.1`, `::1` when the listener is on loopback, any when it is not. Set it for a reverse proxy |
 | `edl_daemon.log_dir` | `"./log"` | rotating log directory |
 | `edl_daemon.log_level` | `info` | logger level |
 
@@ -158,8 +159,12 @@ folder becomes the new default for the next task; set it to `false` to keep
 using the configured default. `GET`/`PATCH /api/config` reads and updates
 `download_dir` and `remember_last_dir` at runtime.
 
-> ⚠️ The API has **no authentication yet** — keep it on loopback or behind
-> a trusted reverse proxy until M4 lands.
+> ⚠️ The API runs **without authentication by default** — keep it on
+> loopback, set `edl_api.auth_token`, or put it behind a trusted reverse
+> proxy. Browser-originated requests are CSRF-checked (same-origin or
+> `cors_origins`-listed only) and, on a loopback listener, must carry a
+> loopback `Host` (DNS-rebinding defence; declare a proxy in
+> `allowed_hosts`).
 
 ## HTTP API
 
@@ -170,11 +175,11 @@ which handler owns it.
 |---|---|---|
 | GET | `/api/health` | liveness probe |
 | GET | `/api/openapi.json` | OpenAPI 3.1 description |
-| GET/PATCH | `/api/config` | global bandwidth limits (KiB/s; 0 = unlimited) |
-| GET | `/api/downloads` | list all downloads with status |
-| POST | `/api/downloads` | add a download (JSON below, or raw `.torrent` body) |
-| GET/PATCH | `/api/downloads/:id` | status / per-download bandwidth limits |
-| DELETE | `/api/downloads/:id` | remove download (files are kept) |
+| GET/PATCH | `/api/config` | download folder and global bandwidth limits (KiB/s; 0 = unlimited; applies to downloads added afterwards) |
+| GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
+| POST | `/api/downloads` | add a download (JSON below, or raw `.torrent` body); 409 when it already exists |
+| GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` is BitTorrent only) |
+| DELETE | `/api/downloads/:id` | remove download (files are kept; URL resume state is dropped) |
 | GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
 | POST | `/api/downloads/:id/pause` | pause |
 | POST | `/api/downloads/:id/resume` | resume |
@@ -201,7 +206,10 @@ curl -X POST http://127.0.0.1:37878/api/downloads \
 
 Optional `"peers": [["1.2.3.4", 6881]]` seeds explicit BitTorrent peers.
 `id` is the lowercase hex info_hash for BitTorrent, or the SHA-1 hex of the
-canonical URL for HTTP/HTTPS/FTP.
+canonical URL (scheme/host lower-cased, default port and fragment dropped)
+for HTTP/HTTPS/FTP, so spellings of one resource share one download. URL
+downloads stream to disk chunk by chunk, honour the download rate limit,
+and re-probe on resume (a changed size/ETag restarts from zero).
 
 Events (SSE) — why SSE instead of WebSocket or WebRTC: the push traffic is
 strictly server→client; commands are plain REST request/response, so a
@@ -210,9 +218,12 @@ and you can debug it with `curl -N`:
 
 ```sh
 curl -N http://127.0.0.1:37878/api/events
+# data: {"type":"download_added","id":"...","protocol":"bittorrent"}
 # data: {"type":"state_changed","id":"...","state":"downloading",...}
 # data: {"type":"piece_completed","id":"...","piece":7}
-# data: {"type":"download_completed","id":"...","info_hash":"..."}
+# data: {"type":"download_completed","id":"...","protocol":"bittorrent",...}
+# data: {"type":"download_removed","id":"...","reason":"removed"}
+# every protocol emits download_added / state_changed / download_completed
 ```
 
 ## Protocol / BEP coverage
@@ -227,8 +238,8 @@ curl -N http://127.0.0.1:37878/api/events
 | BEP-5 / BEP-42 DHT + security | ⬜ M7 |
 | BEP-10 extension protocol · BEP-9 ut_metadata · BEP-11 PEX | ⬜ M7 |
 | BEP-6 fast extension · BEP-52 BitTorrent v2 | ⬜ M9 |
-| HTTP/HTTPS downloads | ⬜ M6 |
-| FTP downloads | ⬜ M6 |
+| HTTP/HTTPS downloads | ✅ M6 (streamed, segmented, resume; no web seeds) |
+| FTP downloads | ✅ M6 (EPSV/PASV, REST resume, rate limit) |
 | ed2k (server + Kad) | ⬜ M8 |
 
 Spec-alignment strategy: golden test vectors per BEP (byte-exact codecs)
@@ -237,7 +248,8 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 ## Current limitations (honest list)
 
-- **No DHT / PEX / magnet metadata exchange yet** (M7); magnets need a
+- **No DHT / PEX / magnet metadata exchange yet** (M7); magnets are
+  not accepted yet — add a
   `.torrent` file or explicit seed peers. Extension-protocol and
   fast-extension codecs are present but not wired into transfers.
 - **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
@@ -247,12 +259,15 @@ clients (e.g. transmission-daemon) are planned for CI.
   (M11); each daemon runs independently.
 - **No MCP server yet**: agents must use the REST API (M12).
 - **No dashboard yet**: humans use the REST API directly (M13).
-- **FTP REST resume is implemented but not yet covered by an integration
-  test**; HTTP/HTTPS resume is stateful.
-- **Add returns immediately**: resume hash-checking runs in the background
-  (`state: "checking"` until it finishes).
+- **HTTPS to origins/tracker needs a system CA store**; without one the
+  request fails instead of running unverified.
+- **Add returns immediately**: file layout creation and resume hash-checking
+  run in the background (`state: "checking"` until it finishes; a failed
+  check is reported as `state: "error"` and retried by `resume`).
 - **Resume re-hashes files** at startup (no fast-resume state file yet).
-- **No API authentication**, no HTTPS, no CORS (loopback only).
+- **Bandwidth limits apply to new downloads** when changed globally; use the
+  per-download endpoint for running ones. Upload limits are BitTorrent only.
+- **API without TLS**: terminate TLS at a reverse proxy for remote use.
 - **Windows service**: scripts are provided in `packaging/windows/`; verify
   on a real Windows host before deployment.
 
