@@ -1,0 +1,103 @@
+%% Kademlia routing table (BEP-5): one bucket per shared-prefix length
+%% between our node ID and a node's ID (0..159), at most K entries per
+%% bucket, newest last. A node that would land in a full bucket is not
+%% added; the caller gets the bucket's oldest entry to ping instead (a
+%% live oldest node means the bucket stays full; a dead one is replaced).
+%% Pure module: no clock (callers pass timestamps), no I/O.
+%%
+%% Table: #{own => Id, buckets => #{Index => [Entry]}}
+%% Entry: {Id, Addr, Port, LastSeenMs}
+-module(edl_bt_dht_table).
+
+-export([bucket_index/2, closest/3, contains/2, insert/3, new/1, oldest/2, remove/2, size/1, touch/3]).
+
+-define(K, 8).
+
+-type id() :: binary().
+-type entry() :: {id(), inet:ip_address(), inet:port_number(), integer()}.
+-type table() :: #{own := id(), buckets := #{non_neg_integer() => [entry()]}}.
+
+-spec new(id()) -> table().
+new(OwnId) when byte_size(OwnId) =:= 20 ->
+    #{own => OwnId, buckets => #{}}.
+
+%% The bucket a node belongs to: the number of leading bits its ID shares
+%% with ours (0..159); our own ID never maps to a bucket.
+-spec bucket_index(table() | id(), id()) -> non_neg_integer().
+bucket_index(#{own := Own}, Id) -> bucket_index(Own, Id);
+bucket_index(Own, Id) when byte_size(Own) =:= 20, byte_size(Id) =:= 20 ->
+    leading_zeros(Own, Id, 0).
+
+leading_zeros(<<A:1, OwnRest/bitstring>>, <<A:1, IdRest/bitstring>>, N) ->
+    leading_zeros(OwnRest, IdRest, N + 1);
+leading_zeros(_Own, _Id, N) ->
+    N.
+
+%% Insert a node (or refresh it). {full, Oldest, Table} when the bucket
+%% is full and the node is not in it.
+-spec insert(table(), {id(), inet:ip_address(), inet:port_number()}, integer()) ->
+    {ok, table()} | {full, entry(), table()}.
+insert(#{buckets := Buckets} = T, {Id, Addr, Port}, Now) when byte_size(Id) =:= 20 ->
+    case {Id =:= maps:get(own, T), find(Id, T)} of
+        {true, _} ->
+            {ok, T};
+        {false, {ok, _Old}} ->
+            {ok, touch(T, Id, Now)};
+        {false, error} ->
+            Index = bucket_index(T, Id),
+            Bucket = maps:get(Index, Buckets, []),
+            case length(Bucket) < ?K of
+                true ->
+                    {ok, T#{buckets := maps:put(Index, Bucket ++ [{Id, Addr, Port, Now}], Buckets)}};
+                false ->
+                    [Oldest | _] = Bucket,
+                    {full, Oldest, T}
+            end
+    end.
+
+-spec touch(table(), id(), integer()) -> table().
+touch(#{buckets := Buckets} = T, Id, Now) ->
+    maps:fold(fun(Index, Bucket, Acc) ->
+                        case [E || {I, _, _, _} = E <- Bucket, I =:= Id] of
+                            [{_, Addr, Port, _}] ->
+                                Rest = [E || {I, _, _, _} = E <- Bucket, I =/= Id],
+                                Acc#{buckets := maps:put(Index, Rest ++ [{Id, Addr, Port, Now}], maps:get(buckets, Acc))};
+                            [] ->
+                                Acc
+                        end
+                end, T, Buckets).
+
+-spec remove(table(), id()) -> table().
+remove(#{buckets := Buckets} = T, Id) ->
+    T#{buckets := maps:map(fun(_Index, Bucket) ->
+                                   [E || {I, _, _, _} = E <- Bucket, I =/= Id]
+                           end, Buckets)}.
+
+-spec contains(table(), id()) -> boolean().
+contains(T, Id) ->
+    find(Id, T) =/= error.
+
+-spec oldest(table(), non_neg_integer()) -> entry() | undefined.
+oldest(#{buckets := Buckets}, Index) ->
+    case maps:get(Index, Buckets, []) of
+        [] -> undefined;
+        [First | _] -> First
+    end.
+
+%% The K entries closest to Target by XOR distance.
+-spec closest(table() | [entry()], id(), pos_integer()) -> [entry()].
+closest(#{buckets := Buckets}, Target, K) ->
+    closest(lists:append(maps:values(Buckets)), Target, K);
+closest(Entries, Target, K) when byte_size(Target) =:= 20 ->
+    Sorted = lists:sort([{edl_bt_krpc:distance(Id, Target), E} || {Id, _, _, _} = E <- Entries]),
+    [E || {_, E} <- lists:sublist(Sorted, K)].
+
+-spec size(table()) -> non_neg_integer().
+size(#{buckets := Buckets}) ->
+    lists:sum([length(B) || B <- maps:values(Buckets)]).
+
+find(Id, #{buckets := Buckets}) ->
+    case [E || Bucket <- maps:values(Buckets), {I, _, _, _} = E <- Bucket, I =:= Id] of
+        [E] -> {ok, E};
+        [] -> error
+    end.

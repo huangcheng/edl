@@ -1,8 +1,8 @@
 {application, edl_bt_dht, [
-    {description, "BitTorrent DHT (BEP-5, BEP-42) - placeholder until milestone M7"},
+    {description, "BitTorrent DHT (BEP-5 with the BEP-42 security model): KRPC codec, routing table and node"},
     {vsn, "0.1.0"},
     {registered, []},
-    {applications, [kernel, stdlib]},
+    {applications, [kernel, stdlib, crypto, edl_core, edl_bt_core]},
     {env, []},
     {modules, []},
     {links, []}
