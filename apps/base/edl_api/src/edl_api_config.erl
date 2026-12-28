@@ -39,7 +39,9 @@ from_json(Req0, State) ->
                     edl_api_json:reply(Req, State, 400, edl_api_json:error(<<"invalid JSON">>))
             end;
         {error, too_large} ->
-            edl_api_json:reply(Req0, State, 413, edl_api_json:error(<<"request body too large">>))
+            edl_api_json:reply(Req0, State, 413, edl_api_json:error(<<"request body too large">>));
+        {error, request_timeout} ->
+            edl_api_json:reply(Req0, State, 408, edl_api_json:error(<<"request body did not arrive in time">>))
     end.
 
 config_json(Config) ->

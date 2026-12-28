@@ -13,11 +13,12 @@ mk_tmp_dir(0) ->
 mk_tmp_dir(Attempts) ->
     Base = unicode:characters_to_binary(os:getenv("TEMP", "/tmp")),
     Name = <<"edl_api_test_",
-             (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+             (integer_to_binary(erlang:unique_integer([positive])))/binary, "_",
+             (list_to_binary(os:getpid()))/binary>>,
     Dir = filename:join(Base, Name),
     case file:make_dir(Dir) of
         ok -> Dir;
-        {error, eexists} -> mk_tmp_dir(Attempts - 1);
+        {error, eexist} -> mk_tmp_dir(Attempts - 1);
         {error, Reason} -> erlang:error({make_tmp_dir, Reason})
     end.
 

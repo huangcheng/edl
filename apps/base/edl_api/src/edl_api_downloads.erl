@@ -2,7 +2,8 @@
 %% POST /api/downloads       -> add a download
 %%    JSON:      {"torrent": "<base64 .torrent>", "dir": "...", "peers": [["1.2.3.4", 6881]]}
 %%    Raw body:  application/x-bittorrent or application/octet-stream (.torrent bytes)
-%%    or        {"url": "http(s)://... | ftp://..."} for URL downloads
+%%    or        {"url": "http(s)://... | ftp://... | magnet:..."} for URL and
+%%              magnet downloads, or {"magnet": "magnet:..."}
 -module(edl_api_downloads).
 -export([init/2]).
 -export([allowed_methods/2, content_types_provided/2, content_types_accepted/2,
@@ -36,10 +37,24 @@ from_json(Req0, State) ->
     case edl_api_json:read_body(Req0, edl_api_json:max_body()) of
         {ok, Body, Req} ->
             case edl_api_json:decode_json(Body) of
+                {ok, #{<<"url">> := <<"magnet:", _/binary>> = Magnet} = Map} ->
+                    case opts_from(Map) of
+                        {ok, Opts} ->
+                            add_magnet(Req, State, Magnet, Opts);
+                        {error, Reason} ->
+                            edl_api_json:reply_error(Req, State, Reason)
+                    end;
                 {ok, #{<<"url">> := Url} = Map} when is_binary(Url) ->
                     case opts_from(Map) of
                         {ok, Opts} ->
                             add_url(Req, State, Url, Opts);
+                        {error, Reason} ->
+                            edl_api_json:reply_error(Req, State, Reason)
+                    end;
+                {ok, #{<<"magnet">> := Magnet} = Map} when is_binary(Magnet) ->
+                    case opts_from(Map) of
+                        {ok, Opts} ->
+                            add_magnet(Req, State, Magnet, Opts);
                         {error, Reason} ->
                             edl_api_json:reply_error(Req, State, Reason)
                     end;
@@ -56,11 +71,6 @@ from_json(Req0, State) ->
                             edl_api_json:reply(Req, State, 400,
                                                edl_api_json:error(<<"invalid base64 in 'torrent'">>))
                     end;
-                {ok, #{<<"magnet">> := _Magnet}} ->
-                    edl_api_json:reply(Req, State, 400,
-                                       edl_api_json:error(
-                                         <<"magnet links require metadata exchange (BEP-9), "
-                                           "not implemented yet; POST a .torrent file">>));
                 {ok, _} ->
                     edl_api_json:reply(Req, State, 400,
                                        edl_api_json:error(<<"expected JSON with a 'torrent' (base64) "
@@ -71,7 +81,9 @@ from_json(Req0, State) ->
             end;
         {error, too_large} ->
             edl_api_json:reply(Req0, State, 413,
-                               edl_api_json:error(<<"request body too large">>))
+                               edl_api_json:error(<<"request body too large">>));
+        {error, request_timeout} ->
+            edl_api_json:reply(Req0, State, 408, edl_api_json:error(<<"request body did not arrive in time">>))
     end.
 
 from_torrent(Req0, State) ->
@@ -80,7 +92,9 @@ from_torrent(Req0, State) ->
             add(Req, State, Body, #{});
         {error, too_large} ->
             edl_api_json:reply(Req0, State, 413,
-                               edl_api_json:error(<<"request body too large">>))
+                               edl_api_json:error(<<"request body too large">>));
+        {error, request_timeout} ->
+            edl_api_json:reply(Req0, State, 408, edl_api_json:error(<<"request body did not arrive in time">>))
     end.
 
 add(Req, State, TorrentBin, Opts) ->
@@ -95,6 +109,16 @@ add_url(Req, State, Url, Opts) ->
     case edl_engine:add_url(Url, Opts) of
         {ok, Id} ->
             edl_api_json:reply(Req, State, 201, #{<<"id">> => Id});
+        {error, Reason} ->
+            edl_api_json:reply_error(Req, State, Reason)
+    end.
+
+add_magnet(Req, State, Magnet, Opts) ->
+    case edl_engine:add_magnet(Magnet, Opts) of
+        {ok, Id} ->
+            edl_api_json:reply(Req, State, 201, #{<<"id">> => Id});
+        {error, {invalid_magnet, Reason}} ->
+            edl_api_json:reply(Req, State, 400, edl_api_json:error({invalid_magnet, Reason}));
         {error, Reason} ->
             edl_api_json:reply_error(Req, State, Reason)
     end.

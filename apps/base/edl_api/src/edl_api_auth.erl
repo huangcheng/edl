@@ -44,7 +44,15 @@ token() ->
         undefined -> undefined;
         <<>> -> undefined;
         Token when is_binary(Token) -> Token;
-        Token when is_list(Token), Token =/= [] -> unicode:characters_to_binary(Token);
+        Token when is_list(Token) ->
+            case unicode:characters_to_binary(Token) of
+                Bin when is_binary(Bin), Bin =/= <<>> -> Bin;
+                <<>> -> undefined;
+                _ ->
+                    logger:warning("edl: edl_api.auth_token is not valid Unicode; "
+                                   "refusing all requests until it is fixed"),
+                    misconfigured
+            end;
         Other ->
             logger:warning("edl: edl_api.auth_token has an unsupported type (~0p); "
                            "refusing all requests until it is fixed", [Other]),

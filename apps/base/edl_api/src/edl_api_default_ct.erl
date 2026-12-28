@@ -69,7 +69,9 @@ cross_site(Req) ->
 %% compare without their brackets (uri_string strips them, Cowboy keeps
 %% them).
 origin_allowed(Origin, Req) ->
-    CorsOk = edl_api_cors:allowed(Origin, application:get_env(edl_api, cors_origins, [])),
+    %% only an explicitly listed origin is trusted for mutations; the CORS
+    %% wildcard ("*") opens reads, it does not disable CSRF protection
+    CorsOk = edl_api_cors:allowed_exact(Origin, application:get_env(edl_api, cors_origins, [])),
     CorsOk orelse
         try uri_string:parse(Origin) of
             #{host := Host, scheme := Scheme} = Parsed ->
@@ -79,12 +81,19 @@ origin_allowed(Origin, Req) ->
                 end,
                 unbracket(Host) =:= unbracket(cowboy_req:host(Req))
                     andalso OriginPort =:= cowboy_req:port(Req)
-                    andalso Scheme =:= cowboy_req:scheme(Req);
+                    andalso same_scheme(Scheme, Req);
             _ ->
                 false
         catch
             _:_ -> false
         end.
+
+%% Cowboy reports the scheme as an atom or a binary depending on version.
+same_scheme(Scheme, Req) ->
+    case cowboy_req:scheme(Req) of
+        S when is_atom(S) -> Scheme =:= atom_to_binary(S);
+        S when is_binary(S) -> Scheme =:= S
+    end.
 
 unbracket(<<$[, Rest/binary>>) ->
     binary:replace(Rest, <<"]">>, <<>>, [global]);
@@ -106,10 +115,11 @@ host_allowed(Req) ->
     case Allowed =:= [] andalso not loopback_listener() of
         true -> true;
         false ->
-            case Allowed of
-                [] -> lists:member(Host, [<<"localhost">>, <<"127.0.0.1">>, <<"::1">>]);
-                _ -> lists:any(fun(A) -> unbracket(to_bin(A)) =:= Host end, Allowed)
-            end
+            %% loopback names are always safe on a loopback listener; the
+            %% allow-list adds a reverse proxy's host on top of them
+            (loopback_listener()
+                 andalso lists:member(Host, [<<"localhost">>, <<"127.0.0.1">>, <<"::1">>]))
+                orelse lists:any(fun(A) -> unbracket(to_bin(A)) =:= Host end, Allowed)
     end.
 
 loopback_listener() ->

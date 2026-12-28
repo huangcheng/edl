@@ -59,7 +59,9 @@ from_json(Req0, #{id := Id} = State) ->
                     edl_api_json:reply(Req, State, 400, edl_api_json:error(<<"invalid JSON">>))
             end;
         {error, too_large} ->
-            edl_api_json:reply(Req0, State, 413, edl_api_json:error(<<"request body too large">>))
+            edl_api_json:reply(Req0, State, 413, edl_api_json:error(<<"request body too large">>));
+        {error, request_timeout} ->
+            edl_api_json:reply(Req0, State, 408, edl_api_json:error(<<"request body did not arrive in time">>))
     end.
 
 file_json({Index, Path, Len, Priority}) ->
@@ -69,7 +71,9 @@ file_json({Index, Path, Len, Priority}) ->
       <<"priority">> => atom_to_binary(Priority)}.
 
 path_bin([]) -> <<>>;
-path_bin(Path) -> iolist_to_binary(lists:join(<<"/">>, Path)).
+path_bin(Path) ->
+    %% torrent paths may carry non-UTF-8 bytes; keep the JSON encodable
+    edl_api_json:utf8(iolist_to_binary(lists:join(<<"/">>, Path))).
 
 changes([], Acc) ->
     {ok, lists:reverse(Acc)};

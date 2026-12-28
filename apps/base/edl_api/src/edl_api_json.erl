@@ -35,7 +35,10 @@ download(#{} = D) ->
         <<"upload_limit">> => maps:get(upload_limit, D, 0),
         <<"error">> => optional(fun error_text/1, maps:get(error, D, undefined)),
         <<"announce_interval">> => optional(fun(V) -> V end, maps:get(announce_interval, D, undefined)),
-        <<"announce_error">> => optional(fun error_text/1, maps:get(announce_error, D, undefined))
+        <<"announce_error">> => optional(fun error_text/1, maps:get(announce_error, D, undefined)),
+        <<"metadata_size">> => maps:get(metadata_size, D, 0),
+        <<"metadata_pieces">> => maps:get(metadata_pieces, D, 0),
+        <<"metadata_have">> => maps:get(metadata_have, D, 0)
     };
 download(_) ->
     #{}.
@@ -98,10 +101,12 @@ max_body() ->
 %% (then the caller answers 413).
 -spec read_body(cowboy_req:req(), pos_integer()) ->
     {ok, binary(), cowboy_req:req()} | {error, too_large}.
-read_body(Req0, Max) ->
-    read_body(Req0, Max, 0, []).
+-define(MAX_IDLE_READS, 30).  %% consecutive empty reads (~1 s each) before 408
 
-read_body(Req0, Max, Got, Acc) ->
+read_body(Req0, Max) ->
+    read_body(Req0, Max, 0, [], 0).
+
+read_body(Req0, Max, Got, Acc, Idle) ->
     Remaining = erlang:max(1, Max - Got),
     case cowboy_req:read_body(Req0, #{length => Remaining, period => 1000}) of
         {ok, Data, Req} ->
@@ -110,11 +115,17 @@ read_body(Req0, Max, Got, Acc) ->
                 true -> {error, too_large};
                 false -> {ok, iolist_to_binary(lists:reverse([Data | Acc])), Req}
             end;
+        {more, <<>>, _Req} when Idle >= ?MAX_IDLE_READS ->
+            %% the client keeps the connection open without sending: a
+            %% body that never arrives must not pin the handler forever
+            {error, request_timeout};
+        {more, <<>>, Req} ->
+            read_body(Req, Max, Got, Acc, Idle + 1);
         {more, Data, Req} ->
             Got2 = Got + byte_size(Data),
             case Got2 > Max of
                 true -> {error, too_large};
-                false -> read_body(Req, Max, Got2, [Data | Acc])
+                false -> read_body(Req, Max, Got2, [Data | Acc], 0)
             end
     end.
 

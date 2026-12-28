@@ -6,7 +6,7 @@
 -module(edl_api_cors).
 -behaviour(cowboy_middleware).
 
--export([allowed/2, execute/2]).
+-export([allowed/2, allowed_exact/2, execute/2]).
 
 execute(Req, Env) ->
     case cowboy_req:header(<<"origin">>, Req) of
@@ -38,3 +38,9 @@ allowed(_Origin, Origins) when Origins =:= <<"*">> -> true;
 allowed(Origin, Origins) when is_list(Origins) ->
     lists:member(<<"*">>, Origins) orelse lists:member(Origin, Origins);
 allowed(_Origin, _Origins) -> false.
+
+%% Exact membership only: the wildcard is not a trust decision for
+%% cross-site mutations (see edl_api_default_ct).
+allowed_exact(_Origin, <<"*">>) -> false;
+allowed_exact(Origin, Origins) when is_list(Origins) -> lists:member(Origin, Origins);
+allowed_exact(_Origin, _Origins) -> false.
