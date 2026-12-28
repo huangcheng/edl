@@ -184,9 +184,10 @@ init(Opts) ->
                        tick = erlang:send_after(?TICK_INTERVAL, self(), tick)},
             self() ! bootstrap,
             %% the registered node's port is what torrents tell their peers
-            %% (BEP-5 port message); other instances leave it alone
+            %% (BEP-5 port message); other instances leave it alone. The
+            %% publisher is recorded so a stale shutdown cannot withdraw it.
             case maps:get(name, Opts, edl_bt_dht_node) of
-                edl_bt_dht_node -> _ = persistent_term:put({edl, dht_port}, Actual);
+                edl_bt_dht_node -> _ = persistent_term:put({edl, dht_port}, {self(), Actual});
                 _ -> ok
             end,
             {ok, S};
@@ -194,10 +195,13 @@ init(Opts) ->
             {stop, {udp_open, Reason}}
     end.
 
-%% The UDP port of the running node, undefined when it is not running.
+%% The UDP port of the registered node, undefined when it is not running.
 -spec port() -> inet:port_number() | undefined.
 port() ->
-    persistent_term:get({edl, dht_port}, undefined).
+    case persistent_term:get({edl, dht_port}, undefined) of
+        {_Publisher, Port} -> Port;
+        undefined -> undefined
+    end.
 
 open(Port) ->
     Opts = [binary, {active, true}, {reuseaddr, true}],
@@ -322,13 +326,13 @@ handle_info({'DOWN', _Ref, process, _Pid, _Reason}, S) ->
 handle_info(_Other, S) ->
     {noreply, S}.
 
-terminate(_Reason, #state{tick = Tick, sock = Sock, port = Port}) ->
+terminate(_Reason, #state{tick = Tick, sock = Sock}) ->
     _ = erlang:cancel_timer(Tick),
     gen_udp:close(Sock),
-    %% another instance may have published its port since (a restart
-    %% overlapping the old shutdown): only ours is withdrawn
+    %% withdraw only what this process published: a restarted node may
+    %% already have published its own port while this one shuts down
     case persistent_term:get({edl, dht_port}, undefined) of
-        Port -> _ = persistent_term:erase({edl, dht_port});
+        {Publisher, _} when Publisher =:= self() -> _ = persistent_term:erase({edl, dht_port});
         _ -> ok
     end,
     ok.

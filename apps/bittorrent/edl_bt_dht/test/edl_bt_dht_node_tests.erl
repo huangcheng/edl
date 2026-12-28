@@ -136,6 +136,7 @@ recv(Sock, Tid) ->
 node_test_() ->
     [?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_token),
      ?NET_TEST(t_spoofed_source), ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence),
+     ?NET_TEST(t_port_publish),
      ?NET_TEST(t_busy), ?NET_TEST(t_status)].
 
 %% Bootstrap, get_peers, announce_peer with the tokens the looked-up nodes
@@ -362,6 +363,27 @@ t_spoofed_source() ->
     after
         gen_server:stop(A),
         cleanup()
+    end.
+
+%% Only the registered node publishes its UDP port (for the BEP-5 port
+%% message), and only the process that published it withdraws it.
+t_port_publish() ->
+    Other = start(edl_dht_test_other, []),
+    try
+        ?assertEqual(undefined, edl_bt_dht_node:port()),
+        Registered = start(edl_bt_dht_node, []),
+        try
+            ?assertEqual(maps:get(port, status(Registered)), edl_bt_dht_node:port()),
+            ok = gen_server:stop(Other),
+            ?assertEqual(maps:get(port, status(Registered)), edl_bt_dht_node:port()),
+            ok = gen_server:stop(Registered),
+            ?assertEqual(undefined, edl_bt_dht_node:port()),
+            ok
+        after
+            catch gen_server:stop(Registered)
+        end
+    after
+        catch gen_server:stop(Other)
     end.
 
 %% Lookups are bounded: a ninth concurrent one is refused.

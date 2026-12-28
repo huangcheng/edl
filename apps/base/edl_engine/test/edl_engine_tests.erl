@@ -361,6 +361,7 @@ dht_download(Dir, Node, Base) ->
 dht_supervised_test_() ->
     {setup,
      fun() ->
+         ok = edl_bt_test_lib:clear_dht_env(),
          StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
          application:set_env(edl_engine, listen_port, 0),
          application:set_env(edl_engine, state_dir, StateDir),
