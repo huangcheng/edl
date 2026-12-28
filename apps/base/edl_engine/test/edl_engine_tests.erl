@@ -38,7 +38,7 @@ download_and_resume(Dir) ->
         {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
         %% a running torrent is visible in the list endpoint
         ?assertMatch([#{id := Id, state := seeding}],
-                     [T || #{id := I} = T <- edl_engine:list(), I =:= Id]),
+                     [T || #{id := I} = T <- listing(), I =:= Id]),
 
         %% remove keeps the files; re-adding must resume from disk
         ok = edl_engine:remove(Id),
@@ -50,7 +50,7 @@ download_and_resume(Dir) ->
         ok = edl_engine:remove(Id2),
 
         %% the list endpoint reflects removals
-        ?assertEqual([], [T || #{id := I} = T <- edl_engine:list(), I =:= Id2])
+        ?assertEqual([], [T || #{id := I} = T <- listing(), I =:= Id2])
     after
         edl_bt_test_peer:stop(Seeder)
     end.
@@ -109,7 +109,7 @@ malformed_add(Dir) ->
     ?assertMatch({error, _}, edl_engine:add(123, #{})),
     ?assertMatch({error, _}, edl_engine:add(<<"d1:ai1ee">>, #{})),
     %% the singleton session survived and still serves requests
-    ?assertEqual([], edl_engine:list()),
+    ?assertEqual([], listing()),
     PieceLength = 1024,
     Data = crypto:strong_rand_bytes(1024),
     TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
@@ -143,7 +143,7 @@ session_restart(Dir) ->
     exit(Session, kill),
     timer:sleep(100),
     ok = wait_for_state(Id, downloading, 200),
-    ?assertMatch([#{id := Id}], [T || #{id := I} = T <- edl_engine:list(), I =:= Id]),
+    ?assertMatch([#{id := Id}], [T || #{id := I} = T <- listing(), I =:= Id]),
     ok = edl_engine:remove(Id).
 
 listener_test_() ->
@@ -190,6 +190,213 @@ inbound_handshake(Dir) ->
         gen_tcp:close(Sock)
     end,
     ok = edl_engine:remove(Id).
+
+%% Behaviours pinned after the whole-project review: multi-block pieces
+%% over split TCP frames, a rate limit that actually grants requests, a
+%% finished torrent seeding from disk, and the inbound peer cap.
+behaviour_test_() ->
+    {setup,
+     fun() ->
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, max_download_rate, 64),
+         application:set_env(edl_engine, max_peers_per_torrent, 2),
+         {ok, _} = application:ensure_all_started(edl_engine),
+         edl_bt_test_lib:mk_tmp_dir()
+     end,
+     fun(Dir) ->
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K)
+          || K <- [listen_port, max_download_rate, max_peers_per_torrent]],
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun(Dir) ->
+         [{"16 KiB blocks download under a 64 KiB/s limit, then seed to a leecher",
+           {timeout, 120, fun() -> multi_block_download_and_seed(Dir) end}},
+          {"inbound peers beyond max_peers_per_torrent are refused",
+           {timeout, 60, fun() -> inbound_peer_cap(Dir) end}}]
+     end}.
+
+multi_block_download_and_seed(Dir) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
+    {ok, #{info_hash := InfoHash}} = edl_bt_metainfo:parse(TorrentBin),
+    {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength),
+    try
+        {ok, Id} = edl_engine:add(TorrentBin, #{
+            dir => Dir,
+            seed_peers => [edl_bt_test_peer:addr(Seeder)],
+            announce => false}),
+        %% two pieces of two 16 KiB blocks each: every piece frame spans
+        %% several {tcp} messages, and the 64 KiB/s limit must still grant
+        %% block-sized requests
+        ok = wait_for_state(Id, seeding, 600),
+        Status = edl_engine:status(Id),
+        ?assertEqual(65536, maps:get(downloaded, Status)),
+        ?assertEqual(2, maps:get(have, Status)),
+        {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
+
+        %% a leecher connects to our listener and is served a block of the
+        %% data this very process wrote
+        Port = edl_bt_listener:port(),
+        {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port,
+                                     [binary, {packet, raw}, {active, false}], 5000),
+        try
+            PeerId = binary:copy(<<$B>>, 20),
+            ok = gen_tcp:send(Sock, edl_bt_wire:encode_handshake(<<0:64>>, InfoHash, PeerId)),
+            {ok, HsBin} = gen_tcp:recv(Sock, 68, 5000),
+            ?assertEqual(68, byte_size(HsBin)),
+            ok = gen_tcp:send(Sock, edl_bt_wire:encode(interested)),
+            ok = gen_tcp:send(Sock, edl_bt_wire:encode({request, 0, 0, 16384})),
+            Piece = recv_piece(Sock, 0, 10),
+            ?assertEqual(binary:part(Data, 0, 16384), Piece)
+        after
+            gen_tcp:close(Sock)
+        end,
+        ok = edl_engine:remove(Id)
+    after
+        edl_bt_test_peer:stop(Seeder)
+    end.
+
+recv_piece(_Sock, _Index, 0) ->
+    erlang:error(timeout_waiting_for_piece);
+recv_piece(Sock, Index, Tries) ->
+    {ok, <<Len:32>>} = gen_tcp:recv(Sock, 4, 5000),
+    case Len of
+        0 ->
+            recv_piece(Sock, Index, Tries - 1);
+        _ ->
+            {ok, Body} = gen_tcp:recv(Sock, Len, 5000),
+            case Body of
+                <<7:8, Index:32, 0:32, Data/binary>> -> Data;
+                _ -> recv_piece(Sock, Index, Tries - 1)
+            end
+    end.
+
+inbound_peer_cap(Dir) ->
+    PieceLength = 1024,
+    Data = << <<(X rem 251)>> || X <- lists:seq(1, 2500) >>,
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
+    {ok, #{info_hash := InfoHash}} = edl_bt_metainfo:parse(TorrentBin),
+    ok = file:write_file(filename:join(Dir, <<"test.bin">>), Data),
+    {ok, Id} = edl_engine:add(TorrentBin, #{dir => Dir, announce => false}),
+    ok = wait_for_state(Id, seeding, 300),
+    Port = edl_bt_listener:port(),
+    Handshake = fun(Tag) ->
+        {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port,
+                                     [binary, {packet, raw}, {active, false}], 5000),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode_handshake(<<0:64>>, InfoHash, binary:copy(<<Tag>>, 20))),
+        {ok, _} = gen_tcp:recv(Sock, 68, 5000),
+        Sock
+    end,
+    try
+        %% max_peers_per_torrent is 2: the first two inbound peers are
+        %% registered, the third is answered and then closed
+        S1 = Handshake($C),
+        S2 = Handshake($D),
+        ok = wait_for_peers(Id, 2, 100),
+        S3 = Handshake($E),
+        timer:sleep(300),
+        ?assertEqual(2, maps:get(peers, edl_engine:status(Id))),
+        %% the refused peer may already have received our bitfield (sent
+        %% before the torrent is told about the connection); it is then closed
+        ?assertEqual(closed, wait_closed(S3, 20)),
+        [gen_tcp:close(S) || S <- [S1, S2, S3]]
+    after
+        ok = edl_engine:remove(Id)
+    end.
+
+wait_closed(Sock, 0) ->
+    still_open;
+wait_closed(Sock, Tries) ->
+    case gen_tcp:recv(Sock, 0, 300) of
+        {error, closed} -> closed;
+        {ok, _} -> wait_closed(Sock, Tries - 1);
+        {error, timeout} -> wait_closed(Sock, Tries - 1)
+    end.
+
+%% list/0 reports engine errors instead of returning an empty list
+listing() ->
+    {ok, L} = edl_engine:list(),
+    L.
+
+%% allowed_dirs confines both the per-download dir and download_dir; a
+%% lexically nested ".." must not escape the root.
+allowed_dirs_test_() ->
+    {setup,
+     fun() ->
+         Dir = edl_bt_test_lib:mk_tmp_dir(),
+         Root = filename:join(Dir, <<"allowed">>),
+         ok = filelib:ensure_dir(filename:join(Root, <<"x">>)),
+         application:set_env(edl_engine, allowed_dirs, [Root]),
+         application:set_env(edl_engine, listen_port, 0),
+         {ok, _} = application:ensure_all_started(edl_engine),
+         {Dir, Root}
+     end,
+     fun({Dir, _Root}) ->
+         application:stop(edl_engine),
+         application:unset_env(edl_engine, allowed_dirs),
+         application:unset_env(edl_engine, listen_port),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({_Dir, Root}) ->
+         [{"allowed_dirs confinement rejects .. escapes", fun() -> allowed_dirs_confinement(Root) end}]
+     end}.
+
+allowed_dirs_confinement(Root) ->
+    Escape = filename:join([Root, <<"..">>, <<"outside">>]),
+    ?assertEqual({error, invalid_config}, edl_engine:set_config(#{download_dir => Escape})),
+    ?assertMatch(#{download_dir := Root}, edl_engine:set_config(#{download_dir => Root})),
+    TorrentBin = edl_bt_test_lib:make_torrent(1024, crypto:strong_rand_bytes(1024)),
+    ?assertEqual({error, {dir_not_allowed, Escape}},
+                 edl_engine:add(TorrentBin, #{dir => Escape, announce => false})),
+    ?assertMatch({error, {dir_not_allowed, _}},
+                 edl_engine:add(TorrentBin, #{dir => filename:join([Root, <<"..">>, <<"..">>]), announce => false})),
+    Inside = filename:join([Root, <<"..">>, <<"allowed">>, <<"sub">>]),
+    {ok, Id} = edl_engine:add(TorrentBin, #{dir => Inside, announce => false}),
+    ?assertEqual(Inside, maps:get(dir, edl_engine:status(Id))),
+    ok = edl_engine:remove(Id).
+
+%% URL downloads: ids derive from the canonical URL and schemes are
+%% case-insensitive.
+url_downloads_test_() ->
+    {setup,
+     fun() ->
+         Dir = edl_bt_test_lib:mk_tmp_dir(),
+         application:set_env(edl_engine, state_dir, filename:join(Dir, <<"state">>)),
+         application:set_env(edl_engine, listen_port, 0),
+         {ok, _} = application:ensure_all_started(edl_engine),
+         Dir
+     end,
+     fun(Dir) ->
+         application:stop(edl_engine),
+         application:unset_env(edl_engine, state_dir),
+         application:unset_env(edl_engine, listen_port),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun(_Dir) ->
+         [{"canonical URL ids and scheme case", fun() -> canonical_url_ids() end}]
+     end}.
+
+canonical_url_ids() ->
+    %% a listener that never answers keeps every download alive in
+    %% `connecting` for the duration of the test (no race with failure
+    %% cleanup)
+    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(LSock),
+    try
+        Url = iolist_to_binary(["http://127.0.0.1:", integer_to_binary(Port), "/canonical.bin"]),
+        {ok, _Id} = edl_engine:add_url(Url, #{}),
+        [?assertEqual({error, already_exists},
+                      edl_engine:add_url(Variant, #{}))
+         || Variant <- [iolist_to_binary(["HTTP://127.0.0.1:", integer_to_binary(Port), "/canonical.bin"]),
+                        iolist_to_binary(["http://127.0.0.1:", integer_to_binary(Port), "/canonical.bin#frag"])]],
+        {ok, L} = edl_engine:list(),
+        ?assertEqual(1, length(L)),
+        [ok = edl_engine:remove(maps:get(id, D)) || D <- L]
+    after
+        gen_tcp:close(LSock)
+    end.
 
 wait_for_state(_Id, _State, 0) ->
     erlang:error(timeout_waiting_for_state);

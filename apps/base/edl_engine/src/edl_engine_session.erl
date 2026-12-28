@@ -38,7 +38,10 @@ init([]) ->
 handle_call({add_url, Url, Opts}, _From, #{config := Config} = S) ->
     case url_protocol(Url) of
         {ok, Protocol, Module} ->
-            Id = edl_hex:encode(crypto:hash(sha, Url)),
+            %% ids derive from the canonical URL so spellings of one
+            %% resource (case, default port, fragment) share one download
+            {ok, Canonical} = edl_url:canonical(Url),
+            Id = edl_hex:encode(crypto:hash(sha, Canonical)),
             case ets:member(?TABLE, Id) of
                 true ->
                     {reply, {error, already_exists}, S};
@@ -68,6 +71,7 @@ handle_call({add_url, Url, Opts}, _From, #{config := Config} = S) ->
                                         false ->
                                             S1
                                     end,
+                                    notify_added(Id, Protocol),
                                     {reply, {ok, Id}, S2};
                                 {error, {already_started, _Pid}} ->
                                     {reply, {error, already_exists}, S};
@@ -108,6 +112,7 @@ handle_call({add, TorrentBin, Opts}, _From, #{peer_id := PeerId, config := Confi
                                         false ->
                                             S1
                                     end,
+                                    notify_added(Id, bittorrent),
                                     {reply, {ok, Id}, S2};
                                 {error, {already_started, _Pid}} ->
                                     {reply, {error, already_exists}, S};
@@ -142,19 +147,22 @@ handle_call({remove, Id}, _From, #{torrents := Torrents} = S) ->
     case maps:take(Id, Torrents) of
         {{_Pid, Ref}, Torrents2} ->
             erlang:demonitor(Ref, [flush]),
+            Protocol = registry_protocol(Id),
             ok = safe_terminate_child(Id),
             ok = safe_delete_child(Id),
             delete_registry(Id),
-            {reply, ok, S#{torrents := Torrents2}};
+            ok = delete_state_file(Id, Protocol, S),
+            {reply, ok, notify_removed(Id, Protocol, S#{torrents := Torrents2})};
         error ->
             %% A surviving child adopted after a session restart is not in
             %% the in-memory map; fall back to the registry.
             case ets:lookup(?TABLE, Id) of
-                [{_Id, _Pid, _, _}] ->
+                [{_Id, _Pid, Protocol, _}] ->
                     ok = safe_terminate_child(Id),
                     ok = safe_delete_child(Id),
                     delete_registry(Id),
-                    {reply, ok, S};
+                    ok = delete_state_file(Id, Protocol, S),
+                    {reply, ok, notify_removed(Id, Protocol, S)};
                 [] ->
                     {reply, {error, not_found}, S}
             end
@@ -184,7 +192,7 @@ handle_info({'DOWN', _Ref, process, Pid, Reason}, #{torrents := Torrents} = S) -
                     logger:info("edl: torrent ~s stopped unexpectedly; removed from session", [Id]),
                     safe_delete_child(Id),
                     edl_events:notify(#{
-                        <<"type">> => <<"torrent_removed">>,
+                        <<"type">> => <<"download_removed">>,
                         <<"id">> => Id,
                         <<"reason">> => <<"crashed">>
                     }),
@@ -212,14 +220,14 @@ parse_torrent(TorrentBin) ->
         _:_ -> {error, invalid_torrent}
     end.
 
+%% Schemes are case-insensitive (RFC 3986 §3.1).
 url_protocol(Url) when is_binary(Url) ->
-    try uri_string:parse(Url) of
-        #{scheme := <<"http">>} -> {ok, http, edl_http_download};
-        #{scheme := <<"https">>} -> {ok, http, edl_http_download};
-        #{scheme := <<"ftp">>} -> {ok, ftp, edl_ftp_download};
-        _ -> {error, unsupported_url}
-    catch
-        _:_ -> {error, invalid_url}
+    case edl_url:scheme(Url) of
+        {ok, <<"http">>} -> {ok, http, edl_http_download};
+        {ok, <<"https">>} -> {ok, http, edl_http_download};
+        {ok, <<"ftp">>} -> {ok, ftp, edl_ftp_download};
+        {ok, _Other} -> {error, unsupported_url};
+        error -> {error, invalid_url}
     end;
 url_protocol(_) ->
     {error, invalid_url}.
@@ -282,10 +290,29 @@ dir_allowed(_Abs, #{allowed_dirs := []}) ->
 dir_allowed(Abs, #{allowed_dirs := Roots}) ->
     lists:any(fun(Root) -> is_within(Abs, Root) end, Roots).
 
+%% Both paths are normalised lexically first: filename:absname/1 keeps
+%% ".." components, so a plain component prefix would accept
+%% <root>/../elsewhere. "." and ".." are folded away and a path that climbs
+%% above its own root never matches.
 is_within(Path, Root) ->
-    Ps = filename:split(filename:absname(Path)),
-    Rs = filename:split(filename:absname(Root)),
-    lists:prefix(Rs, Ps).
+    case {normalise(Path), normalise(Root)} of
+        {{ok, Ps}, {ok, Rs}} -> lists:prefix(Rs, Ps);
+        _ -> false
+    end.
+
+normalise(Path) ->
+    fold_components(filename:split(filename:absname(Path)), []).
+
+fold_components([], Acc) ->
+    {ok, lists:reverse(Acc)};
+fold_components([<<".">> | Rest], Acc) ->
+    fold_components(Rest, Acc);
+fold_components([<<"..">> | Rest], [_ | Acc]) ->
+    fold_components(Rest, Acc);
+fold_components([<<"..">> | _], _Acc) ->
+    undefined;
+fold_components([C | Rest], Acc) ->
+    fold_components(Rest, [C | Acc]).
 
 allowed_dirs(Dirs) when is_list(Dirs) ->
     [unicode:characters_to_binary(D) || D <- Dirs, is_binary(D) orelse is_list(D)];
@@ -354,8 +381,12 @@ safe_terminate_child(Id) ->
     ok.
 
 safe_start_child(Spec) ->
-    try
-        supervisor:start_child(edl_engine_torrent_sup, Spec)
+    try supervisor:start_child(edl_engine_torrent_sup, Spec) of
+        %% the supervisor wraps a failed start as {Reason, ChildSpec}; the
+        %% child spec (config, dir, peer id) must not leave the session
+        {error, {already_started, _} = Already} -> {error, Already};
+        {error, {Reason, _ChildSpec}} -> {error, Reason};
+        Other -> Other
     catch
         _:_ -> {error, supervisor_unavailable}
     end.
@@ -371,20 +402,34 @@ ensure_table() ->
     end.
 
 %% After a session restart the dynamic supervisor still owns its children;
-%% adopt them again instead of leaving unmanaged torrents behind.
+%% adopt them again instead of leaving unmanaged torrents behind. The
+%% protocol comes from the child's start module: only BitTorrent children
+%% carry an info hash (their id is its hex), URL downloads do not.
 rebuild_registry() ->
     try supervisor:which_children(edl_engine_torrent_sup) of
         Children ->
             maps:from_list(
               lists:filtermap(
                 fun
-                    ({Id, Pid, _Type, _Modules}) when is_pid(Pid), is_binary(Id) ->
-                        InfoHash = case edl_hex:decode(Id) of
-                            {ok, IH} -> IH;
-                            error -> undefined
+                    ({Id, Pid, _Type, Modules}) when is_pid(Pid), is_binary(Id) ->
+                        Protocol = case Modules of
+                            [edl_bt_torrent] -> bittorrent;
+                            [edl_http_download] -> http;
+                            [edl_ftp_download] -> ftp;
+                            _ -> undefined
+                        end,
+                        InfoHash = case Protocol of
+                            bittorrent ->
+                                case edl_hex:decode(Id) of
+                                    {ok, IH} -> IH;
+                                    error -> undefined
+                                end;
+                            _ -> undefined
                         end,
                         Ref = erlang:monitor(process, Pid),
-                        ets:insert(?TABLE, {Id, Pid, bittorrent, InfoHash}),
+                        ets:insert(?TABLE, {Id, Pid, Protocol, InfoHash}),
+                        %% every child re-publishes its status snapshot so the
+                        %% rows lost with the old table are rebuilt
                         gen_server:cast(Pid, publish_status),
                         {true, {Id, {Pid, Ref}}};
                     (_) ->
@@ -394,6 +439,33 @@ rebuild_registry() ->
     catch
         _:_ -> #{}
     end.
+
+registry_protocol(Id) ->
+    case ets:lookup(?TABLE, Id) of
+        [{_, _, Protocol, _}] when is_atom(Protocol) -> Protocol;
+        _ -> bittorrent
+    end.
+
+%% URL downloads keep resume metadata in <state_dir>/<id>.json; remove
+%% drops it (the data file stays) so a re-add starts clean.
+delete_state_file(Id, Protocol, #{config := Config}) when Protocol =/= bittorrent ->
+    StateDir = maps:get(state_dir, Config),
+    _ = file:delete(filename:join([StateDir, <<Id/binary, ".json">>])),
+    ok;
+delete_state_file(_Id, _Protocol, _S) ->
+    ok.
+
+notify_added(Id, Protocol) ->
+    edl_events:notify(#{<<"type">> => <<"download_added">>,
+                       <<"id">> => Id,
+                       <<"protocol">> => atom_to_binary(Protocol)}).
+
+notify_removed(Id, Protocol, S) ->
+    edl_events:notify(#{<<"type">> => <<"download_removed">>,
+                       <<"id">> => Id,
+                       <<"protocol">> => atom_to_binary(Protocol),
+                       <<"reason">> => <<"removed">>}),
+    S.
 
 ensure_bin(Bin) when is_binary(Bin) -> Bin;
 ensure_bin(Str) when is_list(Str) -> unicode:characters_to_binary(Str).

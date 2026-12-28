@@ -15,11 +15,12 @@ add(TorrentBin, Opts) ->
 add_url(Url, Opts) ->
     call({add_url, Url, Opts}).
 
--spec list() -> [map()].
+%% Engine unavailability is reported, not disguised as "no downloads".
+-spec list() -> {ok, [map()]} | {error, term()}.
 list() ->
     case call(list) of
-        L when is_list(L) -> L;
-        {error, _} -> []
+        L when is_list(L) -> {ok, L};
+        {error, _} = Err -> Err
     end.
 
 -spec status(binary()) -> map() | {error, term()}.
