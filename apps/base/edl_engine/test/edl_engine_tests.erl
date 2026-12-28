@@ -375,7 +375,7 @@ url_downloads_test_() ->
          edl_bt_test_lib:rm_rf(Dir)
      end,
      fun(_Dir) ->
-         [{"canonical URL ids and scheme case", fun() -> canonical_url_ids() end}]
+         [{"canonical URL ids and scheme case", {timeout, 30, fun() -> canonical_url_ids() end}}]
      end}.
 
 canonical_url_ids() ->
@@ -385,6 +385,10 @@ canonical_url_ids() ->
     {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}, {reuseaddr, true}]),
     {ok, Port} = inet:port(LSock),
     try
+        %% malformed URLs are ordinary errors, never a session crash
+        [?assertMatch({error, _}, edl_engine:add_url(Bad, #{}))
+         || Bad <- [<<"http://">>, <<"http:///x">>, <<"http:foo">>, <<>>, <<"ftp://">>]],
+        ?assertEqual({error, unsupported_url}, edl_engine:add_url(<<"gopher://h/x">>, #{})),
         Url = iolist_to_binary(["http://127.0.0.1:", integer_to_binary(Port), "/canonical.bin"]),
         {ok, _Id} = edl_engine:add_url(Url, #{}),
         [?assertEqual({error, already_exists},

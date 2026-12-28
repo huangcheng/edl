@@ -222,12 +222,15 @@ parse_torrent(TorrentBin) ->
 
 %% Schemes are case-insensitive (RFC 3986 §3.1).
 url_protocol(Url) when is_binary(Url) ->
-    case edl_url:scheme(Url) of
-        {ok, <<"http">>} -> {ok, http, edl_http_download};
-        {ok, <<"https">>} -> {ok, http, edl_http_download};
-        {ok, <<"ftp">>} -> {ok, ftp, edl_ftp_download};
-        {ok, _Other} -> {error, unsupported_url};
-        error -> {error, invalid_url}
+    %% the URL must canonicalise (non-empty host), otherwise a scheme-only
+    %% string such as "http:///x" would reach the id computation and crash
+    case {edl_url:scheme(Url), edl_url:canonical(Url)} of
+        {{ok, <<"http">>}, {ok, _}} -> {ok, http, edl_http_download};
+        {{ok, <<"https">>}, {ok, _}} -> {ok, http, edl_http_download};
+        {{ok, <<"ftp">>}, {ok, _}} -> {ok, ftp, edl_ftp_download};
+        {{ok, _Other}, _} -> {error, unsupported_url};
+        {error, _} -> {error, invalid_url};
+        {_, error} -> {error, invalid_url}
     end;
 url_protocol(_) ->
     {error, invalid_url}.
@@ -442,7 +445,8 @@ rebuild_registry() ->
 
 registry_protocol(Id) ->
     case ets:lookup(?TABLE, Id) of
-        [{_, _, Protocol, _}] when is_atom(Protocol) -> Protocol;
+        [{_, _, Protocol, _}] when Protocol =:= bittorrent; Protocol =:= http; Protocol =:= ftp ->
+            Protocol;
         _ -> bittorrent
     end.
 
