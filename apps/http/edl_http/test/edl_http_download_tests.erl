@@ -23,8 +23,10 @@ http_test_() ->
            {timeout, 60, fun() -> stale_validator_restarts(Dir) end}},
           {"a server without range support is fetched in one stream",
            {timeout, 60, fun() -> no_range_support(Dir) end}},
-          {"pause answers while the probe is still pending",
+          {"pause during a pending probe stays paused when the probe answers",
            {timeout, 30, fun() -> pause_during_probe(Dir) end}},
+          {"a truncated range-ignored resume is an error, not a completion",
+           {timeout, 30, fun() -> truncated_restart_is_error(Dir) end}},
           {"the download rate limit throttles the transfer",
            {timeout, 60, fun() -> rate_limit_throttles(Dir) end}},
           {"an HTTP error status is reported as the error state",
@@ -166,13 +168,53 @@ no_range_support(Dir) ->
     end.
 
 pause_during_probe(Dir) ->
-    Server = edl_http_test_server:start(<<"x">>, <<"v1">>, #{hold => true}),
+    %% the origin answers the probe late (after the pause): the stale
+    %% result must not restart the download
+    Server = edl_http_test_server:start(<<"payload">>, <<"v1">>, #{chunk => 4, pause => 500}),
     try
         {P, _Id} = start_download(Dir, edl_http_test_server:url(Server, "/slow.bin"), #{}),
-        timer:sleep(300),
+        timer:sleep(100),
         %% the coordinator is not the process talking to the server
         ok = gen_server:call(P, pause, 1000),
         ?assertEqual(paused, maps:get(state, gen_server:call(P, status, 1000))),
+        timer:sleep(2500),
+        ?assertEqual(paused, maps:get(state, gen_server:call(P, status))),
+        gen_server:stop(P)
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+truncated_restart_is_error(Dir) ->
+    %% resume from a partial file against an origin that ignores ranges:
+    %% the whole body is expected from zero, so a short body is an error
+    Data = crypto:strong_rand_bytes(200000),
+    Server = edl_http_test_server:start(Data, <<"v1">>,
+                                        #{ranges => false, truncate => 90000, port => 0}),
+    try
+        Url = edl_http_test_server:url(Server, "/truncated.bin"),
+        Id = edl_hex:encode(crypto:hash(sha, Url)),
+        File = filename:join(Dir, <<"truncated.bin">>),
+        StateDir = filename:join(Dir, <<"state">>),
+        ok = filelib:ensure_dir(filename:join(StateDir, <<"x">>)),
+        ok = file:write_file(File, binary:copy(<<"z">>, 50000)),
+        ok = file:write_file(filename:join(StateDir, <<Id/binary, ".json">>),
+                             json:encode(#{<<"url_hash">> => edl_hex:encode(crypto:hash(sha256, Url)),
+                                           <<"file">> => File,
+                                           <<"size">> => byte_size(Data),
+                                           <<"validator">> => <<>>,
+                                           <<"done">> => [],
+                                           <<"downloaded">> => 50000,
+                                           <<"connections">> => 2})),
+        {ok, P} = edl_http_download:start_link(#{id => Id, url => Url, dir => Dir,
+                                                 config => ?CONFIG(Dir), opts => #{}}),
+        Failed = wait_state(P, error, 200),
+        %% the origin closes early: httpc reports the closed stream, or the
+        %% worker sees a short body; either way it is not a completion
+        case maps:get(error, Failed) of
+            {short_body, _, _} -> ok;
+            {shutdown, server_closed} -> ok;
+            Other -> erlang:error({unexpected_error, Other})
+        end,
         gen_server:stop(P)
     after
         edl_http_test_server:stop(Server)

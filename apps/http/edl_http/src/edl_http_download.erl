@@ -55,6 +55,7 @@ init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
                         state_file = StateFile,
                         connections = maps:get(connections, Opts,
                                                 maps:get(http_connections, Config, ?CONNECTIONS)),
+                        limits = #{down => Down},
                         down_limiter = edl_rate_limit:new(Down * 1024)},
             S1 = load_state(S0),
             {ok, start_probe(S1)};
@@ -72,7 +73,9 @@ handle_call(pause, _From, #state{status = Status} = S) when Status =:= completed
                                                             Status =:= paused ->
     {reply, ok, S};
 handle_call(pause, _From, S) ->
-    S1 = stop_workers(S#state{status = paused}),
+    %% a late probe result must not undo the pause
+    cancel_prober(S),
+    S1 = stop_workers(S#state{status = paused, prober = undefined}),
     S2 = persist(S1),
     {reply, ok, publish(S2)};
 handle_call(resume, _From, #state{status = Status} = S)
@@ -88,7 +91,8 @@ handle_call(resume, _From, #state{segments = []} = S) ->
     cancel_prober(S),
     {reply, ok, start_probe(S#state{status = connecting, error = undefined})};
 handle_call(resume, _From, S) ->
-    {reply, ok, start_workers(S#state{status = downloading, error = undefined})};
+    S1 = start_workers(S#state{status = downloading, error = undefined}),
+    {reply, ok, publish(S1)};
 handle_call({set_limits, Limits}, _From, S) when is_map(Limits) ->
     %% only the keys present change; an omitted limit keeps its value
     Down = maps:get(down, Limits, maps:get(down, S#state.limits)),
@@ -135,10 +139,10 @@ handle_cast(_Msg, S) ->
 %% Events
 %%-----------------------------------------------------------------------------
 
-handle_info({probe_result, Result}, #state{prober = Ref} = S) ->
+handle_info({probe_result, Token, Result}, #state{prober = {Ref, Token}} = S) ->
     demonitor_ref(Ref),
     {noreply, handle_probe_result(Result, S#state{prober = undefined})};
-handle_info({probe_result, _Result}, S) ->
+handle_info({probe_result, _StaleToken, _Result}, S) ->
     {noreply, S};
 handle_info({seg_done, Index, Bytes}, #state{done = Done, downloaded = D} = S) ->
     Done2 = maps:put(Index, true, Done),
@@ -148,6 +152,10 @@ handle_info({seg_done, Index, Bytes}, #state{done = Done, downloaded = D} = S) -
         false -> persist(S1)
     end,
     {noreply, publish(S2)};
+handle_info({seg_error, _Index, Reason}, #state{status = paused} = S) ->
+    %% a worker stopped by pause reports it; a paused download stays paused
+    _ = Reason,
+    {noreply, S};
 handle_info({seg_error, _Index, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};
 handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
@@ -158,9 +166,12 @@ handle_info({single_done, Bytes, Offset}, #state{size = Size} = S) ->
         false -> persist(S1)
     end,
     {noreply, publish(S2)};
+handle_info({single_error, Reason}, #state{status = paused} = S) ->
+    _ = Reason,
+    {noreply, S};
 handle_info({single_error, Reason}, S) ->
     {noreply, publish(fail(S, Reason))};
-handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{prober = Ref} = S) ->
+handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{prober = {Ref, _Token}} = S) ->
     %% the prober died before reporting
     logger:warning("edl[~s] HTTP probe worker crashed: ~0p", [S#state.id, Reason]),
     {noreply, publish(fail(S#state{prober = undefined}, {probe_crash, Reason}))};
@@ -190,14 +201,15 @@ handle_info(_Other, S) ->
 start_probe(S) ->
     Parent = self(),
     Url = S#state.url,
+    Token = make_ref(),
     {_Worker, Ref} = erlang:spawn_monitor(fun() ->
-        Parent ! {probe_result, probe_url(Url)}
+        Parent ! {probe_result, Token, probe_url(Url)}
     end),
-    publish(S#state{prober = Ref, status = connecting}).
+    publish(S#state{prober = {Ref, Token}, status = connecting}).
 
 cancel_prober(#state{prober = undefined}) ->
     ok;
-cancel_prober(#state{prober = Ref}) ->
+cancel_prober(#state{prober = {Ref, _Token}}) ->
     demonitor_ref(Ref).
 
 demonitor_ref(undefined) -> ok;
@@ -209,12 +221,14 @@ handle_probe_result({ok, Headers, Ranges}, #state{size = Size0, validator = Vali
         undefined -> header_int(<<"content-length">>, Headers, Size0);
         Total -> Total
     end,
-    SizeKnown = header(<<"content-length">>, Headers) =/= undefined
-        orelse content_range_total(Headers) =/= undefined,
     Validator = header_bin(<<"etag">>, Headers, Validator0),
-    %% a remote file that changed since the stored progress invalidates it
-    {Done, D, S1} = case Validator0 =/= undefined andalso Validator0 =/= <<>>
-                          andalso (Size0 =/= Size orelse Validator0 =/= Validator) of
+    %% stored progress is only valid for the same remote file: restart from
+    %% zero when the size differs, or when both sides have a validator and
+    %% it differs (origins without ETag cannot be told apart by validator)
+    HasProgress = D0 > 0 orelse maps:size(Done0) > 0,
+    ValidatorChanged = Validator0 =/= undefined andalso Validator0 =/= <<>>
+        andalso Validator =/= undefined andalso Validator0 =/= Validator,
+    {Done, D, S1} = case HasProgress andalso (Size0 =/= Size orelse ValidatorChanged) of
         true ->
             logger:info("edl[~s] remote file changed; restarting from zero", [S#state.id]),
             _ = file:delete(S#state.file),
@@ -223,19 +237,17 @@ handle_probe_result({ok, Headers, Ranges}, #state{size = Size0, validator = Vali
             {Done0, D0, S}
     end,
     S2 = S1#state{size = Size, validator = Validator, done = Done, downloaded = D},
-    case SizeKnown andalso Size =:= 0 of
-        true ->
-            publish(complete(S2#state{segments = [{0, 0, 0}]}));
-        false ->
-            case Size >= ?MIN_SEGMENT andalso Ranges of
-                true ->
-                    Segments = plan_segments(Size, S2#state.connections),
-                    start_workers(S2#state{segments = Segments, status = downloading});
-                false ->
-                    %% small file, no range support, or unknown size: one request
-                    start_workers(S2#state{segments = [{0, 0, Size}], status = downloading})
-            end
-    end;
+    %% even an empty resource is fetched once (a HEAD may misreport the
+    %% length); the GET then writes the empty body and completes
+    S3 = case Size >= ?MIN_SEGMENT andalso Ranges of
+             true ->
+                 Segments = plan_segments(Size, S2#state.connections),
+                 start_workers(S2#state{segments = Segments, status = downloading});
+             false ->
+                 %% small file, no range support, or unknown size: one request
+                 start_workers(S2#state{segments = [{0, 0, Size}], status = downloading})
+         end,
+    publish(S3);
 handle_probe_result({error, Reason}, S) ->
     publish(fail(S, {probe, Reason})).
 
@@ -390,6 +402,8 @@ stream_to_file(Url, Headers, File, Offset, Expected, NoRange, Parent) ->
 %% older ones.
 stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
     receive
+        stop ->
+            {error, stopped};
         {http, {ReqId, stream_start, Headers, Handler}} ->
             stream_start(ReqId, Handler, Headers, Fd, Offset, Received, Expected, NoRange, Parent);
         {http, {ReqId, stream_start, Headers}} ->
@@ -412,6 +426,9 @@ stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
             end;
         {http, {ReqId, {{_, Status, _}, _, _}}} ->
             {error, {http_status, Status}};
+        {http, {ReqId, {error, Reason}}} ->
+            %% connection failures and a stream closed by the origin
+            {error, Reason};
         {http, {ReqId, Reason}} ->
             {error, Reason}
     after ?HTTP_TIMEOUT + 5000 ->
@@ -435,7 +452,13 @@ stream_start(ReqId, Next, Headers, Fd, Offset, Received, Expected, NoRange, Pare
             %% the whole body is written from zero
             logger:info("edl: server ignored the range; downloading from zero", []),
             ok = httpc:stream_next(Next),
-            stream_loop(ReqId, Next, Fd, 0, Received, unknown, NoRange, Parent)
+            %% the whole body is expected now, so a truncated transfer is
+            %% still detected
+            FullExpected = case Expected of
+                               unknown -> unknown;
+                               _ -> Offset + Expected
+                           end,
+            stream_loop(ReqId, Next, Fd, 0, Received, FullExpected, NoRange, Parent)
     end.
 
 %% Worker side of the grant protocol: ask the coordinator for Bytes and
@@ -453,7 +476,9 @@ await_grant(Parent, Bytes) ->
     end.
 
 stop_workers(#state{workers = Workers} = S) ->
-    lists:foreach(fun(Pid) -> exit(Pid, kill) end, maps:keys(Workers)),
+    %% a graceful stop lets the worker cancel its streaming request; an
+    %% untrappable kill would leave the request (and its socket) alive
+    lists:foreach(fun(Pid) -> Pid ! stop end, maps:keys(Workers)),
     S#state{workers = #{}}.
 
 %%-----------------------------------------------------------------------------
@@ -466,9 +491,14 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
             try
                 #{<<"url_hash">> := UrlHash, <<"file">> := FileBin,
                   <<"size">> := Size, <<"validator">> := Validator,
-                  <<"done">> := DoneList, <<"downloaded">> := Downloaded} =
+                  <<"done">> := DoneList, <<"downloaded">> := Downloaded,
+                  <<"connections">> := Connections} =
                     json:decode(Bin),
-                case FileBin =:= File andalso UrlHash =:= url_hash(Url) of
+                %% segment indices only mean the same byte ranges under the
+                %% same connection count; otherwise start over
+                Same = FileBin =:= File andalso UrlHash =:= url_hash(Url)
+                    andalso Connections =:= S#state.connections,
+                case Same of
                     true ->
                         Done = maps:from_list([{I, true} || I <- DoneList]),
                         S#state{size = Size, validator = Validator,
@@ -491,7 +521,8 @@ persist(#state{state_file = StateFile, url = Url, file = File, size = Size,
         <<"size">> => Size,
         <<"validator">> => case Validator of undefined -> <<>>; V -> V end,
         <<"done">> => lists:sort(maps:keys(Done)),
-        <<"downloaded">> => Downloaded
+        <<"downloaded">> => Downloaded,
+        <<"connections">> => S#state.connections
     }),
     _ = file:write_file(StateFile, Bin),
     S.

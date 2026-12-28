@@ -156,19 +156,25 @@ head_headers(State, Total) ->
 quote(E) -> [$", E, $"].
 
 send_body(Sock, Data, Start, Len, Hdrs, Opts) ->
-    Body = binary:part(Data, Start, Len),
+    Full = binary:part(Data, Start, Len),
+    %% `truncate` cuts the body short (the headers still announce Len), so
+    %% the client sees a body shorter than promised
+    Body = case maps:get(truncate, Opts, undefined) of
+               N when is_integer(N), N < byte_size(Full) -> binary:part(Full, 0, N);
+               _ -> Full
+           end,
     gen_tcp:send(Sock, Hdrs),
     case maps:get(halves, Opts, 0) of
         0 ->
             case maps:get(chunk, Opts, undefined) of
                 undefined -> gen_tcp:send(Sock, Body);
-                Chunk -> lists:foreach(fun(Part) -> gen_tcp:send(Sock, Part) end, chunks(Body, Chunk))
+                Chunk -> lists:foreach(fun(Part) -> gen_tcp:send(Sock, Part), timer:sleep(maps:get(pause, Opts, 0)) end, chunks(Body, Chunk))
             end;
         Pause ->
-            Half = Len div 2,
+            Half = byte_size(Body) div 2,
             gen_tcp:send(Sock, binary:part(Body, 0, Half)),
             timer:sleep(Pause),
-            gen_tcp:send(Sock, binary:part(Body, Half, Len - Half))
+            gen_tcp:send(Sock, binary:part(Body, Half, byte_size(Body) - Half))
     end,
     ok.
 
@@ -181,10 +187,13 @@ parse_range(R, Total) ->
     Str = unicode:characters_to_list(R),
     case re:run(Str, "bytes=(\\d*)-(\\d*)", [{capture, all_but_first, list}]) of
         {match, ["", ""]} -> invalid;
-        {match, [S, ""]} -> {list_to_integer(S), Total - 1};
-        {match, [S, E]} -> {list_to_integer(S), erlang:min(list_to_integer(E), Total - 1)};
+        {match, [S, ""]} -> clamp_range(list_to_integer(S), Total - 1);
+        {match, [S, E]} -> clamp_range(list_to_integer(S), erlang:min(list_to_integer(E), Total - 1));
         _ -> invalid
     end.
+
+clamp_range(Start, End) when Start =< End -> {Start, End};
+clamp_range(_Start, _End) -> invalid.
 
 hit(#{pid := Pid}, Kind) ->
     Pid ! {hit, Kind}.
