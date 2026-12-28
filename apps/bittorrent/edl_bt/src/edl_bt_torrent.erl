@@ -526,7 +526,9 @@ handle_call(peer_spec, _From, S) ->
         peer_id => S#state.peer_id,
         piece_count => S#state.piece_count,
         have => S#state.have,
-        need_pieces => S#state.status =/= seeding
+        need_pieces => S#state.status =/= seeding,
+        %% the listener answers inbound peers with this torrent's bits
+        reserved => edl_bt_listener:reserved(S#state.dht)
     }, S};
 handle_call(get_files, _From, #state{metainfo = undefined} = S) ->
     %% no file list until the metadata arrived
@@ -843,17 +845,9 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
                      false ->
                          S1
                  end,
-            %% BEP-5: both sides set the DHT bit, so the peer expects our
+            %% BEP-5: a DHT-capable peer of a DHT-using torrent learns our
             %% node's UDP port (which may differ from the listen port)
-            case S2#state.dht andalso supports_dht(Handshake) of
-                true ->
-                    case edl_bt_dht_node:port() of
-                        undefined -> ok;
-                        DhtPort -> edl_bt_peer:send(Pid, {dht_port, DhtPort})
-                    end;
-                false ->
-                    ok
-            end,
+            ok = maybe_send_dht_port(Pid, Handshake, S2),
             S3 = case S1#state.status of
                      metadata -> request_metadata(S2);
                      _ -> S2
@@ -871,6 +865,16 @@ supports_ltep(_) ->
 supports_dht(#{reserved := <<_:7/binary, Last>>}) when Last band 1 =/= 0 -> true;
 supports_dht(_) ->
     false.
+
+%% The port message our advertised DHT bit promises, to a peer that set
+%% the bit too; the same `dht` flag decides the bit and this message.
+maybe_send_dht_port(Pid, Handshake, #state{dht = true}) ->
+    case supports_dht(Handshake) andalso edl_bt_dht_node:port() of
+        Port when is_integer(Port) -> edl_bt_peer:send(Pid, {dht_port, Port});
+        _ -> ok
+    end;
+maybe_send_dht_port(_Pid, _Handshake, _S) ->
+    ok.
 
 %% Our extension handshake (BEP-10): we speak ut_metadata (id 1) and tell
 %% the peer how large our metadata is when we have one.
@@ -1159,13 +1163,13 @@ maybe_connect_one(Addr, #state{tried = Tried, config = Config, peers = Peers} = 
     end.
 
 start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = PeerId,
-                      have = Have, status = Status}) ->
+                      have = Have, status = Status, dht = Dht}) ->
     Spec = #{
         addr => Addr,
         info_hash => InfoHash,
         peer_id => PeerId,
         %% advertise only what is implemented; the listener's bits agree
-        reserved => edl_bt_listener:reserved(),
+        reserved => edl_bt_listener:reserved(Dht),
         piece_count => Count,
         have => Have,
         need_pieces => Status =/= seeding

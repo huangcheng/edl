@@ -183,8 +183,12 @@ init(Opts) ->
                        secrets = {secret(), secret()}, secret_rotated = Now,
                        tick = erlang:send_after(?TICK_INTERVAL, self(), tick)},
             self() ! bootstrap,
-            %% read by peers of any torrent without a call (BEP-5 port message)
-            _ = persistent_term:put({edl, dht_port}, Actual),
+            %% the registered node's port is what torrents tell their peers
+            %% (BEP-5 port message); other instances leave it alone
+            case maps:get(name, Opts, edl_bt_dht_node) of
+                edl_bt_dht_node -> _ = persistent_term:put({edl, dht_port}, Actual);
+                _ -> ok
+            end,
             {ok, S};
         {error, Reason} ->
             {stop, {udp_open, Reason}}
@@ -318,10 +322,15 @@ handle_info({'DOWN', _Ref, process, _Pid, _Reason}, S) ->
 handle_info(_Other, S) ->
     {noreply, S}.
 
-terminate(_Reason, #state{tick = Tick, sock = Sock}) ->
+terminate(_Reason, #state{tick = Tick, sock = Sock, port = Port}) ->
     _ = erlang:cancel_timer(Tick),
     gen_udp:close(Sock),
-    _ = persistent_term:erase({edl, dht_port}),
+    %% another instance may have published its port since (a restart
+    %% overlapping the old shutdown): only ours is withdrawn
+    case persistent_term:get({edl, dht_port}, undefined) of
+        Port -> _ = persistent_term:erase({edl, dht_port});
+        _ -> ok
+    end,
     ok.
 
 code_change(_OldVsn, S, _Extra) ->

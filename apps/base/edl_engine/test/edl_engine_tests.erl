@@ -322,31 +322,34 @@ dht_download(Dir, Node, Base) ->
     try
         NodePort = maps:get(port, edl_bt_dht_node:status(Node)),
         {ok, Holder} = dht_node(#{name => edl_test_dht_holder, bootstrap => [{{127, 0, 0, 1}, NodePort}]}, Base),
-        %% the engine's node must know the holder before the announcer's
-        %% bootstrap lookup asks it for neighbours
-        ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Node)) >= 1 end, 100),
-        {ok, Announcer} = dht_node(#{name => edl_test_dht_announcer, bootstrap => [{{127, 0, 0, 1}, NodePort}]}, Base),
         try
-            ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Announcer)) >= 2 end, 100),
-            %% the announcer learns the holder through the engine's node,
-            %% then announces the seeder's address to both of them
-            {_, SeederPort} = edl_bt_test_peer:addr(Seeder),
-            ok = edl_bt_dht_node:announce(Announcer, InfoHash, SeederPort, self()),
-            receive
-                {dht_peers, InfoHash, _} -> ok
-            after 5000 ->
-                ?assert(false)
-            end,
-            ok = wait_until(fun() -> maps:get(InfoHash, maps:get(announced, edl_bt_dht_node:status(Holder)), 0) =:= 1 end, 100),
-            Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
-            {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir}),
-            ok = wait_for_state(Id, seeding, 600),
-            ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
-            {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
-            ok = edl_engine:remove(Id)
+            %% the engine's node must know the holder before the announcer's
+            %% bootstrap lookup asks it for neighbours
+            ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Node)) >= 1 end, 100),
+            {ok, Announcer} = dht_node(#{name => edl_test_dht_announcer, bootstrap => [{{127, 0, 0, 1}, NodePort}]}, Base),
+            try
+                ok = wait_until(fun() -> maps:get(nodes, edl_bt_dht_node:status(Announcer)) >= 2 end, 100),
+                %% the announcer learns the holder through the engine's node,
+                %% then announces the seeder's address to both of them
+                {_, SeederPort} = edl_bt_test_peer:addr(Seeder),
+                ok = edl_bt_dht_node:announce(Announcer, InfoHash, SeederPort, self()),
+                receive
+                    {dht_peers, InfoHash, _} -> ok
+                after 5000 ->
+                    ?assert(false)
+                end,
+                ok = wait_until(fun() -> maps:get(InfoHash, maps:get(announced, edl_bt_dht_node:status(Holder)), 0) =:= 1 end, 100),
+                Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
+                {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir}),
+                ok = wait_for_state(Id, seeding, 600),
+                ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
+                {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
+                ok = edl_engine:remove(Id)
+            after
+                gen_server:stop(Announcer)
+            end
         after
-            gen_server:stop(Holder),
-            gen_server:stop(Announcer)
+            gen_server:stop(Holder)
         end
     after
         edl_bt_test_peer:stop(Seeder)
@@ -384,13 +387,12 @@ dht_supervised(_StateDir) ->
      application:set_env(edl_dht, enabled, true),
      {ok, _} = application:ensure_all_started(edl_engine),
      ?assertEqual(undefined, whereis(edl_bt_dht_node)),
-     ?assertEqual(0, binary:last(edl_bt_listener:reserved()) band 1),
+     ?assertEqual(undefined, edl_bt_dht_node:port()),
      ok = application:stop(edl_engine),
      os:unsetenv("EDL_DHT_ENABLED"),
      application:set_env(edl_dht, enabled, true),
      {ok, _} = application:ensure_all_started(edl_engine),
      ?assert(is_pid(whereis(edl_bt_dht_node))),
-     ?assertEqual(1, binary:last(edl_bt_listener:reserved()) band 1),
      ?assert(is_integer(edl_bt_dht_node:port())),
      ok = application:stop(edl_engine),
      ?assertEqual(undefined, edl_bt_dht_node:port()),

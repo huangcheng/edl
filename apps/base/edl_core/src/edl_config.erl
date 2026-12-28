@@ -3,7 +3,7 @@
 %% application env key, so sys.config remains the source of defaults.
 -module(edl_config).
 
--export([apply/0, configure_logging/0]).
+-export([apply/0, configure_logging/0, to_bootstrap/1]).
 
 apply() ->
     lists:foreach(fun apply_one/1, [
@@ -92,15 +92,22 @@ bootstrap_entry("") ->
     skip;
 bootstrap_entry(Entry) ->
     case string:split(Entry, ":", leading) of
-        [Host, Port] when Host =/= "" ->
-            try binary_to_integer(unicode:characters_to_binary(Port)) of
-                N when N >= 1, N =< 65535 -> {unicode:characters_to_binary(Host), N};
+        [Host0, Port0] ->
+            Host = string:trim(Host0),
+            case Host =/= "" andalso port_no(string:trim(Port0)) of
+                {ok, Port} -> {unicode:characters_to_binary(Host), Port};
                 _ -> skipped(Entry)
-            catch
-                _:_ -> skipped(Entry)
             end;
         _ ->
             skipped(Entry)
+    end.
+
+port_no(Port) ->
+    try binary_to_integer(unicode:characters_to_binary(Port)) of
+        N when N >= 1, N =< 65535 -> {ok, N};
+        _ -> error
+    catch
+        _:_ -> error
     end.
 
 skipped(Entry) ->

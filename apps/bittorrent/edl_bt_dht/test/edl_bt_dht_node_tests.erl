@@ -48,9 +48,12 @@ opts(Name, Bootstrap, Dir) ->
 %% Every started node gets its own state dir; the test process remembers
 %% them so cleanup/0 can remove them (eunit runs each test in its own process).
 start(Name, Bootstrap) ->
+    start(Name, Bootstrap, #{}).
+
+start(Name, Bootstrap, Extra) ->
     Dir = mk_tmp_dir(),
     put(dht_dirs, [Dir | dirs()]),
-    {ok, Pid} = edl_bt_dht_node:start_link(opts(Name, Bootstrap, Dir)),
+    {ok, Pid} = edl_bt_dht_node:start_link(maps:merge(opts(Name, Bootstrap, Dir), Extra)),
     Pid.
 
 cleanup() ->
@@ -336,7 +339,9 @@ t_id_persistence() ->
 %% to: a reply from another socket is dropped and the transaction stays
 %% open for the real one.
 t_spoofed_source() ->
-    A = start(edl_dht_test_a, []),
+    %% a generous transaction timeout: the spoofed reply must land while
+    %% the ping is still open, whatever the runner's scheduling
+    A = start(edl_dht_test_a, [], #{tx_timeout => 2000}),
     try
         {Sock1, Port1} = raw(),
         {Sock2, _} = raw(),

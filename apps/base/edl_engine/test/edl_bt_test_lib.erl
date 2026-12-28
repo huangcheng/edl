@@ -5,8 +5,10 @@
 
 %% Start the engine the way tests need it: with the DHT node disabled so
 %% nothing bootstraps into the public network (the DHT test starts its own
-%% nodes on loopback).
+%% nodes on loopback). EDL_DHT_* exported in the shell would override the
+%% flag once the session applies the environment, so they are cleared.
 start_engine() ->
+    [os:unsetenv(V) || V <- ["EDL_DHT_ENABLED", "EDL_DHT_PORT", "EDL_DHT_EXTERNAL_IP", "EDL_DHT_BOOTSTRAP"]],
     application:set_env(edl_dht, enabled, false),
     {ok, _} = application:ensure_all_started(edl_engine),
     ok.
