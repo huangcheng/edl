@@ -1,6 +1,7 @@
 -module(edl_api_http_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-define(SSE_PROFILE, edl_api_sse_test).
 -define(MAX_BODY, 4096).
 
 api_test_() ->
@@ -42,6 +43,8 @@ api_test_() ->
           {"remove drops a URL download's resume state", {timeout, 30, fun() -> remove_drops_state(Port, Dir) end}},
           {"auth, CORS, OpenAPI, files, config, limits",
            {timeout, 30, fun() -> api_features(Port) end}},
+          {"SSE carries the state transitions of a magnet with cached metadata",
+           {timeout, 30, fun() -> sse_transitions(Port) end}},
           {"review follow-ups: wildcard CORS, proxy host, credentials, magnet add",
            {timeout, 60, fun() -> review_followups(Port) end}},
           {"download folder choice and remembered default",
@@ -666,6 +669,67 @@ review_followups(Port) ->
 %%-----------------------------------------------------------------------------
 %% Helpers
 %%-----------------------------------------------------------------------------
+%% The event stream is a chunked text/event-stream of `data: <json>` lines
+%% carrying every event about a download in order. A magnet whose metadata
+%% is cached completes its metadata during the add, so the stream sees it
+%% move through checking while the add is still running; the full
+%% metadata -> checking -> downloading -> seeding sequence (metadata fetched
+%% from a peer) is asserted on the engine's event bus (edl_engine_tests).
+sse_transitions(Port) ->
+    {ok, StateDir} = application:get_env(edl_engine, state_dir),
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_api_test_support:make_torrent(PieceLength, Data),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    Id = edl_hex:encode(maps:get(info_hash, MI)),
+    InfoFile = filename:join(StateDir, <<Id/binary, ".info">>),
+    ok = filelib:ensure_dir(InfoFile),
+    ok = file:write_file(InfoFile, maps:get(info_raw, MI)),
+    Url = "http://127.0.0.1:" ++ integer_to_list(Port) ++ "/api/events",
+    %% a profile of its own: the default profile's keep-alive connections are
+    %% shared with the sync helpers and a stream must not wait on them
+    {ok, _} = inets:start(httpc, [{profile, ?SSE_PROFILE}]),
+    {ok, ReqId} = httpc:request(get, {Url, []}, [], [{sync, false}, {stream, self}], ?SSE_PROFILE),
+    try
+        receive
+            {http, {ReqId, stream_start, Headers}} ->
+                ?assertEqual({"content-type", "text/event-stream"}, lists:keyfind("content-type", 1, Headers));
+            {http, {ReqId, stream_start, Headers, _Handler}} ->
+                ?assertEqual({"content-type", "text/event-stream"}, lists:keyfind("content-type", 1, Headers))
+        after 5000 ->
+            ?assert(false)
+        end,
+        Magnet = <<"magnet:?xt=urn:btih:", Id/binary>>,
+        {201, _} = post(Port, "/api/downloads", "application/json", json:encode(#{<<"magnet">> => Magnet}), []),
+            %% the hash check may still be running when we look
+        {200, #{<<"state">> := State}} = get(Port, "/api/downloads/" ++ binary_to_list(Id)),
+        ?assert(lists:member(State, [<<"checking">>, <<"downloading">>])),
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)),
+            Events = sse_events(ReqId, [], 2000),
+            %% one `data:` line per event, in order, each naming the download
+        %% `checking` is published while the add is still running; the hash
+        %% check then reports `downloading` asynchronously
+        ?assertEqual([{<<"metadata_completed">>, undefined}, {<<"state_changed">>, <<"checking">>},
+                      {<<"download_added">>, undefined}, {<<"state_changed">>, <<"downloading">>},
+                      {<<"download_removed">>, undefined}],
+                     [{maps:get(<<"type">>, E), maps:get(<<"state">>, E, undefined)} || E <- Events]),
+        ?assert(lists:all(fun(E) -> maps:get(<<"id">>, E) =:= Id end, Events))
+    after
+        httpc:cancel_request(ReqId, ?SSE_PROFILE),
+        inets:stop(httpc, ?SSE_PROFILE)
+    end.
+
+%% Collects `data:` payloads until the stream goes quiet for QuietMs.
+sse_events(ReqId, Acc, QuietMs) ->
+    receive
+        {http, {ReqId, stream, Data}} ->
+            Lines = [L || L <- binary:split(Data, <<"\n">>, [global, trim_all]), L =/= <<>>],
+            sse_events(ReqId, Acc ++ [json:decode(D) || <<"data: ", D/binary>> <- Lines], QuietMs);
+        {http, {ReqId, stream_end}} ->
+            Acc
+    after QuietMs ->
+        Acc
+    end.
 
 torrent() ->
     PieceLength = 1024,

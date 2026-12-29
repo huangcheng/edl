@@ -49,7 +49,13 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
             case edl_bt_wire:decode_handshake(HsBin) of
                 {ok, #{info_hash := InfoHash}, _Rest} ->
                     %% our ids: ut_metadata 3, ut_pex 7 (both differ from edl's)
-                    Raw = maps:get(info_raw, Opts, undefined),
+                    Raw = case maps:get(info_raw, Opts, undefined) of
+                               undefined -> undefined;
+                               Info -> case maps:get(junk_metadata, Opts, false) of
+                                           true -> junk(Info);
+                                           false -> Info
+                                       end
+                           end,
                     M = maps:merge(case Raw of
                                        undefined -> #{};
                                        _ -> #{<<"ut_metadata">> => 3}
@@ -79,9 +85,14 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
                     end,
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(unchoke)),
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(interested)),
+                    %% the request loop serves what the handshake described
+                    ServeOpts = case Raw of
+                                    undefined -> Opts;
+                                    _ -> Opts#{info_raw => Raw}
+                                end,
                     case maps:get(pex, Opts, undefined) of
                         undefined ->
-                            serve_loop(Sock, Data, PieceLength, Opts);
+                            serve_loop(Sock, Data, PieceLength, ServeOpts);
                         Peers ->
                             %% BEP-11: name peers for edl at the id it advertised (2)
                             Added = << <<A:8, B:8, C:8, D:8, Port:16>> || {{A, B, C, D}, Port} <- Peers >>,
@@ -89,7 +100,7 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
                                                      {extended, 2, edl_bt_ext:encode_pex(#{added => Added})})),
                             case maps:get(pex_idle, Opts, false) of
                                 true -> idle(Sock);
-                                false -> serve_loop(Sock, Data, PieceLength, Opts)
+                                false -> serve_loop(Sock, Data, PieceLength, ServeOpts)
                             end
                     end;
                 _ ->
@@ -98,6 +109,47 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
         _ ->
             gen_tcp:close(Sock)
     end.
+
+%% Answer a ut_metadata request: out of range is rejected; a listed
+%% reject_pieces entry is rejected the first reject_times times; a
+%% junk_pieces entry is served corrupted while junk_times (default:
+%% always) lasts. Returns the options for the next request.
+metadata_request(Sock, Piece, Raw, Opts) ->
+    Size = byte_size(Raw),
+    Reject = lists:member(Piece, maps:get(reject_pieces, Opts, []))
+        andalso maps:get(reject_times, Opts, 0) > 0,
+    InRange = Piece < edl_bt_ext:metadata_pieces(Size),
+    if
+        not InRange ->
+            gen_tcp:send(Sock, edl_bt_wire:encode({extended, 1, edl_bt_ext:encode_metadata_reject(Piece)})),
+            Opts;
+        Reject ->
+            gen_tcp:send(Sock, edl_bt_wire:encode({extended, 1, edl_bt_ext:encode_metadata_reject(Piece)})),
+            Opts#{reject_times => maps:get(reject_times, Opts) - 1};
+        true ->
+            {Off, L} = edl_bt_ext:metadata_piece(Size, Piece),
+            Chunk = binary:part(Raw, Off, L),
+            JunkTimes = maps:get(junk_times, Opts, infinity),
+            case lists:member(Piece, maps:get(junk_pieces, Opts, [])) andalso JunkTimes > 0 of
+                true ->
+                    gen_tcp:send(Sock, edl_bt_wire:encode(
+                        {extended, 1, edl_bt_ext:encode_metadata_data(Piece, Size, junk(Chunk))})),
+                    case JunkTimes of
+                        infinity -> Opts;
+                        _ -> Opts#{junk_times => JunkTimes - 1}
+                    end;
+                false ->
+                    gen_tcp:send(Sock, edl_bt_wire:encode(
+                        {extended, 1, edl_bt_ext:encode_metadata_data(Piece, Size, Chunk)})),
+                    Opts
+            end
+    end.
+
+%% Same length, one byte flipped at the midpoint: a corrupted copy.
+junk(Bin) ->
+    Mid = byte_size(Bin) div 2,
+    <<Pre:Mid/binary, X:8, Rest/binary>> = Bin,
+    <<Pre/binary, (X bxor 16#FF):8, Rest/binary>>.
 
 %% Hold the connection open and answer nothing until edl closes it.
 idle(Sock) ->
@@ -118,28 +170,12 @@ serve_loop(Sock, Data, PieceLength, Opts) ->
                     serve_loop(Sock, Data, PieceLength, Opts);
                 %% BEP-9: requests to us carry our ut_metadata id (3)
                 {ok, <<20:8, 3:8, Payload/binary>>} ->
-                    case maps:get(info_raw, Opts, undefined) of
-                        Raw when is_binary(Raw) ->
-                            case edl_bt_ext:decode_metadata(Payload) of
-                                {ok, 0, Piece, _, _} ->
-                                    Size = byte_size(Raw),
-                                    case Piece < edl_bt_ext:metadata_pieces(Size) of
-                                        true ->
-                                            {Off, L} = edl_bt_ext:metadata_piece(Size, Piece),
-                                            gen_tcp:send(Sock, edl_bt_wire:encode(
-                                                {extended, 1, edl_bt_ext:encode_metadata_data(
-                                                    Piece, Size, binary:part(Raw, Off, L))}));
-                                        false ->
-                                            gen_tcp:send(Sock, edl_bt_wire:encode(
-                                                {extended, 1, edl_bt_ext:encode_metadata_reject(Piece)}))
-                                    end;
-                                _ ->
-                                    ok
-                            end;
-                        undefined ->
-                            ok
-                    end,
-                    serve_loop(Sock, Data, PieceLength, Opts);
+                    case {maps:get(info_raw, Opts, undefined), edl_bt_ext:decode_metadata(Payload)} of
+                        {Raw, {ok, 0, Piece, _, _}} when is_binary(Raw) ->
+                            serve_loop(Sock, Data, PieceLength, metadata_request(Sock, Piece, Raw, Opts));
+                        _ ->
+                            serve_loop(Sock, Data, PieceLength, Opts)
+                    end;
                 {ok, _Other} ->
                     serve_loop(Sock, Data, PieceLength, Opts);
                 {error, _} ->

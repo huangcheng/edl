@@ -528,14 +528,21 @@ requires, only without a place in the routing table.
 - [x] In-test peer serving metadata: magnet → verified metadata →
       download completes; cache reused after remove + re-add
       (`edl_engine_tests:magnet_test_`, API `review_followups/1`).
-      [ ] Hash-mismatch rejection test (peers that serve wrong metadata).
+- [x] Hash-mismatch rejection: metadata that does not hash to the
+      info_hash is discarded and five failed fetches become a
+      `metadata`/`hash_mismatch` error; a junk metadata piece is refused
+      for that piece and fetched elsewhere
+      (`edl_engine_tests:metadata_hash_mismatch_test_`, `metadata_junk_piece_test_`).
 - [x] PEX added/dropped exchange (`edl_bt_ext` codecs, torrent-side
       exchange at most once a minute, seed flag, 50-entry cap); a private
       torrent sends no PEX, makes no DHT queries and advertises no DHT bit
       (`edl_engine_tests:pex_test_`, `private_torrent_test_`).
 - [x] Magnet add via API (`{"magnet": ...}` or `"url": "magnet:..."`),
-      `metadata` state with metadata progress fields. [ ] SSE transition
-      assertions for metadata → checking → downloading.
+      `metadata` state with metadata progress fields. Every transition
+      reaches the event bus — metadata → checking → downloading → seeding
+      is asserted on the bus (`edl_engine_tests:magnet_test_`; entering
+      `metadata` and `checking` are now published) and `/api/events` is
+      exercised as a real chunked stream (`edl_api_http_tests:sse_transitions/1`).
 
 ---
 

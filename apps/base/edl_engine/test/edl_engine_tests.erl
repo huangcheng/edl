@@ -250,12 +250,17 @@ magnet_download(Dir) ->
         Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
         ?assertMatch({error, {invalid_magnet, _}},
                      edl_engine:add_magnet(<<"magnet:?xt=urn:btmh:1220abcd">>, #{})),
+        %% the event bus (what the API's SSE stream forwards) sees every
+        %% state change of the magnet in order
+        ok = edl_engine:subscribe(),
         {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, seed_peers => [edl_bt_test_peer:addr(Seeder)]}),
         ?assertEqual(Id, edl_hex:encode(InfoHash)),
         %% the download starts without a metainfo and still shows in the list
         {ok, L} = edl_engine:list(),
         ?assert(lists:any(fun(#{id := I}) -> I =:= Id end, L)),
         ok = wait_for_state(Id, seeding, 600),
+        ok = edl_engine:unsubscribe(),
+        ?assertEqual([<<"metadata">>, <<"checking">>, <<"downloading">>, <<"seeding">>], state_changes(Id)),
         Status = edl_engine:status(Id),
         ?assertEqual(edl_hex:encode(InfoHash), maps:get(info_hash, Status)),
         ?assertEqual(2, maps:get(have, Status)),
@@ -319,6 +324,104 @@ pex_download(Dir) ->
         end
     after
         edl_bt_test_peer:stop(Named)
+    end.
+
+%% BEP-9: metadata that does not hash to the info_hash is never used. A lone
+%% junk peer is refused for the piece it supplied on the retry, so the next
+%% attempt finds no holder and fails too; either way five failed fetches
+%% become a reported error instead of a hang, and no partial info file is
+%% kept.
+metadata_hash_mismatch_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         ok = edl_bt_test_lib:start_engine(),
+         {StateDir, edl_bt_test_lib:mk_tmp_dir()}
+     end,
+     fun({StateDir, Dir}) ->
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({StateDir, Dir}) ->
+         [{"metadata hash mismatch is an error after five attempts",
+           {timeout, 60, fun() -> metadata_mismatch(StateDir, Dir) end}}]
+     end}.
+
+metadata_mismatch(StateDir, Dir) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    InfoHash = maps:get(info_hash, MI),
+    {ok, Junk} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
+                                        #{info_raw => maps:get(info_raw, MI), junk_metadata => true}),
+    try
+        Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, seed_peers => [edl_bt_test_peer:addr(Junk)]}),
+        ok = wait_for_state(Id, error, 300),
+        Reason = maps:get(error, edl_engine:status(Id)),
+        ?assertMatch({metadata, _}, Reason),
+        ?assert(lists:member(element(2, Reason), [hash_mismatch, metadata_exhausted])),
+        ?assertNot(filelib:is_regular(filename:join(StateDir, <<Id/binary, ".info">>))),
+        ?assertNot(filelib:is_regular(filename:join(Dir, <<"test.bin">>))),
+        ok = edl_engine:remove(Id)
+    after
+        edl_bt_test_peer:stop(Junk)
+    end.
+
+%% BEP-9: a peer that rejects a requested metadata piece, or answers it
+%% with junk, is not asked for that piece again on the retry; the metadata
+%% still assembles to the right hash. Whichever peer the torrent asks
+%% first, the good peer rejects the piece once and the junk peer always
+%% serves it corrupted, so both paths run before the good peer answers.
+metadata_junk_piece_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         ok = edl_bt_test_lib:start_engine(),
+         {StateDir, edl_bt_test_lib:mk_tmp_dir()}
+     end,
+     fun({StateDir, Dir}) ->
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({_StateDir, Dir}) ->
+         [{"junk metadata piece is refused and fetched elsewhere",
+           {timeout, 90, fun() -> junk_piece(Dir) end}}]
+     end}.
+
+junk_piece(Dir) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    InfoHash = maps:get(info_hash, MI),
+    Raw = maps:get(info_raw, MI),
+    ?assertEqual(1, edl_bt_ext:metadata_pieces(byte_size(Raw))),
+    {ok, Junk} = edl_bt_test_peer:start(InfoHash, Data, PieceLength, #{info_raw => Raw, junk_pieces => [0]}),
+    try
+        {ok, Good} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
+                                            #{info_raw => Raw, reject_pieces => [0], reject_times => 1}),
+        try
+            Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
+            {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir,
+                                                       seed_peers => [edl_bt_test_peer:addr(Junk), edl_bt_test_peer:addr(Good)]}),
+            ok = wait_for_state(Id, seeding, 600),
+            {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
+            ok = edl_engine:remove(Id)
+        after
+            edl_bt_test_peer:stop(Good)
+        end
+    after
+        edl_bt_test_peer:stop(Junk)
     end.
 
 %% BEP-27: a private torrent exchanges no peers. The namer offers a peer
@@ -521,6 +624,22 @@ dht_supervised(_StateDir) ->
      ok = application:stop(edl_engine),
      ?assertEqual(undefined, edl_bt_dht_node:port()),
      ok.
+
+%% The state_changed events queued for a download, consecutive repeats
+%% removed, in order.
+state_changes(Id) ->
+    [S || {_, S} <- lists:reverse(collect_states(Id, []))].
+
+collect_states(Id, Acc) ->
+    receive
+        {edl_event, #{<<"type">> := <<"state_changed">>, <<"id">> := Id, <<"state">> := St}} ->
+            case Acc of
+                [{_, St} | _] -> collect_states(Id, Acc);
+                _ -> collect_states(Id, [{Id, St} | Acc])
+            end
+    after 100 ->
+        Acc
+    end.
 
 wait_until(_Fun, 0) ->
     erlang:error(timeout_waiting_for_dht);

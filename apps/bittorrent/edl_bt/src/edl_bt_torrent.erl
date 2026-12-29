@@ -94,7 +94,7 @@
         undefined | #{size => non_neg_integer() | undefined,
                       pieces => #{non_neg_integer() => binary()},
                       requested => #{non_neg_integer() => {pid(), integer()}},
-                      refused => #{non_neg_integer() => [pid()]},
+                      refused => #{non_neg_integer() => [{inet:ip_address(), inet:port_number()}]},
                       trackers => [binary()]},
     %% Pid => #{addr, ref, choking, interested, bitfield,
     %%           am_choking, am_interested, down, up, last_down, last_up, bad}
@@ -256,7 +256,7 @@ start_metadata(#state{metadata = #{size := Size, pieces := Pieces}} = S) ->
         true ->
             finish_metadata(S);
         false ->
-            S1 = schedule_dht(0, schedule_initial_announce(S#state{status = metadata})),
+            S1 = notify_state(schedule_dht(0, schedule_initial_announce(S#state{status = metadata}))),
             self() ! connect_seeds,
             request_metadata(S1)
     end.
@@ -289,8 +289,8 @@ finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := 
                     edl_events:notify(#{<<"type">> => <<"metadata_completed">>,
                                        <<"id">> => Id,
                                        <<"info_hash">> => edl_hex:encode(InfoHash)}),
-                    S1 = S#state{announce_urls = lists:usort(edl_bt_metainfo:announce_urls(MI) ++ Trackers),
-                                 status = checking, error = undefined},
+                    S1 = notify_state(S#state{announce_urls = lists:usort(edl_bt_metainfo:announce_urls(MI) ++ Trackers),
+                                               status = checking, error = undefined}),
                     {ok, S2} = init_from_metainfo(MI, S1, S#state.sweep_timer, S#state.choke_timer),
                     S2#state{metadata = undefined, peers = apply_pending_bitfields(S2)};
                 {error, Reason} ->
@@ -301,20 +301,29 @@ finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := 
     end.
 
 %% Peers disagreed about the metadata: forget what was fetched and start
-%% over; only repeated failures become a reported error.
+%% over, keeping the connections (refusals are keyed by peer address, so
+%% the suppliers of a mismatched assembly are simply not asked again);
+%% only repeated failures become a reported error.
 metadata_failed(#state{id = Id, metadata = Meta, state_dir = StateDir} = S, Reason) ->
     Attempts = maps:get(attempts, Meta, 0) + 1,
     logger:warning("edl[~s] metadata fetch failed (~0p), attempt ~p", [Id, Reason, Attempts]),
     _ = file:delete(filename:join([StateDir, <<Id/binary, ".info">>])),
-    Fresh = #{size => undefined, pieces => #{}, requested => #{}, refused => #{},
-              trackers => maps:get(trackers, Meta, []), attempts => Attempts},
+    %% a mismatched assembly cannot say which piece was junk: on the retry
+    %% every piece is asked of someone other than who supplied it last time
+    Refused = case Reason of
+                  hash_mismatch -> maps:map(fun(_Piece, Pid) -> [Pid] end, maps:get(sources, Meta, #{}));
+                  _ -> #{}
+              end,
+    %% the size was agreed by the peers and every piece is checked against
+    %% it; only the pieces themselves are the untrusted part
+    Fresh = #{size => maps:get(size, Meta, undefined), pieces => #{}, requested => #{}, refused => Refused,
+              sources => #{}, trackers => maps:get(trackers, Meta, []), attempts => Attempts},
     case Attempts >= 5 of
         true ->
             notify_state(publish_status(set_error_status(
                        S#state{metadata = Fresh, error = {metadata, Reason}})));
         false ->
-            S1 = stop_peers(S#state{metadata = Fresh}),
-            start_metadata(S1#state{peers = #{}, tried = #{}})
+            start_metadata(S#state{metadata = Fresh})
     end.
 
 %% Ask the peers that advertised ut_metadata for the missing pieces, at
@@ -327,11 +336,25 @@ request_metadata(#state{status = metadata, metadata = #{size := Size} = Meta, pe
     Missing = [N || N <- lists:seq(0, edl_bt_ext:metadata_pieces(Size) - 1),
                     not maps:is_key(N, maps:get(pieces, Meta)),
                     not recently_requested(maps:get(requested, Meta), N, Now)],
-    Assigned = maps:get(requested, Meta),
+    Assigned0 = maps:get(requested, Meta),
+    %% every holder refused for a missing piece: asking again would wait
+    %% out the timeout for nothing, so this attempt fails and starts over
+    %% (bounded by the attempt count)
+    RefusedFor = fun(N) -> maps:get(N, maps:get(refused, Meta, #{}), []) end,
+    Exhausted = [N || N <- Missing, Holders =/= [],
+                        [Pid || Pid <- Holders, not lists:member(peer_addr(Pid, Peers), RefusedFor(N))] =:= []],
+    case Exhausted of
+        [_ | _] -> metadata_failed(S, {metadata_exhausted, hd(Exhausted)});
+        [] -> request_metadata_1(S, Meta, Holders, Missing, Assigned0, Now, Peers)
+    end;
+request_metadata(S) ->
+    S.
+
+request_metadata_1(S, Meta, Holders, Missing, Assigned, Now, Peers) ->
     {Assigned2, Sent} =
         lists:foldl(
           fun(N, {Acc, Count}) ->
-                  case pick_holder(N, Holders, Acc, Meta, Now) of
+                  case pick_holder(N, Holders, Acc, Meta, Peers, Now) of
                       {ok, Pid} ->
                           edl_bt_peer:send(Pid, {extended, maps:get(<<"ut_metadata">>, maps:get(ext, maps:get(Pid, Peers))),
                                                   edl_bt_ext:encode_metadata_request(N)}),
@@ -341,9 +364,7 @@ request_metadata(#state{status = metadata, metadata = #{size := Size} = Meta, pe
                   end
           end, {Assigned, 0}, Missing),
     _ = Sent,
-    S#state{metadata = Meta#{requested := Assigned2}};
-request_metadata(S) ->
-    S.
+    S#state{metadata = Meta#{requested := Assigned2}}.
 
 recently_requested(Requested, N, Now) ->
     case maps:find(N, Requested) of
@@ -351,10 +372,12 @@ recently_requested(Requested, N, Now) ->
         error -> false
     end.
 
-pick_holder(N, Holders, Assigned, Meta, Now) ->
+pick_holder(N, Holders, Assigned, Meta, Peers, Now) ->
+    %% refusals outlive a peer process: they are keyed by address
     Refused = maps:get(N, maps:get(refused, Meta, #{}), []),
     Load = fun(Pid) -> length([1 || {_, {P, T}} <- maps:to_list(Assigned), P =:= Pid, Now - T < ?METADATA_TIMEOUT]) end,
-    Candidates = [Pid || Pid <- Holders, not lists:member(Pid, Refused), Load(Pid) < ?METADATA_OUTSTANDING],
+    Candidates = [Pid || Pid <- Holders, not lists:member(peer_addr(Pid, Peers), Refused),
+                         Load(Pid) < ?METADATA_OUTSTANDING],
     case Candidates of
         [] -> none;
         _ ->
@@ -387,7 +410,8 @@ handle_metadata_msg(Pid, Payload, #state{status = Status} = S) ->
                 false ->
                     %% rejected: try another peer for that piece
                     #state{metadata = Meta} = S,
-                    Refused = maps:update_with(Piece, fun(L) -> lists:usort([Pid | L]) end, [], maps:get(refused, Meta, #{})),
+                    Refused = maps:update_with(Piece, fun(L) -> lists:usort([peer_addr(Pid, S#state.peers) | L]) end, [],
+                                              maps:get(refused, Meta, #{})),
                     request_metadata(S#state{metadata = Meta#{requested => maps:remove(Piece, maps:get(requested, Meta)),
                                                               refused => Refused}})
             end;
@@ -456,8 +480,11 @@ accept_metadata_1(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
                end,
     case PieceLen of
         {ok, L} when L =:= byte_size(Data) ->
+            %% a piece of the right size can still be junk; only the final
+            %% hash tells, so remember who supplied it for that case
             Pieces = maps:put(Piece, Data, maps:get(pieces, Meta)),
-            Meta2 = Meta#{size => TotalSize, pieces => Pieces,
+            Sources = maps:put(Piece, peer_addr(Pid, S#state.peers), maps:get(sources, Meta, #{})),
+            Meta2 = Meta#{size => TotalSize, pieces => Pieces, sources => Sources,
                           requested => maps:remove(Piece, maps:get(requested, Meta))},
             case maps:size(Pieces) >= edl_bt_ext:metadata_pieces(TotalSize) of
                 true -> finish_metadata(S#state{metadata = Meta2});
@@ -472,9 +499,16 @@ accept_metadata_1(Pid, Piece, TotalSize, Data, #state{metadata = Meta} = S) ->
     end.
 
 refuse(Pid, Piece, #state{metadata = Meta} = S) ->
-    Refused = maps:update_with(Piece, fun(L) -> lists:usort([Pid | L]) end, [], maps:get(refused, Meta, #{})),
+    Refused = maps:update_with(Piece, fun(L) -> lists:usort([peer_addr(Pid, S#state.peers) | L]) end, [],
+                                maps:get(refused, Meta, #{})),
     request_metadata(S#state{metadata = Meta#{requested => maps:remove(Piece, maps:get(requested, Meta)),
                                               refused => Refused}}).
+
+peer_addr(Pid, Peers) when is_map(Peers) ->
+    case maps:find(Pid, Peers) of
+        {ok, #{addr := Addr}} -> Addr;
+        _ -> Pid
+    end.
 
 %% Verify whatever is already on disk (resume support). Pieces are hashed
 %% block by block so the worker never holds a whole (possibly 128 MiB)

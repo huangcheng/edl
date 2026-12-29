@@ -36,7 +36,9 @@ http_test_() ->
           {"limits merge and unsupported calls are explicit",
            {timeout, 30, fun() -> limits_and_unsupported(Dir) end}},
           {"the target name is a plain path component",
-           {timeout, 30, fun() -> filename_rules(Dir) end}}]
+           {timeout, 30, fun() -> filename_rules(Dir) end}},
+          {"a report from a worker we never started moves nothing",
+           {timeout, 60, fun() -> stale_worker_reports(Dir) end}}]
      end}.
 
 -define(CONFIG(Dir), #{state_dir => filename:join(Dir, <<"state">>),
@@ -62,6 +64,36 @@ wait_state(P, State, Tries, Cond) ->
 
 wait_state(P, State, Tries) ->
     wait_state(P, State, Tries, fun(_) -> true end).
+
+%% Worker reports name their sender; a sender that is not a registered
+%% worker (stopped earlier, or never started) is dropped before its
+%% bytes or error are counted, so the real workers finish the download
+%% with exactly the right size.
+stale_worker_reports(Dir) ->
+    Data = crypto:strong_rand_bytes(2 * ?MIB),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{halves => 1500}),
+    try
+        {P, _Id} = start_download(Dir, edl_http_test_server:url(Server, "/a.bin"), #{}),
+        try
+            File = filename:join(Dir, <<"a.bin">>),
+            %% the real workers are mid-transfer when the forged reports land
+            _Early = wait_file_size(File, fun(Size) -> Size > 0 end, 100),
+            [P ! Msg || Msg <- [{seg_done, self(), 0, 10 * ?MIB}, {seg_error, self(), 0, forged},
+                                {single_done, self(), 10 * ?MIB, 0}, {single_error, self(), forged},
+                                {probe_result, make_ref(), {ok, maps:remove(x, #{})}}]],
+            timer:sleep(200),
+            ?assertNot(maps:get(state, gen_server:call(P, status)) =:= completed),
+            Final = wait_state(P, completed, 300),
+            ?assertEqual(2 * ?MIB, maps:get(downloaded, Final)),
+            ?assertEqual(2, maps:get(done, Final)),
+            ?assertEqual({ok, Data}, file:read_file(File)),
+            ok
+        after
+            gen_server:stop(P)
+        end
+    after
+        edl_http_test_server:stop(Server)
+    end.
 
 segmented_streams_to_disk(Dir) ->
     Data = crypto:strong_rand_bytes(2 * ?MIB),
