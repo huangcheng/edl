@@ -104,22 +104,30 @@ browser_request(Req) ->
     cowboy_req:header(<<"origin">>, Req) =/= undefined
         orelse cowboy_req:header(<<"sec-fetch-site">>, Req) =/= undefined.
 
-%% When the listener binds a loopback address, a browser request whose Host
-%% is not a loopback name is a DNS-rebinding attempt (or a reverse proxy
-%% the operator has not declared in edl_api.allowed_hosts). A listener on
-%% a non-loopback address is a deliberate remote deployment: its Hosts are
-%% trusted unless allowed_hosts narrows them.
+%% When the Host check is in force, a browser request whose Host is not a
+%% loopback name is a DNS-rebinding attempt (or a reverse proxy the operator
+%% has not declared in edl_api.allowed_hosts). edl_api.host_check decides
+%% when it is in force: auto (default) only on a loopback listener, loopback
+%% on any listener (a container binding 0.0.0.0 behind a loopback-published
+%% port), off never — allowed_hosts still narrows the Hosts when set.
 host_allowed(Req) ->
     Allowed = application:get_env(edl_api, allowed_hosts, []),
     Host = unbracket(cowboy_req:host(Req)),
-    case Allowed =:= [] andalso not loopback_listener() of
+    case Allowed =:= [] andalso not host_check_enforced() of
         true -> true;
         false ->
-            %% loopback names are always safe on a loopback listener; the
+            %% loopback names are always safe when the check is on; the
             %% allow-list adds a reverse proxy's host on top of them
-            (loopback_listener()
+            (host_check_enforced()
                  andalso lists:member(Host, [<<"localhost">>, <<"127.0.0.1">>, <<"::1">>]))
                 orelse lists:any(fun(A) -> unbracket(to_bin(A)) =:= Host end, Allowed)
+    end.
+
+host_check_enforced() ->
+    case application:get_env(edl_api, host_check, auto) of
+        loopback -> true;
+        off -> false;
+        _ -> loopback_listener()
     end.
 
 loopback_listener() ->

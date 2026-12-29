@@ -142,11 +142,13 @@ docker run --rm -p 127.0.0.1:37878:37878 edl:live
 ```
 
 Inside the container the daemon binds the API on all interfaces so that
-published port reaches it, and it runs with the DHT node disabled (no
-outbound traffic): publish the port on the host's loopback only, and set
-`EDL_API_TOKEN` if anything beyond that is exposed — on a non-loopback
-listener the loopback `Host` check of the DNS-rebinding defence does not
-apply.
+the published port reaches it, runs with the DHT node disabled (no
+outbound traffic), and sets `edl_api.host_check = loopback` so the
+DNS-rebinding `Host` check stays in force on a non-loopback bind: a
+browser request whose `Host` is not a loopback name (or in
+`edl_api.allowed_hosts`) is refused. Publish the port on the host's
+loopback only, and set `EDL_API_TOKEN` if anything beyond that is
+exposed.
 
 ## Configuration
 
@@ -171,6 +173,7 @@ apply.
 | `edl_dht.external_ip` | unset | the node's public IPv4 address: the node ID is generated per BEP-42 for it (persisted under `state_dir`). Unset means a random ID until three DHT responders agree on the address (BEP-42 `ip` field), when a compliant ID is generated; strict public nodes may ignore a random ID until then |
 | `edl_api.ip` | `{127,0,0,1}` | API bind address |
 | `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
+| `edl_api.host_check` | `auto` | DNS-rebinding `Host` check for browser requests: `auto` enforces it only on a loopback bind, `loopback` on any bind (containers binding `0.0.0.0` behind a loopback-published port), `off` never; `edl_api.allowed_hosts` still applies when set |
 | `edl_api.max_body` | `20000000` | maximum request body bytes; larger uploads get 413 |
 | `edl_api.auth_token` | unset | when set, all `/api/*` routes except `/api/health` require `Authorization: Bearer <token>`; SSE also accepts `?token=`. A value of any other type than string/binary refuses every request |
 | `edl_api.cors_origins` | `[]` | browser origins allowed to use the API from another site (exact match, or `"*"`); empty = same-origin only. Allow-listed origins may also mutate |
@@ -184,7 +187,7 @@ Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
 `EDL_REMEMBER_LAST_DIR`, `EDL_STATE_DIR`, `EDL_HTTP_CONNECTIONS`, `EDL_HTTPS_CA_FILE`,
 `EDL_DHT_ENABLED`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
 `EDL_DHT_BOOTSTRAP` (comma-separated `host:port`),
-`EDL_API_IP`, `EDL_API_PORT`, `EDL_API_TOKEN`,
+`EDL_API_IP`, `EDL_API_PORT`, `EDL_API_HOST_CHECK`, `EDL_API_TOKEN`,
 `EDL_API_CORS_ORIGINS`, `EDL_API_MAX_BODY`, `EDL_LOG_DIR`, `EDL_LOG_LEVEL`.
 See [docs/operations.md](docs/operations.md) for service installation and
 remote-console usage.

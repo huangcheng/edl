@@ -23,6 +23,7 @@ apply() ->
         {edl_dht, external_ip, "EDL_DHT_EXTERNAL_IP", fun to_ip/1},
         {edl_dht, bootstrap, "EDL_DHT_BOOTSTRAP", fun to_bootstrap/1},
         {edl_api, ip, "EDL_API_IP", fun to_ip/1},
+        {edl_api, host_check, "EDL_API_HOST_CHECK", fun to_host_check/1},
         {edl_api, port, "EDL_API_PORT", fun to_int/1},
         {edl_api, auth_token, "EDL_API_TOKEN", fun to_bin/1},
         {edl_api, cors_origins, "EDL_API_CORS_ORIGINS", fun to_bin_list/1},
@@ -67,6 +68,11 @@ to_bin(V) -> unicode:characters_to_binary(V).
 to_int(V) -> binary_to_integer(unicode:characters_to_binary(V)).
 
 to_atom(V) -> binary_to_atom(unicode:characters_to_binary(V), utf8).
+
+to_host_check("auto") -> auto;
+to_host_check("loopback") -> loopback;
+to_host_check("off") -> off;
+to_host_check(V) -> erlang:error({bad_host_check, V}).
 
 to_bool("true") -> true;
 to_bool("1") -> true;

@@ -37,6 +37,8 @@ api_test_() ->
           {"a slow request body is not mistaken for a too-large one", {timeout, 30, fun() -> slow_body(Port) end}},
           {"a browser request with a foreign Host is refused (DNS rebinding)",
            {timeout, 30, fun() -> host_allowlist(Port) end}},
+          {"host_check keeps the Host check on a non-loopback bind (a container)",
+           {timeout, 30, fun() -> host_check_setting(Port) end}},
           {"auth token types: strings are accepted, other types fail closed",
            {timeout, 30, fun() -> auth_token_types(Port) end}},
           {"a session restart keeps URL downloads visible", {timeout, 30, fun() -> session_restart_url(Port) end}},
@@ -539,6 +541,39 @@ slow_body(Port) ->
         ?assertMatch(<<"HTTP/1.1 200">>, binary:part(StatusLine, 0, 12))
     after
         gen_tcp:close(Sock)
+    end.
+
+%% A container binds 0.0.0.0 behind a loopback-published port: with
+%% edl_api.host_check = loopback the DNS-rebinding check stays in force
+%% there (auto follows the bind address and would switch it off).
+host_check_setting(Port) ->
+    Raw = fun(Host) ->
+                  {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {packet, raw}, {active, false}]),
+                  try
+                      ok = gen_tcp:send(Sock, ["POST /api/downloads HTTP/1.1\r\nhost: ", Host, ":",
+                                               integer_to_list(Port),
+                                               "\r\norigin: http://", Host, ":", integer_to_list(Port),
+                                               "\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"]),
+                      {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+                      [StatusLine | _] = binary:split(Data, <<"\r\n">>),
+                      binary:part(StatusLine, 0, 12)
+                  after
+                      gen_tcp:close(Sock)
+                  end
+          end,
+    application:set_env(edl_api, ip, {0, 0, 0, 0}),
+    try
+        %% auto: a non-loopback bind trusts the Host
+        application:unset_env(edl_api, host_check),
+        ?assertMatch(<<"HTTP/1.1 400">>, Raw(<<"rebind.example">>)),
+        %% loopback: the same bind still refuses the foreign Host
+        application:set_env(edl_api, host_check, loopback),
+        ?assertMatch(<<"HTTP/1.1 403">>, Raw(<<"rebind.example">>)),
+        %% a loopback Host reaches the handler (the empty body is a 400)
+        ?assertMatch(<<"HTTP/1.1 400">>, Raw(<<"127.0.0.1">>))
+    after
+        application:unset_env(edl_api, host_check),
+        application:unset_env(edl_api, ip)
     end.
 
 host_allowlist(Port) ->
