@@ -586,14 +586,14 @@ and delivery order: [ED2K.md](ED2K.md).
   MD4(concat part hashes); AICH SHA-1 tree with 184,320-byte blocks and
   part hashes; incremental hashing for resume; known-answer vectors plus
   self-consistency tests.
-- `edl_ed2k_wire`: eD2k TCP framing — protocol byte (`0xE0` eDonkey,
-  `0xC5` eMule, `0xD4` zlib-packed), opcode byte, 4-byte little-endian
-  length — with codecs for the messages M8 uses: server login/reject/
-  ID-change/offers/source-request/found-sources/callback; client hello/
-  file-request/file-answer/hashset-request/hashset/request-parts/
-  sending-parts/queue-rank/end-of-download; source exchange. Message
-  constants verified against the eMule protocol reference while
-  implementing.
+- `edl_ed2k_wire`: eD2k TCP framing — protocol byte (`0xE3` eDonkey,
+  `0xC5` eMule, `0xD4` zlib-packed), 4-byte little-endian length
+  (`payload + 1`, the opcode is inside), opcode byte — with codecs for
+  the messages M8 uses: server login/reject/ID-change/offers/
+  source-request/found-sources/callback; client hello/file-request/
+  file-answer/hashset-request/hashset/request-parts/sending-parts/
+  queue-rank/end-of-download. Message constants verified against the
+  aMule reference sources while implementing (0xE3, not 0xE0).
 - `edl_ed2k_kad`: Kad UDP message codec (128-bit IDs;
   bootstrap/hello/request/response/search/search-result/publish/
   publish-ack; contact and source entry serialization).

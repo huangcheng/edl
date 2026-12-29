@@ -1,0 +1,9 @@
+{application, edl_ed2k_core, [
+    {description, "eDonkey2000 pure codecs: MD4, link, part/AICH hashing, wire framing, Kad"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto, edl_core]},
+    {env, []},
+    {modules, []},
+    {links, []}
+]}.

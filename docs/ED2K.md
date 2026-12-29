@@ -170,7 +170,7 @@ the fleet's authenticated channel, never this one.
 Dependencies: M8.1 → M8.2 → M8.3 → M8.4; M8.5 needs M8.1 and may run in
 parallel with M8.3/M8.4; M8.6 last.
 
-- [ ] **M8.1 Pure core.** Move the pure modules into `edl_ed2k_core`;
+- [x] **M8.1 Pure core.** Move the pure modules into `edl_ed2k_core`;
       `edl_ed2k_wire` and `edl_ed2k_kad` with the constants headers and
       golden vectors captured from the reference. Gate: known-answer
       vectors per message, framing vectors for all three protocol bytes,

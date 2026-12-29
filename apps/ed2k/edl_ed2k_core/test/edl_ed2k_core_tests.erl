@@ -1,4 +1,4 @@
--module(edl_ed2k_tests).
+-module(edl_ed2k_core_tests).
 -include_lib("eunit/include/eunit.hrl").
 
 link_test() ->
