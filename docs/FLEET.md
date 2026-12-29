@@ -1103,7 +1103,228 @@ reconnect and on the data channel; a private torrent never queries or
 serves; a control-down node fails closed within 5 s; compile, eunit and
 xref are green per app.
 
-### 13.5 Later-stage task lists
+### 13.5 M11.2 work breakdown
+
+**Scope.** Placement and federation on top of the M11.1 mesh (§5, §6,
+§9): owner/executor resolution, task records keyed `{owner, id}`, the
+snapshot ETS table and list/detail merge, forwarded operations, SSE
+federation, the folder picker (§5.1), the new error codes and fleet-mode
+transport enforcement. No data channel, no delegation execution (rules
+and modes are M11.4; the fields are accepted and resolved here).
+
+**Fixed decisions**
+
+- **Resolution is pure** (`edl_fleet_place`): inputs are the request
+  fields, the node table (online, drained, protocols, capacity, active
+  tasks) and the rules list. Explicit id or name → lookup, unknown →
+  `404 node_not_found`. Selector → all labels match, online, not
+  drained, protocol-capable, active < capacity; no candidate →
+  `409 no_node_match`. Tie-break: fewest active relative to capacity,
+  then lowest node id. Drained or offline explicit target →
+  `409 node_drained` / `409 node_offline`; executor missing the
+  protocol → `400 protocol_unsupported`.
+- **Self-delegation collapses.** An explicit or rule-resolved executor
+  equal to the owner is a plain local task: no `delegated`, no
+  `task_delegated`, no rule recorded. `task_delegated` is emitted for
+  every real delegation (rule or explicit) and the record stores
+  `delegation_rule` (index and match key, never the URL).
+- **The control is the only writer of task records** in
+  `fleet-tasks.json`; the M11.1 reconciliation carries the placement
+  fields. The fleet key is `{owner, id}`; `id` stays protocol-derived.
+- **Snapshots.** The control's `edl_fleet_tasks` ETS holds
+  `{{Owner, Id}, #{summary, placement}}`; `GET /api/downloads` reads
+  the local registry and the table in one pass — no calls — and adds
+  `node`, `delegated_to`, `delegate_mode`, `origin`, `fetch_back`. On
+  `node_lost` the node's tasks stay listed, marked `node_offline`.
+  `GET /api/downloads/:id?node=<id>`; an id that is not unique without
+  `node` → `409 ambiguous_id`. SSE events from nodes are re-published
+  with `node` set; with the fleet enabled, control-local events carry
+  the control's node id too.
+- **Forwarded operations.** `op` frames carry
+  `{action: pause | resume | remove | files | limits, args}`; the node
+  applies them through its normal session API and answers `op_reply`.
+  The control waits 2 s; timeout or node down → `503 node_unavailable`
+  and the task is not modified. Response shapes match local actions.
+- **Folder picker.** `GET /api/fs` and
+  `GET /api/fleet/nodes/:id/fs`; roots are `edl_fleet.fs_roots`, else
+  `edl_engine.allowed_dirs`, else the download directory. Paths are
+  absolute, canonicalized after resolving symlinks, and confined to a
+  root at the node itself; `fs_list` is forwarded over the session with
+  a 5 s timeout; the control validates the response shape and never
+  trusts a returned path. `fs_max_entries` (500) caps listings; browse
+  calls are rate-limited; denied traversal is logged without the full
+  path.
+- **Transport enforcement.** In fleet mode the control API requires
+  TLS (`edl_api.tls_cert`/`tls_key`) or an explicit
+  `edl_api.trusted_proxy`, and `edl_api.require_auth` is forced on;
+  boot refuses plaintext or unauthenticated fleet control. A
+  fleet-managed node's API stays loopback-only.
+- No new config keys beyond §10 (`edl_fleet.fs_roots`,
+  `edl_fleet.fs_max_entries`).
+
+**Code map**
+
+| App | Module | Responsibility |
+|---|---|---|
+| `edl_fleet_core` | `edl_fleet_place` | pure resolution: candidates, tie-break, error terms, self-delegation collapse |
+| | `edl_fleet_ctl` codec | `op`/`op_reply`, `fs_list` payloads, snapshot envelope with placement fields |
+| `edl_fleet_ctl` | `edl_fleet_ctl_srv` | task records with placement, op forwarding with the 2 s timeout, snapshot ETS, `node_lost` marking |
+| | `edl_fleet_ctl_api` | placement on `POST /api/downloads`, `GET /api/fleet/nodes/:id/fs`, error mapping |
+| | `edl_fleet_sse` | re-publish node events with `node` set |
+| `edl_fleet` | `edl_fleet_ops` | apply forwarded ops via the session API, reply `op_reply` |
+| | `edl_fleet_fs` | root-confined listing with canonicalization and caps |
+| | snapshot publisher | placement fields in the snapshot |
+| `edl_api` | `edl_api_downloads`, `edl_api_json`, OpenAPI | merged list/detail, `/api/fs`, `?node=`, new error codes and routes |
+| `edl_engine` | `edl_engine_session` | op entry points reused by forwarded ops; snapshot fields |
+| `edl_daemon` | — | config, env rows |
+
+**Sequencing**
+
+1. Pure resolution with unit vectors. Gate: selectors, every error
+   term, tie-break order, self-delegation collapse.
+2. Task records, snapshot ETS, merged list/detail, `?node=`,
+   `ambiguous_id`, SSE `node`. Gate: loopback control + 2 nodes: remote
+   tasks appear with placement fields; duplicate id across nodes is
+   ambiguous; `node_lost` marks tasks `node_offline`; a node's events
+   arrive with `node` set; one node's loss isolates cleanly.
+3. Forwarded operations. Gate: each action applied on node B through
+   the control API over `httpc`; a hung node returns 503 within the
+   timeout and leaves the task unchanged.
+4. Folder picker. Gate: traversal, symlink escape, missing path →
+   `400 invalid_path` / `403 outside_roots` / `404 not_found`; listing
+   capped with `truncated`; the control does not trust node paths.
+5. Transport enforcement and OpenAPI. Gate: boot refuses plaintext or
+   unauthenticated fleet control; node API loopback-only; route/field
+   parity test green.
+6. README (placement fields, error codes, federation, folder picker),
+   operations notes, full per-app eunit, `xref`, gitleaks.
+
+**Test matrix**
+
+| Layer | Tests |
+|---|---|
+| Pure | selectors, tie-break, error terms, self-delegation, rule hook stub |
+| Records/merge | `{owner, id}` records, snapshot merge, `?node=`, `ambiguous_id`, `node_offline` marker |
+| Ops | each forwarded action, 2 s timeout → 503 without mutation, node down |
+| FS | roots resolution, traversal, symlink escape, entry cap, rate limit, logging rule |
+| Transport | TLS/trusted-proxy enforcement, forced auth, loopback-only node API, OpenAPI parity |
+| Regression | standalone mode unchanged; existing download API suites |
+
+**Exit criteria for M11.2.** A task placed by id or selector lands on
+the right node with the documented error codes for every failure; the
+fleet list merges remote and local snapshots in one ETS read; every
+forwarded action works or fails with `node_unavailable` without side
+effects; the folder picker cannot escape its roots; fleet mode refuses
+plaintext control; compile, eunit and xref are green per app.
+
+### 13.6 M11.4 work breakdown
+
+**Scope.** Delegated egress (§8): `egress_rules` matching, `delegate_mode`
+defaults and validation, the proxy tunnel for HTTP/HTTPS, transfer mode
+with fetch-back for HTTP/FTP and BT, resumable fetch-back, delegate-loss
+semantics, delegation audit. ed2k fetch-back waits for M8; FTP stays
+transfer mode.
+
+**Fixed decisions**
+
+- **Rules** (`edl_fleet_egress`, pure): ordered, first match wins;
+  `host_suffix` matches a URL host on a label boundary, `url_prefix`
+  matches the start of the URL, `tracker_host` matches announce and
+  `url-list` hosts. Rules apply only without an explicit delegation
+  field; a match resolving to the owner is a no-op. The JSON file
+  (`EDL_FLEET_EGRESS_RULES_FILE`) is validated at boot. Every decision
+  is recorded: `delegation_rule` on the task, `task_delegated` emitted.
+- **Modes.** Default `proxy` for HTTP/HTTPS, `transfer` for BT/ed2k/FTP;
+  an explicit `delegate_mode` must be valid for the protocol (`proxy`
+  only for HTTP/HTTPS, else `400`). An executor lacking the protocol is
+  `400 protocol_unsupported` (M11.2 resolution).
+- **Proxy tunnel.** The owner task stays local. Each origin connection
+  opens `tunnel_open {host, port}` to the executor over the
+  direct-or-relayed data path; the executor checks membership
+  (`authorize`, purpose `tunnel`), the `edl_fleet.proxy_ports`
+  allow-list (default 80, 443), dials with a 5 s timeout, answers
+  `tunnel_ready` or `tunnel_error`, then pipes bytes. The owner pipes
+  each tunnel through a **loopback forwarder** (one ephemeral listener
+  per tunnel); the HTTP client dials the forwarder, so TLS stays
+  end-to-end at the owner with the real destination hostname and no
+  TLS-over-TLS layering. Tunnels: 4 per node, 60 s idle timeout, torn
+  down with the connection, never persisted; a tunnel error follows the
+  normal connection retry and chunk re-queue.
+- **HTTP/FTP transfer.** The executor downloads normally; its shared
+  fetch-back artifact is keyed by the task and authorized as `owner`
+  only. The owner adds a local task with `delegated_from` in its state,
+  expects the manifest `{task id, size, chunk-hash digest}` from the
+  control record, verifies every chunk and the final digest, and
+  resumes at chunk granularity from its persisted have-map. Progress is
+  `downloading` with `phase: "fetch_back"`. A manifest mismatch
+  restarts the fetch.
+- **BT transfer.** The owner runs its normal torrent; the executor is
+  injected as a fleet seed peer (M11.3c machinery) authorized as owner,
+  with public peers still allowed. Piece hashes verify as usual; no
+  manifest.
+- **Delegate loss.** Fetch errors retry with backoff; the control's
+  `node_lost` for the executor puts the owner task in
+  `error delegate_lost`. No automatic re-delegation in M11; a reconnect
+  within the heartbeat window lets an active fetch continue.
+
+**Code map**
+
+| App | Module | Responsibility |
+|---|---|---|
+| `edl_fleet_core` | `edl_fleet_egress` | pure rule matching |
+| | `edl_fleet_ctl` codec | `tunnel_open`/`tunnel_ready`/`tunnel_error` payloads, `tunnel` authorize purpose |
+| `edl_fleet_ctl` | `edl_fleet_ctl_srv` | rule hook at placement, `task_delegated`, executor loss → `delegate_lost` |
+| `edl_fleet` | `edl_fleet_tunnel` | request a tunnel, loopback forwarder, teardown |
+| | `edl_fleet_data_session` | executor side: allow-list check, target dial, byte pipe |
+| | `edl_fleet_share` | fetch-back registry keyed by task, owner-only authorization |
+| `edl_http` | `edl_http_download` | per-connection `{tunnel, ...}` dial option, `delegated_from` in state, fetch-back source in the scheduler |
+| `edl_bt` | `edl_bt_torrent` | fleet candidate provider returns the executor seed for delegated tasks |
+| `edl_engine` | `edl_engine_session` | delegation context through the session API |
+| `edl_api` | OpenAPI | `phase`, `origin`, `delegated_from` in status |
+
+**Sequencing** (1–2 need M11.2; 3–4 need M11.3b; 5 needs M11.3c)
+
+1. Rules engine and placement hook. Gate: matching vectors (suffix
+   boundary, prefix, tracker host, first match); rules only without an
+   explicit field; owner-resolving rule is a no-op; `task_delegated`
+   carries the rule; record stores the rule, never the URL.
+2. Mode defaults and validation. Gate: default per protocol; invalid
+   explicit mode → 400; unsupported protocol → 400.
+3. Proxy tunnel. Gate: an HTTPS target reachable only from the
+   executor downloads through the tunnel with local storage and resume;
+   a port outside the allow-list is refused; an idle tunnel closes at
+   60 s; the tunnel works over relay; TLS verification runs at the
+   owner.
+4. HTTP/FTP transfer and fetch-back. Gate: executor downloads, owner
+   fetches chunks and verifies each and the digest; kill-and-resume
+   refetches only missing chunks; a manifest mismatch restarts; status
+   shows `phase: "fetch_back"`; a non-owner cannot fetch the artifact.
+5. BT transfer and delegate loss. Gate: the owner completes with no
+   public peers while the executor seeds; executor loss marks the task
+   `error delegate_lost`; a reconnect within the window continues an
+   active fetch.
+6. README and operations notes (rules syntax, proxy ports, modes),
+   full per-app eunit, `xref`, gitleaks.
+
+**Test matrix**
+
+| Layer | Tests |
+|---|---|
+| Pure | rule matching vectors; mode validation |
+| Tunnel | allow-list, caps, idle timeout, relay path, TLS at the owner, forwarder teardown |
+| Fetch-back HTTP | chunk verify, digest verify, resume, mismatch restart, phase field, owner-only |
+| Fetch-back BT | delegated seed, completion without public peers, executor loss, reconnect |
+| Audit | `task_delegated` with rule, record contents |
+| Regression | standalone and non-delegated fleet tasks unchanged |
+
+**Exit criteria for M11.4.** Rules select executors audibly; an HTTPS
+download runs through the proxy tunnel with local storage; HTTP/FTP
+fetch-back completes and is resumable with verified chunks; BT
+fetch-back completes with the executor as the only peer; executor loss
+yields `error delegate_lost`; compile, eunit and xref are green per
+app.
+
+### 13.7 Later-stage task lists
 
 - **M11.2 Placement and federation.** Owner/executor resolution with
   capacity tie-break; task records keyed `{owner, id}`; snapshot merge in
