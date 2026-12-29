@@ -424,7 +424,10 @@ M8 lands).
       (`edl_http_download_tests`: `disposition_names/1`, `redirects/1`,
       `chunked_body/1`).
 - [ ] Remaining: kill-and-resume per mode.
-- [ ] HTTPS test with a local CA: `verify_peer` on, untrusted cert rejected.
+- [x] HTTPS test with a local CA: `verify_peer` stays on, an untrusted CA
+      ends in a TLS alert, and the same certificate is accepted once its
+      root is named in `edl_engine.https_ca_file` (hostname included;
+      `edl_http_download_tests:tls_verification/1`).
 - [x] In-test minimal FTP server (login, TYPE I, SIZE, EPSV/PASV, REST,
       RETR): download with size/progress, PASV fallback, truncated transfer
       → error → resume, PASV bounce refused, rate limit, killed worker
@@ -509,12 +512,13 @@ M8 lands).
   Private torrents perform no DHT lookups/announces; a magnet that turns
   out private stops DHT use.
 
-**M7 status (2026-12-29):** every acceptance item above is ticked; the
-remaining `[ ]` in this milestone are HTTPS-with-local-CA and the IPv6
-FTP CI runs (see M6), not BitTorrent behaviour. Review leftovers closed on
-the way: `remaining_blocks` is cached per block-pick round, served blocks
-come from a pool of long-lived readers instead of a descriptor per block,
-and HTTP redirects/chunked/`Content-Disposition` have tests.
+**M7 status (2026-12-29):** every M7 acceptance item is ticked. Review
+leftovers were closed on the way: `remaining_blocks` is cached per
+block-pick round, served blocks come from a pool of long-lived readers
+instead of a descriptor per block, and HTTP redirects/chunked/
+`Content-Disposition` have tests. The HTTPS local-CA test is ticked in
+M6; the only M6 `[ ]` left is the IPv6 FTP CI run (an infrastructure
+matter).
 
 **DHT status (2026-12-29):** codec, table, IDs and the node process have
 landed with loopback tests (`edl_bt_dht_node_tests`: three-node bootstrap,

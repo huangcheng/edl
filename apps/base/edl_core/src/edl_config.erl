@@ -17,6 +17,7 @@ apply() ->
         {edl_engine, remember_last_dir, "EDL_REMEMBER_LAST_DIR", fun to_bool/1},
         {edl_engine, state_dir, "EDL_STATE_DIR", fun to_bin/1},
         {edl_engine, http_connections, "EDL_HTTP_CONNECTIONS", fun to_int/1},
+        {edl_engine, https_ca_file, "EDL_HTTPS_CA_FILE", fun to_bin/1},
         {edl_dht, enabled, "EDL_DHT_ENABLED", fun to_bool/1},
         {edl_dht, port, "EDL_DHT_PORT", fun to_int/1},
         {edl_dht, external_ip, "EDL_DHT_EXTERNAL_IP", fun to_ip/1},

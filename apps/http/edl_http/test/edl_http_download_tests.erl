@@ -44,7 +44,9 @@ http_test_() ->
           {"a redirect is followed to its target, a loop is an error",
            {timeout, 60, fun() -> redirects(Dir) end}},
           {"a chunked body of unknown size arrives in one stream",
-           {timeout, 60, fun() -> chunked_body(Dir) end}}]
+           {timeout, 60, fun() -> chunked_body(Dir) end}},
+          {"HTTPS verifies the peer: an unknown CA is refused, a named one is trusted",
+           {timeout, 60, fun() -> tls_verification(Dir) end}}]
      end}.
 
 -define(CONFIG(Dir), #{state_dir => filename:join(Dir, <<"state">>),
@@ -199,6 +201,66 @@ chunked_body(Dir) ->
         end
     after
         edl_http_test_server:stop(Server)
+    end.
+
+%% verify_peer stays on: a CA the host does not know is refused by the
+%% download (a TLS alert, never a downgrade), and the same certificate is
+%% accepted once its root is named in edl_engine.https_ca_file. The
+%% generated certificate names the machine's own host name (net_adm:localhost())
+%% and the TLS connect below sends it as SNI, so no name is hard-coded.
+tls_verification(Dir) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    Chain = public_key:pkix_test_data(#{root => [{key, {rsa, 2048, 65537}}], intermediates => [],
+                                       peer => [[{key, {rsa, 2048, 65537}}]]}),
+    #{cert := Cert, key := Key} = maps:from_list(Chain),
+    CaDers = proplists:get_value(cacerts, Chain),
+    {ok, LSock} = ssl:listen(0, [{cert, Cert}, {key, Key}, binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, {_, Port}} = ssl:sockname(LSock),
+    Acceptor = spawn(fun() -> tls_accept_loop(LSock) end),
+    try
+        Url = iolist_to_binary(["https://localhost:", integer_to_binary(Port), "/tls.bin"]),
+        Sub = filename:join(Dir, <<"tls">>),
+        ok = filelib:ensure_dir(filename:join(Sub, <<"x">>)),
+        %% untrusted: the hosting store has no such CA, the download fails
+        {P1, _} = start_download(Sub, Url, #{}),
+        try
+            ?assertMatch(#{error := {probe, _}}, wait_state(P1, error, 300))
+        after
+            gen_server:stop(P1)
+        end,
+        %% the chain does not verify against the host's store alone: the
+        %% handshake ends in a TLS alert, never in an unverified connection
+        %% TLS 1.2 for the handshakes below: pkix_test_data's default
+        %% certificate is not one TLS 1.3 accepts from this server
+        {ok, Tls} = edl_tls:opts(),
+        V12 = [{versions, ['tlsv1.2']}],
+        SnI = [{server_name_indication, net_adm:localhost()}],
+        ?assertMatch({error, {tls_alert, _}}, ssl:connect("127.0.0.1", Port, SnI ++ V12 ++ Tls, 5000)),
+        %% named in https_ca_file it does, peer verified and hostname matched
+        CaFile = filename:join(Sub, <<"ca.pem">>),
+        ok = file:write_file(CaFile, public_key:pem_encode([{'Certificate', Der, not_encrypted} || Der <- CaDers])),
+        application:set_env(edl_engine, https_ca_file, CaFile),
+        try
+            {ok, Tls2} = edl_tls:opts(),
+            {ok, Sock} = ssl:connect("127.0.0.1", Port, SnI ++ V12 ++ Tls2, 5000),
+            ok = ssl:close(Sock),
+            ok
+        after
+            application:unset_env(edl_engine, https_ca_file)
+        end
+    after
+        exit(Acceptor, kill),
+        ssl:close(LSock)
+    end.
+
+tls_accept_loop(LSock) ->
+    case ssl:transport_accept(LSock, 1000) of
+        {ok, Sock} ->
+            _ = (try ssl:handshake(Sock) catch _:_ -> ok end),
+            ssl:close(Sock),
+            tls_accept_loop(LSock);
+        _ ->
+            ok
     end.
 
 segmented_streams_to_disk(Dir) ->

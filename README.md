@@ -129,6 +129,7 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
 | `edl_engine.state_dir` | `"./state"` | resume state for URL downloads |
 | `edl_engine.http_connections` | `4` | segmented HTTP/HTTPS connections |
+| `edl_engine.https_ca_file` | unset | extra CA bundle (PEM or DER) trusted on top of the host's store for HTTPS downloads and tracker announces |
 | `edl_engine.allowed_dirs` | `[]` | directories `download_dir` and the API `dir` option may write to (paths are normalised, so `..` cannot escape); empty = unrestricted |
 | `edl_engine.max_download_rate` | `0` | global download limit in KiB/s (0 = unlimited); applies to downloads added after a change |
 | `edl_engine.max_upload_rate` | `0` | global upload limit in KiB/s (0 = unlimited; BitTorrent); applies to downloads added after a change |
@@ -148,7 +149,7 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
 `EDL_LISTEN_PORT`, `EDL_MAX_PEERS_PER_TORRENT`, `EDL_UPLOAD_SLOTS`,
 `EDL_ALLOWED_DIRS`, `EDL_MAX_DOWNLOAD_RATE`, `EDL_MAX_UPLOAD_RATE`,
-`EDL_REMEMBER_LAST_DIR`, `EDL_STATE_DIR`, `EDL_HTTP_CONNECTIONS`,
+`EDL_REMEMBER_LAST_DIR`, `EDL_STATE_DIR`, `EDL_HTTP_CONNECTIONS`, `EDL_HTTPS_CA_FILE`,
 `EDL_DHT_ENABLED`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
 `EDL_DHT_BOOTSTRAP` (comma-separated `host:port`),
 `EDL_API_IP`, `EDL_API_PORT`, `EDL_API_TOKEN`,
@@ -257,11 +258,11 @@ curl -N http://127.0.0.1:37878/api/events
 | BEP-15 UDP tracker protocol | ✅ |
 | BEP-20 peer ID conventions (`-ED0001-…`) | ✅ |
 | Magnet URI parsing (v1 xt) | ✅ |
-| BEP-5 / BEP-42 DHT + security | ✅ trackerless peer discovery; node ID needs `edl_dht.external_ip` to be accepted by strict public nodes |
+| BEP-5 / BEP-42 DHT + security | ✅ trackerless peer discovery; the node ID follows the external address once three responders agree on it |
 | BEP-10 extension protocol · BEP-9 ut_metadata | ✅ magnet-only downloads from tracker/seed peers |
-| BEP-11 PEX | ⬜ M7 |
+| BEP-11 PEX | ✅ once a minute per peer, seed flag, never for private torrents |
 | BEP-6 fast extension · BEP-52 BitTorrent v2 | ⬜ M9 |
-| HTTP/HTTPS downloads | ✅ M6 (streamed, segmented, resume; no web seeds) |
+| HTTP/HTTPS downloads | ✅ M6 (streamed, segmented, resume, redirects, chunked, Content-Disposition; no web seeds) |
 | FTP downloads | ✅ M6 (EPSV/PASV, REST resume, rate limit) |
 | ed2k (server + Kad) | ⬜ M8 |
 

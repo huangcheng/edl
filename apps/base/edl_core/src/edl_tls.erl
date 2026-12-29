@@ -10,7 +10,24 @@
 
 -spec opts() -> {ok, [ssl:tls_option()]} | {error, no_ca_store}.
 opts() ->
-    opts(fun public_key:cacerts_get/0).
+    opts(fun() ->
+                 %% the host's store, plus any bundle the operator named
+                 %% (edl_engine.https_ca_file: a private CA in PEM or DER)
+                 System = public_key:cacerts_get(),
+                 case application:get_env(edl_engine, https_ca_file, undefined) of
+                     undefined -> System;
+                     File -> System ++ extra_cacerts(unicode:characters_to_binary(File))
+                 end
+         end).
+
+extra_cacerts(File) ->
+    {ok, Bin} = file:read_file(File),
+    case public_key:pem_decode(Bin) of
+        [] ->
+            [Bin];
+        Entries ->
+            [Der || {'Certificate', Der, _} <- Entries]
+    end.
 
 %% The CA source is injected so the failure path is testable without
 %% removing the host's certificate store.
