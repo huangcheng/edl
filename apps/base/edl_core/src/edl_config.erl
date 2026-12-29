@@ -70,10 +70,18 @@ to_int(V) -> binary_to_integer(unicode:characters_to_binary(V)).
 
 to_atom(V) -> binary_to_atom(unicode:characters_to_binary(V), utf8).
 
-to_host_check("auto") -> auto;
-to_host_check("loopback") -> loopback;
-to_host_check("off") -> off;
-to_host_check(V) -> erlang:error({bad_host_check, V}).
+%% An unrecognised value cannot raise here: apply_one/1 only warns on a
+%% conversion error and would leave edl_api.host_check unset (default auto,
+%% check off on a non-loopback bind). Fail closed instead.
+to_host_check(V) ->
+    case string:lowercase(V) of
+        "auto" -> auto;
+        "loopback" -> loopback;
+        "off" -> off;
+        _ ->
+            logger:warning("edl: unknown EDL_API_HOST_CHECK value \"~s\"; using loopback", [V]),
+            loopback
+    end.
 
 to_bool("true") -> true;
 to_bool("1") -> true;
@@ -86,7 +94,8 @@ to_ip(V) ->
     Addr.
 
 to_bin_list(V) ->
-    [unicode:characters_to_binary(P) || P <- string:split(V, ",", all), P =/= ""].
+    [unicode:characters_to_binary(string:trim(P)) || P <- string:split(V, ",", all),
+                                                      string:trim(P) =/= ""].
 
 %% Bootstrap routers as host:port pairs, comma-separated (IPv4 literals or
 %% hostnames; IPv6 literals are not supported). Entries are trimmed; a bad

@@ -6,8 +6,29 @@
 host_check_parsing_test() ->
     ?assertEqual(auto, edl_config:to_host_check("auto")),
     ?assertEqual(loopback, edl_config:to_host_check("loopback")),
+    ?assertEqual(loopback, edl_config:to_host_check("Loopback")),
     ?assertEqual(off, edl_config:to_host_check("off")),
-    ?assertError({bad_host_check, _}, edl_config:to_host_check("on")),
+    %% an unknown value fails closed rather than leaving the default (auto)
+    ?assertEqual(loopback, edl_config:to_host_check("on")),
+    ok.
+
+%% Through apply/0: the environment reaches edl_api.allowed_hosts trimmed
+%% (entries are compared against the Host header verbatim) and an invalid
+%% EDL_API_HOST_CHECK still ends up enforced.
+host_env_apply_test() ->
+    os:putenv("EDL_API_ALLOWED_HOSTS", "proxy.example, other.example ,"),
+    os:putenv("EDL_API_HOST_CHECK", "on"),
+    try
+        ok = edl_config:apply(),
+        ?assertEqual({ok, [<<"proxy.example">>, <<"other.example">>]},
+                     application:get_env(edl_api, allowed_hosts)),
+        ?assertEqual({ok, loopback}, application:get_env(edl_api, host_check))
+    after
+        os:unsetenv("EDL_API_ALLOWED_HOSTS"),
+        os:unsetenv("EDL_API_HOST_CHECK"),
+        application:unset_env(edl_api, allowed_hosts),
+        application:unset_env(edl_api, host_check)
+    end,
     ok.
 
 bootstrap_parsing_test() ->
