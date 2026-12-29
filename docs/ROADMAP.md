@@ -719,6 +719,8 @@ Working design and delivery order: [BT_EXTRAS.md](BT_EXTRAS.md).
 
 ## M10 — Optional transports and extras (💤)
 
+Working design and delivery order: [M10.md](M10.md).
+
 - **uTP (BEP-29):** transport behaviour for peer connections
   (`tcp | utp`); LEDBAT congestion control, framing/ack/timeout state
   machine; outbound attempts then TCP fallback.
