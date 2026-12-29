@@ -124,10 +124,12 @@ host_allowed(Req) ->
     end.
 
 host_check_enforced() ->
+    %% an unrecognised value fails closed: a typo must not switch the
+    %% protection off on a non-loopback bind
     case application:get_env(edl_api, host_check, auto) of
-        loopback -> true;
+        auto -> loopback_listener();
         off -> false;
-        _ -> loopback_listener()
+        _ -> true
     end.
 
 loopback_listener() ->

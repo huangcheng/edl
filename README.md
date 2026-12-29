@@ -187,7 +187,8 @@ Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
 `EDL_REMEMBER_LAST_DIR`, `EDL_STATE_DIR`, `EDL_HTTP_CONNECTIONS`, `EDL_HTTPS_CA_FILE`,
 `EDL_DHT_ENABLED`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
 `EDL_DHT_BOOTSTRAP` (comma-separated `host:port`),
-`EDL_API_IP`, `EDL_API_PORT`, `EDL_API_HOST_CHECK`, `EDL_API_TOKEN`,
+`EDL_API_IP`, `EDL_API_PORT`, `EDL_API_HOST_CHECK`,
+`EDL_API_ALLOWED_HOSTS` (comma-separated), `EDL_API_TOKEN`,
 `EDL_API_CORS_ORIGINS`, `EDL_API_MAX_BODY`, `EDL_LOG_DIR`, `EDL_LOG_LEVEL`.
 See [docs/operations.md](docs/operations.md) for service installation and
 remote-console usage.

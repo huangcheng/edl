@@ -570,7 +570,13 @@ host_check_setting(Port) ->
         application:set_env(edl_api, host_check, loopback),
         ?assertMatch(<<"HTTP/1.1 403">>, Raw(<<"rebind.example">>)),
         %% a loopback Host reaches the handler (the empty body is a 400)
-        ?assertMatch(<<"HTTP/1.1 400">>, Raw(<<"127.0.0.1">>))
+        ?assertMatch(<<"HTTP/1.1 400">>, Raw(<<"127.0.0.1">>)),
+        %% an unknown value fails closed, like loopback
+        application:set_env(edl_api, host_check, on),
+        ?assertMatch(<<"HTTP/1.1 403">>, Raw(<<"rebind.example">>)),
+        %% off switches the check off
+        application:set_env(edl_api, host_check, off),
+        ?assertMatch(<<"HTTP/1.1 400">>, Raw(<<"rebind.example">>))
     after
         application:unset_env(edl_api, host_check),
         application:unset_env(edl_api, ip)

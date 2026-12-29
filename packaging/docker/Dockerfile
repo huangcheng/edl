@@ -26,7 +26,9 @@ COPY packaging/docker/live-test.escript /opt/edl-live/live-test.escript
 # and set EDL_API_TOKEN for anything beyond that. EDL_API_HOST_CHECK=loopback
 # keeps the DNS-rebinding Host check in force on the 0.0.0.0 bind (it would
 # otherwise follow the bind address and switch off): a browser page whose
-# Host is not a loopback name (or in EDL_API_ALLOWED_HOSTS) is refused.
+# Host is not a loopback name (or listed in EDL_API_ALLOWED_HOSTS, the env
+# form of edl_api.allowed_hosts) is refused. Override EDL_API_HOST_CHECK=
+# auto or off to restore the old behaviour.
 # The DHT node is off: a container here is a daemon, not a peer.
 ENV EDL_DOWNLOAD_DIR=/var/lib/edl/downloads \
     EDL_LOG_DIR=/var/lib/edl/log \

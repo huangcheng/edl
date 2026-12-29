@@ -3,7 +3,7 @@
 %% application env key, so sys.config remains the source of defaults.
 -module(edl_config).
 
--export([apply/0, configure_logging/0, to_bootstrap/1]).
+-export([apply/0, configure_logging/0, to_bootstrap/1, to_host_check/1]).
 
 apply() ->
     lists:foreach(fun apply_one/1, [
@@ -24,6 +24,7 @@ apply() ->
         {edl_dht, bootstrap, "EDL_DHT_BOOTSTRAP", fun to_bootstrap/1},
         {edl_api, ip, "EDL_API_IP", fun to_ip/1},
         {edl_api, host_check, "EDL_API_HOST_CHECK", fun to_host_check/1},
+        {edl_api, allowed_hosts, "EDL_API_ALLOWED_HOSTS", fun to_bin_list/1},
         {edl_api, port, "EDL_API_PORT", fun to_int/1},
         {edl_api, auth_token, "EDL_API_TOKEN", fun to_bin/1},
         {edl_api, cors_origins, "EDL_API_CORS_ORIGINS", fun to_bin_list/1},
