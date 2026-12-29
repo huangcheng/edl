@@ -226,7 +226,12 @@ the DHT (BEP-5, when `edl_dht.enabled`) and the `peers` option.
 canonical URL (scheme/host lower-cased, default port and fragment dropped)
 for HTTP/HTTPS/FTP, so spellings of one resource share one download. URL
 downloads stream to disk chunk by chunk, honour the download rate limit,
-and re-probe on resume (a changed size/ETag restarts from zero).
+follow redirects (up to httpc's limit of four; a loop is an error), take
+chunked bodies of unknown length in one stream, and re-probe on resume (a
+changed size/ETag restarts from zero). The file name comes from the
+`filename` option, else the response's `Content-Disposition` (`filename*`
+over `filename`), else the URL's last path component; it is always reduced
+to a plain path component, and a resumed download keeps its path.
 
 Events (SSE) — why SSE instead of WebSocket or WebRTC: the push traffic is
 strictly server→client; commands are plain REST request/response, so a

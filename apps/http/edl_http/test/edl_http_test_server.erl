@@ -76,13 +76,13 @@ loop(LSock, Acceptor, State) ->
 serve(Sock, #{opts := Opts} = State) ->
     ok = inet:setopts(Sock, [{packet, http_bin}]),
     case gen_tcp:recv(Sock, 0, 5000) of
-        {ok, {http_request, Method, _Uri, _V}} ->
+        {ok, {http_request, Method, {abs_path, Path}, _V}} ->
             Headers = headers(Sock, []),
             case maps:get(hold, Opts, false) of
                 true ->
                     hold(Sock);
                 false ->
-                    reply(Sock, Method, Headers, State),
+                    reply(Sock, Method, Headers, State#{path => Path}),
                     gen_tcp:close(Sock)
             end;
         _ ->
@@ -96,10 +96,36 @@ headers(Sock, Acc) ->
         _ -> Acc
     end.
 
-reply(Sock, 'HEAD', _Headers, State) ->
+%% `redirect => {Status, Location}` answers every request with that
+%% redirect (a loop unless the client refuses), `redirect_from => Path`
+%% limits it to that path; `disposition => iolist()`
+%% adds a Content-Disposition header; `chunked => chunk size` frames the
+%% body with Transfer-Encoding instead of Content-Length.
+reply(Sock, _Method, _Headers, State) ->
+    #{opts := Opts} = State,
+    From = case maps:get(redirect_from, Opts, undefined) of
+               undefined -> maps:get(path, State, undefined);
+               F -> unicode:characters_to_binary(F)
+           end,
+    Redirectable = From =:= maps:get(path, State, undefined),
+    case maps:get(redirect, Opts, undefined) of
+        {Status, Location} when Redirectable ->
+            gen_tcp:send(Sock, ["HTTP/1.1 ", integer_to_list(Status), " X\r\nLocation: ", Location,
+                                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]),
+            hit(State, {redirect, Status});
+        _ ->
+            case maps:get(chunked, Opts, undefined) of
+                Chunk when is_integer(Chunk), Chunk > 0, _Method =:= 'GET' ->
+                    send_chunked(Sock, State, Chunk);
+                _ ->
+                    reply_1(Sock, _Method, _Headers, State)
+            end
+    end.
+
+reply_1(Sock, 'HEAD', _Headers, State) ->
     Data = maps:get(data, State),
     gen_tcp:send(Sock, head_headers(State, byte_size(Data)));
-reply(Sock, 'GET', Headers, State) ->
+reply_1(Sock, 'GET', Headers, State) ->
     #{data := Data, opts := Opts} = State,
     Total = byte_size(Data),
     case maps:get(status, Opts, undefined) of
@@ -141,6 +167,10 @@ reply(Sock, 'GET', Headers, State) ->
     end.
 
 head_headers(State, Total) ->
+    Extra = case maps:get(disposition, maps:get(opts, State), undefined) of
+                undefined -> [];
+                Disp -> ["Content-Disposition: ", Disp, "\r\n"]
+            end,
     AcceptRanges = case maps:get(ranges, maps:get(opts, State), true) of
                        true -> "bytes";
                        false -> "none"
@@ -149,9 +179,22 @@ head_headers(State, Total) ->
                  undefined -> "200 OK";
                  S -> integer_to_list(S) ++ " X"
              end,
-    ["HTTP/1.1 ", Status, "\r\nContent-Length: ", integer_to_list(Total),
-     "\r\nETag: ", quote(maps:get(etag, State)),
+    ["HTTP/1.1 ", Status, "\r\nContent-Length: ", integer_to_list(Total), "\r\n",
+     Extra,
+     "ETag: ", quote(maps:get(etag, State)),
      "\r\nAccept-Ranges: ", AcceptRanges, "\r\nConnection: close\r\n\r\n"].
+
+%% No Content-Length: the size is only known once the body ends, so the
+%% download runs in single-stream mode and httpc decodes the framing.
+send_chunked(Sock, State, Chunk) ->
+    #{data := Data, etag := ETag} = State,
+    gen_tcp:send(Sock, ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: ", quote(ETag),
+                        "\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n"]),
+    lists:foreach(fun(Part) ->
+                          gen_tcp:send(Sock, [integer_to_list(byte_size(Part), 16), "\r\n", Part, "\r\n"])
+                  end, chunks(Data, Chunk)),
+    gen_tcp:send(Sock, "0\r\n\r\n"),
+    hit(State, plain).
 
 quote(E) -> [$", E, $"].
 

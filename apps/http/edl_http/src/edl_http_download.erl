@@ -37,7 +37,11 @@
     connections = ?CONNECTIONS :: pos_integer(),
     limits = #{down => 0} :: #{down => non_neg_integer()},
     down_limiter = unlimited :: term(),
-    last_status = undefined :: atom() | undefined
+    last_status = undefined :: atom() | undefined,
+    %% the `filename` option fixes the target name: no header may change it;
+    %% a resumed download keeps the path its state file names
+    name_fixed = false :: boolean(),
+    fresh = true :: boolean()
 }).
 
 start_link(#{id := _Id, url := _Url, dir := _Dir, config := _Config, opts := _Opts} = Spec) ->
@@ -53,6 +57,7 @@ init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
             Down = maps:get(max_download_rate, Config, 0),
             S0 = #state{id = Id, url = Url, dir = Dir, file = File,
                         state_file = StateFile,
+                        name_fixed = maps:is_key(filename, Opts),
                         connections = maps:get(connections, Opts,
                                                 maps:get(http_connections, Config, ?CONNECTIONS)),
                         limits = #{down => Down},
@@ -234,7 +239,8 @@ demonitor_ref(undefined) -> ok;
 demonitor_ref(Ref) -> erlang:demonitor(Ref, [flush]), ok.
 
 handle_probe_result({ok, Headers, Ranges}, #state{size = Size0, validator = Validator0,
-                                                   done = Done0, downloaded = D0} = S) ->
+                                                   done = Done0, downloaded = D0} = S0) ->
+    S = apply_disposition(Headers, S0),
     Size = case content_range_total(Headers) of
         undefined -> header_int(<<"content-length">>, Headers, Size0);
         Total -> Total
@@ -535,7 +541,7 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
                 case Same of
                     true ->
                         Done = maps:from_list([{I, true} || I <- DoneList]),
-                        S#state{size = Size, validator = Validator,
+                        S#state{size = Size, validator = Validator, fresh = false,
                                 done = Done, downloaded = Downloaded};
                     false ->
                         S
@@ -706,6 +712,70 @@ download_name(Url, Opts) ->
             end;
         _ ->
             {ok, filename_from_url(Url)}
+    end.
+
+%% The name of a fresh download may come from the response: Content-
+%% Disposition (RFC 6266), where filename* (RFC 5987) wins over filename.
+%% It ranks after the `filename` option and before the URL basename; a
+%% resumed download keeps the path its state file names.
+apply_disposition(_Headers, #state{name_fixed = true} = S) ->
+    S;
+apply_disposition(Headers, #state{fresh = true, dir = Dir} = S) ->
+    case disposition_name(Headers) of
+        undefined ->
+            S;
+        Name ->
+            case edl_path:safe_name(Name) of
+                {ok, Name} -> S#state{file = filename:join(Dir, Name)};
+                {error, invalid_name} ->
+                    logger:info("edl[~s] ignoring unusable Content-Disposition filename", [S#state.id]),
+                    S
+            end
+    end;
+apply_disposition(_Headers, S) ->
+    S.
+
+disposition_name(Headers) ->
+    case header_bin(<<"content-disposition">>, Headers, undefined) of
+        undefined ->
+            undefined;
+        Value ->
+            disposition_filename(Value)
+    end.
+
+disposition_filename(Value) ->
+    Parts = [string:trim(P) || P <- binary:split(Value, <<";">>, [global])],
+    Keyed = [ {string:lowercase(K), V} || P <- Parts, [K, V] <- [binary:split(P, <<"=">>)] ],
+    case {[V || {<<"filename*">>, V} <- Keyed], [V || {<<"filename">>, V} <- Keyed]} of
+        {[Extended | _], _} -> ext_value(Extended);
+        {[], [Plain | _]} -> quoted(Plain);
+        _ -> undefined
+    end.
+
+%% UTF-8''percent-encoded; other charsets are not decoded and so not used
+ext_value(Extended) ->
+    case binary:split(Extended, <<"'">>, [global]) of
+        [Charset, _Lang, Encoded] when Charset =:= <<"UTF-8">>; Charset =:= <<"utf-8">> ->
+            %% percent_decode returns a utf8-annotated binary: a plain one
+            %% compares equal to what the caller wrote
+            try unicode:characters_to_binary(uri_string:percent_decode(Encoded))
+            catch _:_ -> undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+%% "a name.bin" (the quotes are not part of it) or a bare token
+quoted(Value) ->
+    V = string:trim(Value),
+    case binary:match(V, <<"\"">>) of
+        nomatch ->
+            case V of <<>> -> undefined; _ -> V end;
+        _ ->
+            case binary:split(V, <<"\"">>, [global]) of
+                [<<>>, Q | _] when Q =/= <<>> -> Q;
+                _ -> undefined
+            end
     end.
 
 filename_from_url(Url) ->

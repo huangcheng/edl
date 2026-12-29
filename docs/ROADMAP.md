@@ -360,7 +360,9 @@ M8 lands).
 - `edl_http_client`: minimal HTTP/1.1 over `gen_tcp`/`ssl` — request
   builder, status/header parser; handles `Content-Length`,
   `Content-Range`, `Accept-Ranges`, `ETag`, `Last-Modified`, `Location`
-  (redirects ≤ 5, relative resolution), `Content-Disposition` filename,
+  (redirects ≤ 5, relative resolution; the implementation follows httpc's
+  built-in limit of 4 — a deliberate deviation, see the acceptance list),
+  `Content-Disposition` filename,
   chunked transfer-encoding, TLS `verify_peer` + system CAs + SNI +
   hostname check (same policy as the announcer).
 - `edl_http_download` coordinator: probe with `HEAD` (fall back to a
@@ -412,8 +414,16 @@ M8 lands).
       to disk before completion), resume after a failed probe, stale
       validator restarts cleanly, pause during a pending probe, 404
       status, rate limit (`apps/http/edl_http/test`).
-- [ ] Remaining: chunked transfer-coding, redirects, `Content-Disposition`,
-      kill-and-resume per mode.
+- [x] Chunked transfer-coding (single stream, size unknown until the end),
+      redirects (a relative `Location` is followed to its target; a loop is
+      `{probe, {http_status, 302}}` after httpc's limit of 4, where this
+      spec said 5: the client's built-in redirect handling is kept rather
+      than reimplemented for one more hop), and `Content-Disposition`
+      naming (`filename*` over `filename`, after the `filename` option and
+      before the URL basename; unusable names fall back to the URL)
+      (`edl_http_download_tests`: `disposition_names/1`, `redirects/1`,
+      `chunked_body/1`).
+- [ ] Remaining: kill-and-resume per mode.
 - [ ] HTTPS test with a local CA: `verify_peer` on, untrusted cert rejected.
 - [x] In-test minimal FTP server (login, TYPE I, SIZE, EPSV/PASV, REST,
       RETR): download with size/progress, PASV fallback, truncated transfer

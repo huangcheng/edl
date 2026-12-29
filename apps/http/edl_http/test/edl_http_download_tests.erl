@@ -38,7 +38,13 @@ http_test_() ->
           {"the target name is a plain path component",
            {timeout, 30, fun() -> filename_rules(Dir) end}},
           {"a report from a worker we never started moves nothing",
-           {timeout, 60, fun() -> stale_worker_reports(Dir) end}}]
+           {timeout, 60, fun() -> stale_worker_reports(Dir) end}},
+          {"Content-Disposition names a fresh download, option first, filename* over filename",
+           {timeout, 60, fun() -> disposition_names(Dir) end}},
+          {"a redirect is followed to its target, a loop is an error",
+           {timeout, 60, fun() -> redirects(Dir) end}},
+          {"a chunked body of unknown size arrives in one stream",
+           {timeout, 60, fun() -> chunked_body(Dir) end}}]
      end}.
 
 -define(CONFIG(Dir), #{state_dir => filename:join(Dir, <<"state">>),
@@ -87,6 +93,106 @@ stale_worker_reports(Dir) ->
             ?assertEqual(2 * ?MIB, maps:get(downloaded, Final)),
             ?assertEqual(2, maps:get(done, Final)),
             ?assertEqual({ok, Data}, file:read_file(File)),
+            ok
+        after
+            gen_server:stop(P)
+        end
+    after
+        edl_http_test_server:stop(Server)
+    end.
+
+%% The target name ranks: `filename` option > Content-Disposition
+%% (filename* over filename) > URL basename. An unusable header name is
+%% ignored, and a resumed download keeps its path.
+disposition_names(Dir) ->
+    Data = crypto:strong_rand_bytes(1024 * 1024),
+    Run = fun(N, Opts, DownloadOpts, Expected) ->
+                 Sub = filename:join([Dir, <<"disposition">>, integer_to_binary(N)]),
+                 ok = filelib:ensure_dir(filename:join(Sub, <<"x">>)),
+                 Server = edl_http_test_server:start(Data, <<"v1">>, Opts),
+                 try
+                     Url = edl_http_test_server:url(Server, <<"/from/url.bin">>),
+                     {P, _} = start_download(Sub, Url, DownloadOpts),
+                     try
+                         _ = wait_state(P, completed, 300),
+                         ?assertEqual(Expected, maps:get(name, gen_server:call(P, status))),
+                         %% the only thing in the directory besides the state
+                         %% directory is the data file
+                         ?assertEqual([filename:join(Sub, Expected)],
+                                      [unicode:characters_to_binary(F)
+                                       || F <- filelib:wildcard(binary_to_list(filename:join(Sub, "*"))),
+                                          filename:basename(F) =/= "state"]),
+                         {ok, Data} = file:read_file(filename:join(Sub, Expected)),
+                         ok
+                     after
+                         gen_server:stop(P)
+                     end
+                 after
+                     edl_http_test_server:stop(Server)
+                 end
+         end,
+    Run(1, #{disposition => "attachment; filename=\"real name.bin\""}, #{}, <<"real name.bin">>),
+    Run(2, #{disposition => "attachment; filename=\"plain.bin\"; filename*=UTF-8''na%C3%AFve%20file.bin"},
+        #{}, <<"na", 16#C3:8, 16#AF:8, "ve file.bin">>),   % U+00EF, percent-encoded in the header
+    Run(3, #{disposition => "attachment; filename=header.bin"}, #{filename => <<"chosen.bin">>}, <<"chosen.bin">>),
+    %% separators make the name unusable: the URL basename stands
+    Run(4, #{disposition => "attachment; filename=\"../evil.bin\""}, #{}, <<"url.bin">>),
+    %% a name that would escape the directory through a quoted path
+    Run(5, #{disposition => "attachment; filename=\"..\\\\evil.bin\""}, #{}, <<"url.bin">>),
+    ok.
+
+%% Redirects are followed with relative locations (httpc resolves them and
+%% stops after four); a loop is reported, not spun on.
+redirects(Dir) ->
+    Data = crypto:strong_rand_bytes(1024 * 1024),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{redirect => {302, "/final.bin"}, redirect_from => "/old.bin"}),
+    try
+        Url = edl_http_test_server:url(Server, <<"/old.bin">>),
+        {P, _} = start_download(Dir, Url, #{}),
+        try
+            _ = wait_state(P, completed, 300),
+            %% the name still comes from the original URL
+            {ok, Data} = file:read_file(filename:join(Dir, <<"old.bin">>)),
+            Hits = edl_http_test_server:hits(Server),
+            ?assert(lists:member({redirect, 302}, Hits)),
+            ?assert(lists:any(fun(H) -> H =:= plain orelse (is_tuple(H) andalso element(1, H) =:= range) end, Hits))
+        after
+            gen_server:stop(P)
+        end
+    after
+        edl_http_test_server:stop(Server)
+    end,
+    %% every request redirects: the client gives up and the download fails
+    Loop = edl_http_test_server:start(Data, <<"v1">>, #{redirect => {302, "/again.bin"}}),
+    try
+        Url2 = edl_http_test_server:url(Loop, <<"/again.bin">>),
+        {P2, _} = start_download(Dir, Url2, #{}),
+        try
+            Status = wait_state(P2, error, 300),
+            ?assertMatch(#{error := {probe, _}}, Status),
+            %% the HEAD is answered as-is and the GET chain stops after httpc's limit
+            ?assert(length([1 || {redirect, 302} <- edl_http_test_server:hits(Loop)]) =< 12)
+        after
+            gen_server:stop(P2)
+        end
+    after
+        edl_http_test_server:stop(Loop)
+    end,
+    ok.
+
+%% Transfer-Encoding: chunked carries no length: the download is fetched
+%% in one stream and completes with the right size.
+chunked_body(Dir) ->
+    Data = crypto:strong_rand_bytes(1024 * 1024),
+    Server = edl_http_test_server:start(Data, <<"v1">>, #{chunked => 100 * 1024}),
+    try
+        Url = edl_http_test_server:url(Server, <<"/chunked.bin">>),
+        {P, _} = start_download(Dir, Url, #{}),
+        try
+            Final = wait_state(P, completed, 300),
+            ?assertEqual(byte_size(Data), maps:get(downloaded, Final)),
+            ?assertEqual([plain], edl_http_test_server:hits(Server)),
+            {ok, Data} = file:read_file(filename:join(Dir, <<"chunked.bin">>)),
             ok
         after
             gen_server:stop(P)
