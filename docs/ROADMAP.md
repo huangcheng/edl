@@ -660,6 +660,8 @@ obfuscation, NAT traversal (M10).
 
 ## M9 — BitTorrent extras: BEP-6 + BEP-52 (⬜)
 
+Working design and delivery order: [BT_EXTRAS.md](BT_EXTRAS.md).
+
 ### 9.1 Fast extension (BEP-6)
 
 - Negotiation: `reserved[7] & 0x04`; use fast messages only when both
