@@ -309,15 +309,35 @@ pex_download(Dir) ->
     InfoHash = maps:get(info_hash, MI),
     {ok, Named} = edl_bt_test_peer:start(InfoHash, Data, PieceLength, #{}),
     try
-        %% A names B and serves nothing: everything must come from B
+        %% A names B and serves nothing: everything must come from B. A
+        %% also captures what edl tells it: the ut_pex advertisement and
+        %% edl's own PEX message, which names B at its listen port as a seed.
         {ok, Namer} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
-                                             #{pex => [edl_bt_test_peer:addr(Named)], pex_idle => true}),
+                                             #{pex => [edl_bt_test_peer:addr(Named)], pex_idle => true,
+                                               capture => self()}),
         try
             {ok, Id} = edl_engine:add(TorrentBin, #{dir => Dir, announce => false,
                                                    seed_peers => [edl_bt_test_peer:addr(Namer)]}),
             ok = wait_for_state(Id, seeding, 600),
             ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
             {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
+            receive
+                {edl_handshake, Hs} ->
+                    {ok, #{m := M}} = edl_bt_ext:decode_handshake(Hs),
+                    ?assertEqual(2, maps:get(<<"ut_pex">>, M))
+            after 5000 ->
+                ?assert(false)
+            end,
+            %% our PEX round runs with the first sweep (15 s)
+            receive
+                {edl_pex, Payload} ->
+                    {ok, #{added := Added, flags := Flags, dropped := Dropped}} = edl_bt_ext:decode_pex(Payload),
+                    ?assertEqual(compact(edl_bt_test_peer:addr(Named)), Added),
+                    ?assertEqual(<<16#02>>, Flags),
+                    ?assertEqual(<<>>, Dropped)
+            after 20000 ->
+                ?assert(false)
+            end,
             ok = edl_engine:remove(Id)
         after
             edl_bt_test_peer:stop(Namer)
@@ -473,7 +493,9 @@ private_download(Dir, Node) ->
             {ok, Namer} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
                                                  #{pex => [edl_bt_test_peer:addr(Named)], pex_idle => true}),
             try
-                {ok, Id} = edl_engine:add(TorrentBin, #{dir => Dir, announce => false,
+                %% announces stay on, so that only the private flag can
+                %% keep the DHT and PEX off (the tracker URL is dead)
+                {ok, Id} = edl_engine:add(TorrentBin, #{dir => Dir, announce => true,
                                                        seed_peers => [edl_bt_test_peer:addr(Namer)]}),
                 timer:sleep(1500),
                 Status = edl_engine:status(Id),
@@ -498,6 +520,9 @@ private_download(Dir, Node) ->
 torrent_pid() ->
     [Pid] = [P || {_, P, _, _} <- supervisor:which_children(whereis(edl_engine_torrent_sup)), is_pid(P)],
     Pid.
+
+compact({{A, B, C, D}, Port}) ->
+    <<A, B, C, D, Port:16>>.
 
 %% Trackerless magnet (M7): no tracker, no seed peer option. Three DHT
 %% nodes on loopback — the engine's own plus two more — carry the seeder's

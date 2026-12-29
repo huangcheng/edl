@@ -98,7 +98,9 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
                             Added = << <<A:8, B:8, C:8, D:8, Port:16>> || {{A, B, C, D}, Port} <- Peers >>,
                             ok = gen_tcp:send(Sock, edl_bt_wire:encode(
                                                      {extended, 2, edl_bt_ext:encode_pex(#{added => Added})})),
-                            case maps:get(pex_idle, Opts, false) of
+                            %% an idle namer reads nothing unless a test
+                            %% wants to see what edl sends it
+                            case maps:get(pex_idle, Opts, false) andalso not is_map_key(capture, Opts) of
                                 true -> idle(Sock);
                                 false -> serve_loop(Sock, Data, PieceLength, ServeOpts)
                             end
@@ -145,6 +147,12 @@ metadata_request(Sock, Piece, Raw, Opts) ->
             end
     end.
 
+capture(Opts, Msg) ->
+    case maps:get(capture, Opts, undefined) of
+        undefined -> ok;
+        Pid -> Pid ! Msg, ok
+    end.
+
 %% Same length, one byte flipped at the midpoint: a corrupted copy.
 junk(Bin) ->
     Mid = byte_size(Bin) div 2,
@@ -176,6 +184,14 @@ serve_loop(Sock, Data, PieceLength, Opts) ->
                         _ ->
                             serve_loop(Sock, Data, PieceLength, Opts)
                     end;
+                %% what edl tells a peer that advertised ut_pex (7): its
+                %% extension handshake and any PEX message, for the test
+                {ok, <<20:8, 0:8, Hs/binary>>} ->
+                    capture(Opts, {edl_handshake, Hs}),
+                    serve_loop(Sock, Data, PieceLength, Opts);
+                {ok, <<20:8, 7:8, Payload/binary>>} ->
+                    capture(Opts, {edl_pex, Payload}),
+                    serve_loop(Sock, Data, PieceLength, Opts);
                 {ok, _Other} ->
                     serve_loop(Sock, Data, PieceLength, Opts);
                 {error, _} ->

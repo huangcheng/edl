@@ -873,10 +873,14 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
         true ->
             S1 = case maps:find(Pid, Peers) of
                 {ok, Peer} ->
-                    S#state{peers = maps:put(Pid, Peer#{addr => Addr}, Peers)};
+                    %% an outbound peer keeps the listen address we dialled:
+                    %% Addr is its socket's ephemeral source port, useless to
+                    %% anyone we might name it to (PEX, DHT)
+                    S#state{peers = maps:put(Pid, Peer#{ready => true}, Peers)};
                 error ->
                     Ref = erlang:monitor(process, Pid),
-                    S#state{peers = maps:put(Pid, new_peer(Addr, Ref), Peers)}
+                    Incoming = (new_peer(Addr, Ref))#{ready => true, incoming => true},
+                    S#state{peers = maps:put(Pid, Incoming, Peers)}
             end,
             %% BEP-10: a peer that set the extension-protocol bit gets our
             %% extended handshake (our id table and, if known, metadata size)
@@ -926,7 +930,9 @@ our_extended_handshake(#state{pex = Pex} = S) ->
                #{info_raw := Raw} -> byte_size(Raw);
                _ -> 0
            end,
-    M = case Pex of
+    %% the private flag of a magnet is unknown until its metadata arrives;
+    %% advertising ut_pex leaks nothing, the exchange itself stays gated
+    M = case Pex orelse S#state.status =:= metadata of
             true -> #{<<"ut_metadata">> => ?UT_METADATA, <<"ut_pex">> => ?UT_PEX};
             false -> #{<<"ut_metadata">> => ?UT_METADATA}
         end,
@@ -1169,7 +1175,8 @@ dht_call(Fun) ->
 %% Our connected peers are swarm peers: a get_peers for this torrent names
 %% them before the peers announced to the node.
 dht_serving(#state{dht = true, info_hash = InfoHash, peers = Peers} = S) ->
-    _ = dht_call(fun() -> edl_bt_dht_node:serving(InfoHash, [Addr || #{addr := Addr} <- maps:values(Peers)]) end),
+    Addrs = [Addr || #{addr := Addr} = P <- maps:values(Peers), nameable(P)],
+    _ = dht_call(fun() -> edl_bt_dht_node:serving(InfoHash, Addrs) end),
     S;
 dht_serving(S) ->
     S.
@@ -1198,7 +1205,7 @@ maybe_pex(S, _Now) ->
 send_pex(Pid, #{ext := M} = Peer, Peers, #state{piece_count = Count}) when is_map_key(<<"ut_pex">>, M) ->
     Told = maps:get(pex_told, Peer, #{}),
     Others = [{maps:get(addr, P), maps:get(bitfield, P, undefined)}
-              || {Other, P} <- maps:to_list(Peers), Other =/= Pid, is_map_key(addr, P)],
+              || {Other, P} <- maps:to_list(Peers), Other =/= Pid, nameable(P)],
     Live = [Addr || {Addr, _} <- Others],
     Added = [{Addr, Bits} || {Addr, Bits} <- Others, not maps:is_key(Addr, Told)],
     Dropped = [Addr || Addr <- maps:keys(Told), not lists:member(Addr, Live)],
@@ -1219,12 +1226,19 @@ send_pex(Pid, #{ext := M} = Peer, Peers, #state{piece_count = Count}) when is_ma
 send_pex(_Pid, Peer, _Peers, _S) ->
     Peer.
 
+%% A peer may be named to others once its handshake completed, and only
+%% by a listen address we know: the one we dialled (an inbound peer's
+%% socket address is an ephemeral port).
+nameable(#{ready := true, addr := _} = P) -> not maps:get(incoming, P, false);
+nameable(_) -> false.
+
 %% 0x02: a peer holding every piece is a seed; the other bits describe
-%% features we do not track.
+%% features we do not track. The bitfield is an integer mask, bit I =
+%% piece I, so "every piece" is one comparison.
 pex_flags(undefined, _Count) ->
     0;
 pex_flags(Bits, Count) ->
-    case lists:all(fun(I) -> edl_bt_piece:get(Bits, I) end, lists:seq(0, Count - 1)) of
+    case Bits =:= (1 bsl Count) - 1 of
         true -> 16#02;
         false -> 0
     end.
