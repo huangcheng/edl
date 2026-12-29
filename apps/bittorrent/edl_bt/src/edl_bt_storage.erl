@@ -23,7 +23,7 @@
 %% multi-file torrent cannot exhaust the process fd limit.
 -module(edl_bt_storage).
 
--export([close/1, create_layout/1, new/2, read_block/4, read_block_zero_fill/4,
+-export([close/1, create_layout/1, new/2, read_block/4, read_block_cached/4, read_block_zero_fill/4,
          read_piece/2, write_piece/3]).
 
 -define(MAX_FDS, 64).
@@ -89,6 +89,24 @@ read_block(State, Index, Begin, Length) when Begin >= 0, Length > 0 ->
     end;
 read_block(_State, _Index, _Begin, _Length) ->
     {error, bad_block_range}.
+
+%% Read a block for serving from a long-lived reader: the calling process
+%% owns the descriptor cache and gets the state back to keep for its next
+%% read (the same bounded LRU as writes), so a seeding torrent does not
+%% open and close a descriptor per block.
+-spec read_block_cached(map(), non_neg_integer(), non_neg_integer(), pos_integer()) ->
+          {ok, binary(), map()} | {error, term(), map()}.
+read_block_cached(State, Index, Begin, Length) when Begin >= 0, Length > 0 ->
+    case piece_range(State, Index) of
+        {ok, Off, Size} when Begin + Length =< Size ->
+            read_slices_cached(State, slices_range(State, Off + Begin, Off + Begin + Length), error, []);
+        {ok, _Off, _Size} ->
+            {error, bad_block_range, State};
+        {error, Reason} ->
+            {error, Reason, State}
+    end;
+read_block_cached(State, _Index, _Begin, _Length) ->
+    {error, bad_block_range, State}.
 
 %% Read a block for resume hash-checking; missing files or regions read as
 %% zeros so a partially downloaded torrent just fails those pieces.
@@ -201,6 +219,39 @@ write_slices(State0, [{Idx, FileOff, DataOff, Len} | Rest], Data, Acc) ->
 
 read_slices(State, Slices, Missing) ->
     read_slices(State, Slices, Missing, []).
+
+read_slices_cached(State, [], _Missing, Acc) ->
+    {ok, iolist_to_binary(lists:reverse(Acc)), State};
+read_slices_cached(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) ->
+    case read_file_range_cached(State, Idx, FileOff, Len, Missing) of
+        {{ok, Bin}, State1} -> read_slices_cached(State1, Rest, Missing, [Bin | Acc]);
+        {{error, Reason}, State1} -> {error, Reason, State1}
+    end.
+
+read_file_range_cached(#{files := Entries, fds := Fds, fd_order := Order} = State, Idx, FileOff, Len, Missing) ->
+    Opened = case maps:find(Idx, Fds) of
+                 {ok, Fd} ->
+                     {ok, Fd, State#{fd_order := touch(Idx, Order)}};
+                 error ->
+                     {Idx, Path, _, _} = element(Idx + 1, Entries),
+                     case file:open(Path, [read, raw, binary]) of
+                         {ok, Fd} ->
+                             State1 = State#{fds := maps:put(Idx, Fd, Fds), fd_order := [Idx | Order]},
+                             {ok, Fd, evict(State1)};
+                         {error, OpenReason} ->
+                             {{error, OpenReason}, State}
+                     end
+             end,
+    case Opened of
+        {ok, ReadFd, State2} ->
+            case file:pread(ReadFd, FileOff, Len) of
+                {ok, Bin} -> {pad(Bin, Len, Missing), State2};
+                eof -> {missing(Len, Missing), State2};
+                {error, ReadReason} -> {missing(Len, Missing, ReadReason), State2}
+            end;
+        {{error, OpenError}, State2} ->
+            {missing(Len, Missing, OpenError), State2}
+    end.
 
 read_slices(_State, [], _Missing, Acc) ->
     {ok, iolist_to_binary(lists:reverse(Acc))};

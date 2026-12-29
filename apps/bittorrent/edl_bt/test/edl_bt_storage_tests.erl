@@ -95,6 +95,55 @@ missing_data_reads_zero_test() ->
         edl_bt_test_support:rm_rf(Dir)
     end.
 
+%% A long-lived reader keeps its descriptors: the first read caches one,
+%% the next reuses it, the state comes back with every result, errors
+%% included, and the LRU bound still applies across many files.
+cached_read_test() ->
+    Dir = edl_bt_test_support:mk_tmp_dir(),
+    try
+        Info = #{<<"name">> => <<"g.bin">>, <<"piece length">> => 1024,
+                 <<"pieces">> => crypto:hash(sha, binary:copy(<<7>>, 1024)),
+                 <<"length">> => 1024},
+        {ok, MI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Info})),
+        {ok, S} = edl_bt_storage:new(MI, Dir),
+        {ok, S1} = edl_bt_storage:write_piece(S, 0, binary:copy(<<7>>, 1024)),
+        View = S1#{owner => self(), fds => #{}, fd_order => []},
+        {ok, Block1, View1} = edl_bt_storage:read_block_cached(View, 0, 0, 16),
+        ?assertEqual(binary:copy(<<7>>, 16), Block1),
+        ?assertEqual(1, map_size(maps:get(fds, View1))),
+        {ok, Block2, View2} = edl_bt_storage:read_block_cached(View1, 0, 500, 16),
+        ?assertEqual(binary:copy(<<7>>, 16), Block2),
+        %% the same descriptor served both reads
+        ?assertEqual(maps:get(fds, View1), maps:get(fds, View2)),
+        ?assertMatch({error, bad_block_range, _}, edl_bt_storage:read_block_cached(View2, 0, 0, 4096)),
+        ?assertMatch({error, {bad_piece_index, 9}, _}, edl_bt_storage:read_block_cached(View2, 9, 0, 1)),
+        ok = edl_bt_storage:close(View2),
+        %% a missing file is an error that leaves the view usable
+        ok = file:delete(filename:join(Dir, <<"g.bin">>)),
+        {ok, Fresh} = edl_bt_storage:new(MI, Dir),
+        FreshView = Fresh#{owner => self(), fds => #{}, fd_order => []},
+        {error, enoent, View3} = edl_bt_storage:read_block_cached(FreshView, 0, 0, 16),
+        ?assertEqual(#{}, maps:get(fds, View3)),
+        %% 65 one-byte files: the cache stays bounded
+        Files = [#{<<"length">> => 1, <<"path">> => [<<"f">>, integer_to_binary(N)]} || N <- lists:seq(1, 65)],
+        Many = #{<<"name">> => <<"many">>, <<"piece length">> => 128, <<"files">> => Files,
+                 <<"pieces">> => crypto:hash(sha, binary:copy(<<7>>, 65))},
+        {ok, MMI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(#{<<"info">> => Many})),
+        {ok, MS} = edl_bt_storage:new(MMI, Dir),
+        {ok, MS1} = edl_bt_storage:write_piece(MS, 0, binary:copy(<<7>>, 65)),
+        MView = MS1#{owner => self(), fds => #{}, fd_order => []},
+        {_, Final} = lists:foldl(fun(Off, {ok, V}) ->
+                                         {ok, <<7>>, V2} = edl_bt_storage:read_block_cached(V, 0, Off, 1),
+                                         {ok, V2}
+                                 end, {ok, MView}, lists:seq(0, 64)),
+        ?assertEqual(64, map_size(maps:get(fds, Final))),
+        ?assertEqual(64, length(maps:get(fd_order, Final))),
+        ok = edl_bt_storage:close(Final),
+        ok
+    after
+        edl_bt_test_support:rm_rf(Dir)
+    end.
+
 invalid_name_rejected_test() ->
     Dir = edl_bt_test_support:mk_tmp_dir(),
     try

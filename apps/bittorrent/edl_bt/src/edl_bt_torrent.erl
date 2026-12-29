@@ -26,6 +26,7 @@
 -define(MAX_ACTIVE, 6).         %% max pieces being assembled at once
 -define(MAX_SERVE_BLOCK, 16384).
 -define(MAX_SERVE_INFLIGHT, 64).
+-define(READERS, 4).                        %% long-lived block readers, each with its own fd cache
 -define(PEER_TRIED_TTL, 300000).
 -define(DHT_INTERVAL, 15 * 60 * 1000).   %% BEP-5: announce about every 15 minutes
 -define(UT_PEX, 2).                       %% our extension id for ut_pex (BEP-11)
@@ -81,6 +82,9 @@
     left :: non_neg_integer(),
     %% Index => {ReceivedBlocks (Begin => Data), Requested (Begin => [{Pid, Time}])}
     active = #{} :: #{non_neg_integer() => {map(), map()}},
+    %% blocks still missing over all unfinished pieces, recomputed only
+    %% after have/active/writing change (the endgame test runs per pick round)
+    blocks_left = undefined :: integer() | undefined,
     %% pieces whose assembled data is being verified + written by a worker
     writing = #{} :: #{non_neg_integer() => {reference(), pid()}},
     %% Index => #{Begin => Pid} for the blocks of a piece being assembled
@@ -111,7 +115,10 @@
     optimistic_pid :: pid() | undefined,
     last_optimistic = 0 :: integer(),
     serve_inflight = 0 :: non_neg_integer(),
-    serve_refs = #{} :: #{reference() => pid()}
+    %% block readers: pid => {monitor, requests in flight}; the next one to
+    %% ask is the head of reader_next
+    readers = #{} :: #{pid() => {reference(), non_neg_integer()}},
+    reader_next = [] :: [pid()]
 }).
 
 %% Spec: #{id, metainfo => map() | undefined (magnet-only, see below),
@@ -211,8 +218,11 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
             %% Creating thousands of files and hashing existing data is disk
             %% work: it runs in a monitored worker so neither this process
             %% nor the session blocked in supervisor:start_child waits on it.
+            Readers = start_readers(Storage),
             State = State1#state{
                 storage = Storage,
+                readers = Readers,
+                reader_next = maps:keys(Readers),
                 status = checking,
                 checking = true,
                 down_limiter = edl_rate_limit:new(maps:get(max_download_rate, State1#state.config, 0) * 1024),
@@ -727,15 +737,18 @@ handle_info(choke_tick, #state{status = paused} = S) ->
 handle_info(choke_tick, S) ->
     S1 = publish_status(run_choke_algorithm(S)),
     {noreply, S1#state{choke_timer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)}};
-handle_info({serve_result, Worker, Pid, Index, Begin, Length, Result},
-            #state{serve_refs = Refs, serve_inflight = Inflight} = S) ->
-    {MonitorRef, Refs2, Decrement} =
-        case maps:take(Worker, Refs) of
-            {R, Rest} -> {R, Rest, true};
-            error -> {undefined, Refs, false}
+handle_info({serve_result, Reader, Pid, Index, Begin, Length, Result},
+            #state{readers = Readers, serve_inflight = Inflight} = S) ->
+    {Readers2, Decrement} =
+        case maps:find(Reader, Readers) of
+            {ok, {MonitorRef, N}} ->
+                %% the monitor stays for the reader's lifetime: a crash
+                %% must still be noticed after it has served many blocks
+                {Readers#{Reader := {MonitorRef, erlang:max(0, N - 1)}}, true};
+            error ->
+                {Readers, false}
         end,
-    _ = demonitor_ref(MonitorRef),
-    S1 = S#state{serve_refs = Refs2,
+    S1 = S#state{readers = Readers2,
                  serve_inflight = case Decrement of
                      true -> erlang:max(0, Inflight - 1);
                      false -> Inflight
@@ -793,7 +806,7 @@ handle_info({'DOWN', Ref, process, Worker, Reason}, #state{writing = Writing} = 
         [Index] ->
             logger:warning("edl[~s] piece ~p writer crashed (~0p); will re-request",
                            [S#state.id, Index, Reason]),
-            {noreply, S#state{writing = maps:remove(Index, Writing),
+            {noreply, S#state{writing = maps:remove(Index, Writing), blocks_left = undefined,
                               contributors = maps:remove(Index, S#state.contributors)}};
         [] ->
             handle_serve_down(Worker, S)
@@ -818,21 +831,68 @@ handle_info(sweep, S) ->
 handle_info(_Other, S) ->
     {noreply, S}.
 
-handle_serve_down(Worker, #state{serve_refs = Refs} = S) ->
-    case maps:take(Worker, Refs) of
-        {MonitorRef, Refs2} ->
+handle_serve_down(Reader, #state{readers = Readers, serve_inflight = Inflight} = S) ->
+    case maps:take(Reader, Readers) of
+        {{MonitorRef, Lost}, Readers1} ->
             _ = demonitor_ref(MonitorRef),
-            {noreply, S#state{serve_refs = Refs2,
-                              serve_inflight = erlang:max(0, S#state.serve_inflight - 1)}};
+            %% the peers whose blocks were lost re-request after their
+            %% timeout; the pool gets a fresh reader with an empty cache
+            {NewPid, NewEntry} = start_reader(S#state.storage),
+            {noreply, S#state{readers = Readers1#{NewPid => NewEntry},
+                              reader_next = lists:delete(Reader, S#state.reader_next) ++ [NewPid],
+                              serve_inflight = erlang:max(0, Inflight - Lost)}};
         error ->
-            {noreply, drop_peer(Worker, S)}
+            {noreply, drop_peer(Reader, S)}
+    end.
+
+%% The next reader in turn, with its in-flight count raised.
+next_reader(#state{readers = Readers, reader_next = Order} = S) ->
+    Queue = case [P || P <- Order, maps:is_key(P, Readers)] of
+                [] -> maps:keys(Readers);
+                Live -> Live
+            end,
+    case Queue of
+        [] ->
+            none;
+        [Reader | Rest] ->
+            {Ref, N} = maps:get(Reader, Readers),
+            {ok, Reader, S#state{readers = Readers#{Reader := {Ref, N + 1}}, reader_next = Rest ++ [Reader]}}
+    end.
+
+%% Readers are monitored, not linked: a crashing reader must not take the
+%% torrent down, and the torrent's shutdown stops them explicitly (they
+%% also watch their parent, so a crashed torrent leaves none behind).
+start_readers(Storage) ->
+    maps:from_list([start_reader(Storage) || _ <- lists:seq(1, ?READERS)]).
+
+start_reader(Storage) ->
+    Parent = self(),
+    {Pid, Ref} = erlang:spawn_monitor(fun() ->
+                                             _ = erlang:monitor(process, Parent),
+                                             reader_loop(Storage#{owner => self(), fds => #{}, fd_order => []}, Parent)
+                                     end),
+    {Pid, {Ref, 0}}.
+
+reader_loop(Storage, Parent) ->
+    receive
+        {read, Pid, Index, Begin, Length} ->
+            {Result, Storage2} = case edl_bt_storage:read_block_cached(Storage, Index, Begin, Length) of
+                                     {ok, Bin, Storage1} -> {{ok, Bin}, Storage1};
+                                     {error, Reason, Storage1} -> {{error, Reason}, Storage1}
+                                 end,
+            Parent ! {serve_result, self(), Pid, Index, Begin, Length, Result},
+            reader_loop(Storage2, Parent);
+        stop ->
+            _ = edl_bt_storage:close(Storage);
+        {'DOWN', _, process, Parent, _} ->
+            _ = edl_bt_storage:close(Storage)
     end.
 
 handle_hash_check_result(Have, Verified, Bytes, #state{metainfo = MI} = S) ->
     demonitor_ref(S#state.check_ref),
     Total = maps:get(total_size, MI),
     S1 = S#state{have = Have, verified = Verified, downloaded = Bytes,
-                 left = Total - Bytes, checking = false, check_ref = undefined},
+                 left = Total - Bytes, checking = false, check_ref = undefined, blocks_left = undefined},
     Status = case S1#state.status of
         paused -> paused;
         _ -> case Verified >= S1#state.piece_count of
@@ -1544,7 +1604,8 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
                                     S0a = S0#state{contributors =
                                                    maps:update_with(Index, fun(C) -> maps:put(Begin, Pid, C) end,
                                                                     #{Begin => Pid}, S0#state.contributors)},
-                                    S1 = S0a#state{active = maps:put(Index, {Blocks, Requested}, Active)},
+                                    S1 = S0a#state{active = maps:put(Index, {Blocks, Requested}, Active),
+                                                   blocks_left = undefined},
                                     BlockCount = edl_bt_piece:block_count(PieceSize),
                                     case maps:size(Blocks) of
                                         N when N =:= BlockCount ->
@@ -1587,12 +1648,14 @@ finish_piece(Index, Blocks, #state{hashes = Hashes} = S) ->
         Parent ! {piece_written, self(), Index, Result}
     end),
     S#state{active = maps:remove(Index, S#state.active),
-            writing = maps:put(Index, {Ref, Worker}, S#state.writing)}.
+            writing = maps:put(Index, {Ref, Worker}, S#state.writing),
+            blocks_left = undefined}.
 
 piece_written(Index, ok, #state{metainfo = MI} = S) ->
     PieceSize = edl_bt_metainfo:piece_size(MI, Index),
     S1 = S#state{
         have = edl_bt_piece:set(S#state.have, Index),
+        blocks_left = undefined,
         verified = S#state.verified + 1,
         downloaded = S#state.downloaded + PieceSize,
         left = S#state.left - PieceSize,
@@ -1616,7 +1679,7 @@ piece_written(Index, {error, hash_mismatch}, #state{id = Id} = S) ->
         {ok, {N, _}} -> N + 1;
         error -> 1
     end,
-    S1#state{contributors = maps:remove(Index, S1#state.contributors),
+    S1#state{contributors = maps:remove(Index, S1#state.contributors), blocks_left = undefined,
              failed = maps:put(Index, {Failures, Now}, S1#state.failed)};
 piece_written(Index, {error, {write, Reason}}, #state{id = Id} = S) ->
     logger:warning("edl[~s] cannot write piece ~p: ~0p; will re-request", [Id, Index, Reason]),
@@ -1625,7 +1688,7 @@ piece_written(Index, {error, {write, Reason}}, #state{id = Id} = S) ->
                         {ok, F} -> F;
                         error -> {0, 0}
                     end,
-    S#state{contributors = maps:remove(Index, S#state.contributors),
+    S#state{contributors = maps:remove(Index, S#state.contributors), blocks_left = undefined,
             failed = maps:put(Index, {Failures + 1, now_ms()}, S#state.failed)}.
 
 %% Peers that supplied blocks of a corrupt piece are counted; a peer that
@@ -1737,11 +1800,11 @@ outstanding(Pid, #state{active = Active}) ->
 pick_blocks(Pid, Want, #state{active = Active, peers = Peers} = S) ->
     #{bitfield := PeerHave} = maps:get(Pid, Peers),
     Now = now_ms(),
-    Endgame = remaining_blocks(S) =< ?ENDGAME_BLOCKS,
+    {Endgame, S1} = endgame(S),
     {Taken1, Active1} =
         lists:foldl(
             fun({Index, {Blocks, Requested}}, {Taken, Acc}) when length(Taken) < Want ->
-                    case edl_bt_piece:get(PeerHave, Index) andalso piece_selected(S, Index) of
+                    case edl_bt_piece:get(PeerHave, Index) andalso piece_selected(S1, Index) of
                         false ->
                             {Taken, Acc};
                         true ->
@@ -1763,7 +1826,7 @@ pick_blocks(Pid, Want, #state{active = Active, peers = Peers} = S) ->
             true -> open_new_pieces(Pid, Remaining, Active1, PeerHave, Now, S, Endgame);
             false -> {[], Active1}
         end,
-    {Taken1 ++ Taken2, S#state{active = Active2}}.
+    {Taken1 ++ Taken2, S1#state{active = Active2}}.
 
 free_blocks(PieceSize, Blocks, Requested, Max, Pid, Endgame) ->
     free_blocks(PieceSize, Blocks, Requested, 0,
@@ -1840,7 +1903,15 @@ availability(#state{peers = Peers}, Index) ->
             end
         end, 0, Peers).
 
-remaining_blocks(#state{have = Have, piece_count = Count, active = Active,
+%% The endgame (request the last blocks from several peers at once) is
+%% decided per pick round; the figure is cached until the inputs move.
+endgame(#state{blocks_left = N} = S) when is_integer(N) ->
+    {N =< ?ENDGAME_BLOCKS, S};
+endgame(S) ->
+    N = blocks_left(S),
+    {N =< ?ENDGAME_BLOCKS, S#state{blocks_left = N}}.
+
+blocks_left(#state{have = Have, piece_count = Count, active = Active,
                         writing = Writing, metainfo = MI}) ->
     lists:foldl(
         fun(Index, Acc) ->
@@ -1881,17 +1952,15 @@ serve(Pid, Index, Begin, Length, #state{have = Have, piece_count = Count, status
                 false ->
                     S1;
                 true ->
-                    Parent = self(),
-                    %% raw fds are owner-checked since OTP 25: the worker
-                    %% must open its own descriptor instead of reusing the
-                    %% torrent's cached one
-                    Storage = (S1#state.storage)#{fds => #{}, fd_order => []},
-                    {Worker, MonitorRef} = erlang:spawn_monitor(fun() ->
-                        Result = edl_bt_storage:read_block(Storage, Index, Begin, Length),
-                        Parent ! {serve_result, self(), Pid, Index, Begin, Length, Result}
-                    end),
-                    S1#state{serve_inflight = Inflight + 1,
-                             serve_refs = maps:put(Worker, MonitorRef, S1#state.serve_refs)}
+                    %% a long-lived reader owns its descriptor cache: no
+                    %% open and close per served block
+                    case next_reader(S1) of
+                        {ok, Reader, S2} ->
+                            Reader ! {read, Pid, Index, Begin, Length},
+                            S2#state{serve_inflight = Inflight + 1};
+                        none ->
+                            S1
+                    end
             end;
         false ->
             S
@@ -2005,6 +2074,7 @@ terminate(Reason, #state{storage = Storage} = S) when is_map(Storage) ->
     cancel_timer(S#state.choke_timer),
     _ = dht_off(S),
     _ = stop_peers(S),
+    [Reader ! stop || Reader <- maps:keys(S#state.readers)],
     _ = edl_bt_storage:close(Storage),
     case Reason of
         normal -> fire_announce(S, stopped);
