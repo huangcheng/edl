@@ -116,6 +116,29 @@ _build/default/rel/edl/bin/edl start     # daemon (erlsrv on Windows)
 
 A systemd unit for Linux lives in `packaging/systemd/`.
 
+The release's start script changes into the release root, so relative
+defaults (`./downloads`, `./log`, `./state`) would point into the install
+directory: give `EDL_DOWNLOAD_DIR`, `EDL_LOG_DIR` and `EDL_STATE_DIR`
+absolute paths (the unit and the Docker image do).
+
+### Live test in Docker
+
+```sh
+docker build -f packaging/docker/Dockerfile -t edl:live .
+docker run --rm --entrypoint escript edl:live /opt/edl-live/live-test.escript
+```
+
+The image builds the release on `erlang:27` and runs it as the `edl`
+user; the test boots the daemon inside the container, serves an origin
+over loopback from the test process itself, and checks health, `/api/config`,
+a 3 MiB HTTP download against its sha256, the SSE stream during the
+download, the 409 for a duplicate, a magnet in the `metadata` state,
+404/400 answers, that removing a download keeps its data file, and a
+clean SIGTERM shutdown. Nothing is published to the host. The same image
+runs the daemon when the entrypoint is left alone
+(`docker run --rm -p 127.0.0.1:37878:37878 edl:live`); it disables DHT
+bootstrap (no outbound traffic) and keeps the API on loopback.
+
 ## Configuration
 
 `apps/base/edl_daemon/config/sys.config`:

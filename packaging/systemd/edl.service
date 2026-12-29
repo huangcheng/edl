@@ -11,6 +11,7 @@ Group=edl
 EnvironmentFile=-/etc/edl/edl.env
 Environment=EDL_DOWNLOAD_DIR=/var/lib/edl/downloads
 Environment=EDL_LOG_DIR=/var/log/edl
+Environment=EDL_STATE_DIR=/var/lib/edl/state
 ExecStart=/opt/edl/bin/edl foreground
 WorkingDirectory=/var/lib/edl
 Restart=on-failure

@@ -1,0 +1,13 @@
+_build/
+_checkouts/
+.git/
+.qwen/
+downloads/
+docs/
+log/
+state/
+erl_crash.dump
+*.dump
+*.beam
+gitleaks-report.*
+*.sarif
