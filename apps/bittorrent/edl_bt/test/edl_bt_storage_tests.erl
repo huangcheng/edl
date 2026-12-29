@@ -115,6 +115,17 @@ cached_read_test() ->
         ?assertEqual(binary:copy(<<7>>, 16), Block2),
         %% the same descriptor served both reads
         ?assertEqual(maps:get(fds, View1), maps:get(fds, View2)),
+        %% another process reads through a temporary descriptor and gets
+        %% the same state back untouched (it owns no cached descriptor)
+        Parent = self(),
+        _ = spawn(fun() -> Parent ! {non_owner, edl_bt_storage:read_block_cached(View1, 0, 0, 16)} end),
+        receive
+            {non_owner, {ok, NonOwnerBlock, NonOwnerState}} ->
+                ?assertEqual(binary:copy(<<7>>, 16), NonOwnerBlock),
+                ?assertEqual(View1, NonOwnerState)
+        after 2000 ->
+            ?assert(false)
+        end,
         ?assertMatch({error, bad_block_range, _}, edl_bt_storage:read_block_cached(View2, 0, 0, 4096)),
         ?assertMatch({error, {bad_piece_index, 9}, _}, edl_bt_storage:read_block_cached(View2, 9, 0, 1)),
         ok = edl_bt_storage:close(View2),

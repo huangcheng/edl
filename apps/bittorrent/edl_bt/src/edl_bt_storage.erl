@@ -229,31 +229,36 @@ read_slices_cached(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) 
     end.
 
 read_file_range_cached(#{files := Entries, fds := Fds, fd_order := Order, owner := Owner} = State, Idx, FileOff, Len, Missing) ->
-    Opened = case maps:find(Idx, Fds) of
-                 {ok, Fd} when Owner =:= self() ->
-                     {ok, Fd, State#{fd_order := touch(Idx, Order)}};
-                 _ when Owner =/= self() ->
-                     %% another process's descriptors are not ours to use
-                     {{error, not_owner}, State};
-                 error ->
-                     {Idx, Path, _, _} = element(Idx + 1, Entries),
-                     case file:open(Path, [read, raw, binary]) of
-                         {ok, Fd} ->
-                             State1 = State#{fds := maps:put(Idx, Fd, Fds), fd_order := [Idx | Order]},
-                             {ok, Fd, evict(State1)};
-                         {error, OpenReason} ->
-                             {{error, OpenReason}, State}
-                     end
-             end,
-    case Opened of
-        {ok, ReadFd, State2} ->
-            case file:pread(ReadFd, FileOff, Len) of
-                {ok, Bin} -> {pad(Bin, Len, Missing), State2};
-                eof -> {missing(Len, Missing), State2};
-                {error, ReadReason} -> {missing(Len, Missing, ReadReason), State2}
+    {Idx, Path, _, _} = element(Idx + 1, Entries),
+    case {Owner =:= self(), maps:find(Idx, Fds)} of
+        {true, {ok, Fd}} ->
+            pread(Fd, FileOff, Len, Missing, State#{fd_order := touch(Idx, Order)});
+        {true, error} ->
+            case file:open(Path, [read, raw, binary]) of
+                {ok, Fd} ->
+                    State1 = State#{fds := maps:put(Idx, Fd, Fds), fd_order := [Idx | Order]},
+                    pread(Fd, FileOff, Len, Missing, evict(State1));
+                {error, Reason} ->
+                    {missing(Len, Missing, Reason), State}
             end;
-        {{error, OpenError}, State2} ->
-            {missing(Len, Missing, OpenError), State2}
+        {false, _} ->
+            %% not the owner of the cache: read through a temporary
+            %% descriptor and leave the state's descriptors alone
+            case file:open(Path, [read, raw, binary]) of
+                {ok, Fd} ->
+                    {Result, _Same} = pread(Fd, FileOff, Len, Missing, State),
+                    _ = file:close(Fd),
+                    {Result, State};
+                {error, Reason} ->
+                    {missing(Len, Missing, Reason), State}
+            end
+    end.
+
+pread(Fd, FileOff, Len, Missing, State) ->
+    case file:pread(Fd, FileOff, Len) of
+        {ok, Bin} -> {pad(Bin, Len, Missing), State};
+        eof -> {missing(Len, Missing), State};
+        {error, Reason} -> {missing(Len, Missing, Reason), State}
     end.
 
 read_slices(_State, [], _Missing, Acc) ->

@@ -770,8 +770,11 @@ ext_value(Extended) ->
                 <<"utf-8">> ->
                     %% percent_decode returns a utf8-annotated binary: a plain
                     %% one compares equal to what the caller wrote
-                    try unicode:characters_to_binary(uri_string:percent_decode(Encoded))
-                    catch _:_ -> undefined
+                    try unicode:characters_to_binary(uri_string:percent_decode(Encoded)) of
+                        Bin when is_binary(Bin), Bin =/= <<>> -> Bin;
+                        _ -> undefined
+                    catch
+                        _:_ -> undefined
                     end;
                 _ ->
                     undefined

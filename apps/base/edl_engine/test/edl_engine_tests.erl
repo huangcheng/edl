@@ -574,13 +574,16 @@ private_magnet(Dir) ->
     TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data, #{<<"private">> => 1}),
     {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
     InfoHash = maps:get(info_hash, MI),
-    %% the seeder advertises ut_pex, so edl would send it a PEX message if
-    %% the private flag did not switch the exchange off
+    %% the seeder advertises ut_pex and a second outbound peer is connected,
+    %% so a non-private torrent would name that peer to the seeder: the
+    %% negative PEX assertion below would catch the gate being gone
     {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
                                           #{info_raw => maps:get(info_raw, MI), capture => self(), pex => []}),
+    {ok, Other} = edl_bt_test_peer:start(InfoHash, Data, PieceLength, #{}),
     try
         Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
-        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, seed_peers => [edl_bt_test_peer:addr(Seeder)]}),
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir,
+                                                   seed_peers => [edl_bt_test_peer:addr(Seeder), edl_bt_test_peer:addr(Other)]}),
         ok = wait_for_state(Id, seeding, 600),
         receive
             {edl_handshake, Hs} ->
@@ -598,7 +601,8 @@ private_magnet(Dir) ->
         end,
         ok = edl_engine:remove(Id)
     after
-        edl_bt_test_peer:stop(Seeder)
+        edl_bt_test_peer:stop(Seeder),
+        edl_bt_test_peer:stop(Other)
     end.
 
 torrent_pid() ->

@@ -25,7 +25,18 @@ extra_cacerts() ->
         undefined -> [];
         <<>> -> [];
         "" -> [];
-        File -> read_extra_cacerts(unicode:characters_to_binary(File))
+        File ->
+            try unicode:characters_to_binary(File) of
+                Path when is_binary(Path) ->
+                    read_extra_cacerts(Path);
+                _ ->
+                    logger:warning("edl: https_ca_file is not a valid path"),
+                    []
+            catch
+                _:_ ->
+                    logger:warning("edl: https_ca_file is not a valid path"),
+                    []
+            end
     end.
 
 read_extra_cacerts(File) ->
@@ -47,8 +58,11 @@ cacerts_from_bundle(File, Bin) ->
                 error ->
                     logger:warning("edl: https_ca_file ~ts holds no certificate", [File]),
                     [];
-                _ ->
-                    [Bin]
+                Cert ->
+                    %% keep the canonical encoding of what decoded: a file with
+                    %% trailing bytes or several certs would not be a single
+                    %% DER certificate for ssl
+                    [public_key:pkix_encode('OTPCertificate', Cert, otp)]
             end;
         Entries ->
             case [Der || {'Certificate', Der, _} <- Entries] of

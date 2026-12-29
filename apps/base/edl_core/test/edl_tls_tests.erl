@@ -43,8 +43,11 @@ extra_ca_file_test() ->
         Added = fun(Set) ->
                         application:set_env(edl_engine, https_ca_file, Set),
                         try
-                            {ok, Opts} = edl_tls:opts(),
-                            length(proplists:get_value(cacerts, Opts)) - OnHost
+                            Now = case edl_tls:opts() of
+                                      {ok, Opts} -> length(proplists:get_value(cacerts, Opts));
+                                      {error, no_ca_store} -> 0
+                                  end,
+                            Now - OnHost
                         after
                             application:unset_env(edl_engine, https_ca_file)
                         end
