@@ -53,7 +53,12 @@ index_build_and_lookup_test() ->
         %% the .part file and nested directories are not indexed
         ?assertEqual(error, edl_ed2k_share:lookup(Share, edl_md4:hash(<<"incomplete">>))),
         ?assertEqual(error, edl_ed2k_share:lookup(Share, edl_md4:hash(<<"nested">>))),
-        %% duplicate content across directories keeps one entry
+        %% the same content under a second name keeps one entry (dedup by
+        %% root hash), then genuinely new content adds one
+        ok = file:write_file(filename:join(Shared, <<"alpha-copy.bin">>), Alpha),
+        ok = edl_ed2k_share:rebuild(Share),
+        ?assert(edl_ed2k_test_server:wait_for(
+                  fun() -> maps:get(files, edl_ed2k_share:status(Share)) =:= 2 end, 3000)),
         ok = file:write_file(filename:join(Shared, <<"beta.bin">>), Beta),
         ok = edl_ed2k_share:rebuild(Share),
         ?assert(edl_ed2k_test_server:wait_for(
@@ -114,6 +119,13 @@ queue_fifo_test() ->
         ?assertEqual({queued, 2}, edl_ed2k_share:request_upload(Share, P3, Hash)),
         %% asking again while queued reports the current position
         ?assertEqual({queued, 2}, edl_ed2k_share:request_upload(Share, P3, Hash)),
+        %% a queued peer re-requesting another file keeps its rank and the
+        %% queue entry follows the new hash
+        Hash2 = edl_md4:hash(<<"second file">>),
+        ok = edl_ed2k_share:add_file(Share, #{path => Path, name => <<"f.bin">>,
+                                              size => byte_size(Data), hash => Hash2,
+                                              hashset => []}),
+        ?assertEqual({queued, 2}, edl_ed2k_share:request_upload(Share, P3, Hash2)),
         St = edl_ed2k_share:status(Share),
         ?assertEqual(1, maps:get(slots, St)),
         ?assertEqual(2, maps:get(queued, St)),
@@ -123,9 +135,9 @@ queue_fifo_test() ->
         after 1000 -> error(p2_not_promoted) end,
         receive {relayed, P3, {edl_ed2k_share_slot, _, _}} -> error(p3_promoted_first)
         after 100 -> ok end,
-        ?assertEqual({queued, 1}, edl_ed2k_share:request_upload(Share, P3, Hash)),
+        ?assertEqual({queued, 1}, edl_ed2k_share:request_upload(Share, P3, Hash2)),
         ok = edl_ed2k_share:release(Share, P2),
-        receive {relayed, P3, {edl_ed2k_share_slot, Share, Hash}} -> ok
+        receive {relayed, P3, {edl_ed2k_share_slot, Share, Hash2}} -> ok
         after 1000 -> error(p3_not_promoted) end,
         ok = edl_ed2k_share:release(Share, P3),
         St2 = edl_ed2k_share:status(Share),

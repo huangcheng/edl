@@ -37,7 +37,8 @@
     builder_ref :: reference() | undefined,
     slots = #{} :: #{pid() => binary()},
     queue = [] :: [{pid(), binary()}],
-    monitors = #{} :: #{reference() => pid()}
+    queue_len = 0 :: non_neg_integer(),
+    monitors = #{} :: #{pid() => reference()}
 }).
 
 %% Opts: #{name => atom() | undefined (default edl_ed2k_share),
@@ -93,9 +94,9 @@ stop(Share) ->
 
 init(Opts) ->
     process_flag(trap_exit, true),
-    Dirs = [D || D <- [maps:get(download_dir, Opts, undefined),
-                       maps:get(shared_dir, Opts, undefined)],
-                 is_binary(D), byte_size(D) > 0],
+    Dirs = lists:usort([D || D <- [maps:get(download_dir, Opts, undefined),
+                                   maps:get(shared_dir, Opts, undefined)],
+                            is_binary(D), byte_size(D) > 0]),
     Slots = maps:get(upload_slots, Opts, ?DEFAULT_UPLOAD_SLOTS),
     ok = validate_slots(Slots),
     S0 = #state{dirs = Dirs, upload_slots = Slots, ready = Dirs =:= []},
@@ -124,9 +125,10 @@ handle_call({lookup, Hash}, _From, S) when is_binary(Hash) ->
 handle_call({add_file, Entry}, _From, S) ->
     case validate_entry(Entry) of
         ok ->
-            case map_size(S#state.index) < ?MAX_FILES of
+            Hash = maps:get(hash, Entry),
+            %% updating an already indexed hash is allowed at the cap
+            case map_size(S#state.index) < ?MAX_FILES orelse maps:is_key(Hash, S#state.index) of
                 true ->
-                    Hash = maps:get(hash, Entry),
                     Entry1 = maps:with([path, name, size, hash, hashset], Entry),
                     {reply, ok, S#state{index = (S#state.index)#{Hash => Entry1}}};
                 false ->
@@ -164,7 +166,10 @@ handle_cast(_Msg, S) ->
 
 handle_info({edl_ed2k_share_built, Builder, Index}, S = #state{builder = Builder}) ->
     demonitor_builder(S),
-    {noreply, S#state{index = Index, ready = true, builder = undefined, builder_ref = undefined}};
+    %% entries added through add_file/2 while the builder ran are newer and
+    %% stay: the builder's copy wins only where nothing was added yet
+    {noreply, S#state{index = maps:merge(Index, S#state.index), ready = true,
+                      builder = undefined, builder_ref = undefined}};
 handle_info({edl_ed2k_share_built, _Other, _Index}, S) ->
     {noreply, S};
 handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
@@ -174,9 +179,10 @@ handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
             logger:warning("edl: ed2k share index build failed (~0p)", [Reason]),
             {noreply, S#state{builder = undefined, builder_ref = undefined, ready = true}};
         true ->
-            case maps:find(Ref, S#state.monitors) of
-                {ok, Pid} ->
-                    {noreply, release_peer(Pid, S)};
+            case [P || {P, R} <- maps:to_list(S#state.monitors), R =:= Ref] of
+                [Peer] ->
+                    _ = Pid,
+                    {noreply, release_peer(Peer, S)};
                 _ ->
                     {noreply, S}
             end
@@ -185,6 +191,13 @@ handle_info(_Info, S) ->
     {noreply, S}.
 
 terminate(_Reason, S) ->
+    case S#state.builder of
+        undefined ->
+            ok;
+        Builder ->
+            %% the builder is not linked: stop it so it does not keep hashing
+            exit(Builder, kill)
+    end,
     case S#state.builder_ref of
         undefined -> ok;
         Ref -> erlang:demonitor(Ref, [flush])
@@ -203,13 +216,17 @@ queue_request(Peer, Hash, S) ->
         false ->
             case queue_position(Peer, S#state.queue) of
                 {ok, Rank} ->
-                    {{queued, Rank}, S};
+                    %% a re-request may name another file: keep the queue
+                    %% entry's hash in sync with what the peer waits for
+                    Queue1 = [{P, case P =:= Peer of true -> Hash; false -> H end}
+                              || {P, H} <- S#state.queue],
+                    {{queued, Rank}, S#state{queue = Queue1}};
                 error ->
                     case map_size(S#state.slots) < S#state.upload_slots andalso S#state.queue =:= [] of
                         true ->
                             S1 = put_slot(Peer, Hash, S),
                             {accept, S1};
-                        false when length(S#state.queue) >= ?MAX_QUEUE ->
+                        false when S#state.queue_len >= ?MAX_QUEUE ->
                             {{error, too_many}, S};
                         false ->
                             S1 = ensure_monitored(Peer, S),
@@ -225,7 +242,8 @@ put_slot(Peer, Hash, S) ->
 
 put_queue(Peer, Hash, S) ->
     Queue = S#state.queue ++ [{Peer, Hash}],
-    {length(Queue), S#state{queue = Queue}}.
+    Len = S#state.queue_len + 1,
+    {Len, S#state{queue = Queue, queue_len = Len}}.
 
 queue_position(Peer, Queue) ->
     queue_position(Peer, Queue, 1).
@@ -239,28 +257,29 @@ queue_position(Peer, [_ | Rest], N) ->
 
 ensure_monitored(Peer, S) ->
     Monitors = S#state.monitors,
-    case lists:member(Peer, maps:values(Monitors)) of
+    case maps:is_key(Peer, Monitors) of
         true ->
             S;
         false ->
             Ref = erlang:monitor(process, Peer),
-            S#state{monitors = Monitors#{Ref => Peer}}
+            S#state{monitors = Monitors#{Peer => Ref}}
     end.
 
 demonitor_peer(Peer, S) ->
-    case [R || {R, P} <- maps:to_list(S#state.monitors), P =:= Peer] of
-        [Ref | _] ->
+    case maps:take(Peer, S#state.monitors) of
+        {Ref, Rest} ->
             erlang:demonitor(Ref, [flush]),
-            S#state{monitors = maps:remove(Ref, S#state.monitors)};
-        [] ->
+            S#state{monitors = Rest};
+        error ->
             S
     end.
 
 release_peer(Peer, S) ->
     S1 = demonitor_peer(Peer, S),
     HadSlot = maps:is_key(Peer, S1#state.slots),
+    Queue1 = [E || {P, _} = E <- S1#state.queue, P =/= Peer],
     S2 = S1#state{slots = maps:remove(Peer, S1#state.slots),
-                  queue = [E || {P, _} = E <- S1#state.queue, P =/= Peer]},
+                  queue = Queue1, queue_len = length(Queue1)},
     case HadSlot of
         true -> promote_next(S2);
         false -> S2
@@ -268,10 +287,10 @@ release_peer(Peer, S) ->
 
 promote_next(S = #state{queue = []}) ->
     S;
-promote_next(S = #state{queue = [{Next, Hash} | Rest]}) ->
+promote_next(S = #state{queue = [{Next, Hash} | Rest], queue_len = Len}) ->
     %% the promoted peer keeps its monitor from when it joined the queue
     Next ! {edl_ed2k_share_slot, self(), Hash},
-    S#state{queue = Rest, slots = (S#state.slots)#{Next => Hash}}.
+    S#state{queue = Rest, queue_len = Len - 1, slots = (S#state.slots)#{Next => Hash}}.
 
 demonitor_builder(S = #state{builder_ref = Ref}) when Ref =/= undefined ->
     erlang:demonitor(Ref, [flush]),
@@ -288,7 +307,7 @@ validate_entry(Entry) when is_map(Entry) ->
     Hash = maps:get(hash, Entry, undefined),
     Hashset = maps:get(hashset, Entry, undefined),
     Checks = [
-        {is_binary(Path) andalso filelib:is_regular(Path), bad_path},
+        {is_binary(Path) andalso regular_nolink(Path), bad_path},
         {is_binary(Name) andalso edl_path:safe_name(Name) =:= {ok, Name}, bad_name},
         {is_integer(Size) andalso Size > 0, bad_size},
         {is_binary(Hash) andalso byte_size(Hash) =:= 16, bad_hash},
@@ -299,13 +318,21 @@ validate_entry(Entry) when is_map(Entry) ->
         [Reason | _] ->
             {error, Reason};
         [] ->
-            case file:read_file_info(Path) of
+            case file:read_link_info(Path) of
                 {ok, #file_info{size = Size, type = regular}} -> ok;
                 _ -> {error, size_mismatch}
             end
     end;
 validate_entry(_) ->
     {error, bad_entry}.
+
+%% a symlink is never a servable shared file (it could point outside the
+%% shared directories)
+regular_nolink(Path) ->
+    case file:read_link_info(Path) of
+        {ok, #file_info{type = regular}} -> true;
+        _ -> false
+    end.
 
 %% Hash every regular file in Dirs (top-level entries, .part files skipped)
 %% by streaming it in part-sized chunks.
@@ -319,6 +346,9 @@ build_index(Dirs) ->
                         end
                 end, #{}, Dirs).
 
+index_file(Dir, Name, Acc) when map_size(Acc) >= ?MAX_FILES ->
+    _ = {Dir, Name},
+    Acc;
 index_file(Dir, Name, Acc) ->
     NameBin = unicode:characters_to_binary(Name),
     case is_servable_name(NameBin) of
@@ -326,7 +356,9 @@ index_file(Dir, Name, Acc) ->
             Acc;
         true ->
             Path = filename:join(unicode:characters_to_binary(Dir), NameBin),
-            case file:read_file_info(Path) of
+            %% read_link_info: a symlink in the shared dir must not expose a
+            %% file outside it
+            case file:read_link_info(Path) of
                 {ok, #file_info{type = regular, size = Size}} ->
                     case Size > 0 andalso Size =< 16#FFFFFFFFFFFFFFFF of
                         true ->

@@ -10,7 +10,7 @@
 -module(edl_rate_limit).
 
 
--export([allow/3, new/1, refund/3]).
+-export([allow/3, new/1, new/2, refund/3]).
 
 -type state() :: unlimited | {pos_integer(), pos_integer(), number(), integer() | undefined}.
 -type limiter() :: state().
@@ -20,6 +20,16 @@
 new(0) -> unlimited;
 new(Rate) when is_integer(Rate), Rate > 0 -> {Rate, Rate * 4, Rate * 4, undefined};
 new(_) -> unlimited.
+
+%% Like new/1 but with a capacity of at least MinCapacity bytes, so a single
+%% request larger than four seconds of rate can still be granted eventually
+%% (e.g. a 3-block eD2k upload range at a slow rate).
+-spec new(integer(), pos_integer()) -> state().
+new(Rate, MinCapacity) when is_integer(Rate), Rate > 0, is_integer(MinCapacity), MinCapacity > 0 ->
+    Capacity = erlang:max(Rate * 4, MinCapacity),
+    {Rate, Capacity, Capacity, undefined};
+new(Rate, _MinCapacity) ->
+    new(Rate).
 
 -spec allow(state(), non_neg_integer(), integer()) -> {boolean(), state()}.
 allow(unlimited, _Bytes, _NowMs) ->

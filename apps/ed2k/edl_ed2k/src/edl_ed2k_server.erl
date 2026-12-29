@@ -119,7 +119,7 @@ start_link() ->
 %%         servers => [{Host, Port}], port => 0..65535 (advertised TCP port),
 %%         nickname => binary(), client_hash => binary(16),
 %%         state_dir => binary(),
-%%         backoff_ms, backoff_max_ms, connect_timeout_ms, login_timeout_ms,
+%%         backoff_ms, backoff_max_ms, connect_timeout_ms, send_timeout_ms, login_timeout_ms,
 %%         keepalive_ms, ask_interval_ms, offer_interval_ms, tick_ms,
 %%         max_sources_per_file}. Unset keys fall back to the edl_ed2k /
 %%         edl_engine application environment, then to the defaults above.
@@ -706,7 +706,7 @@ to_binary(V) when is_binary(V) ->
     {error, bad_nickname};
 to_binary(V) when is_list(V) ->
     try unicode:characters_to_binary(V) of
-        B when is_binary(B) -> {ok, B};
+        B when is_binary(B), byte_size(B) =< 65535 -> {ok, B};
         _ -> {error, bad_nickname}
     catch
         _:_ -> {error, bad_nickname}

@@ -42,7 +42,6 @@
 -define(DEFAULT_MAX_INFLIGHT, 3).
 -define(DEFAULT_BAD_PART_LIMIT, 3).
 -define(DEFAULT_UPLOAD_TIMEOUT_MS, 30000).
--define(PEER_MAX_PENDING_RANGES, 16).
 -define(DEFAULT_CONNECT_TIMEOUT_MS, 5000).
 -define(DEFAULT_HANDSHAKE_TIMEOUT_MS, 10000).
 -define(DEFAULT_BLOCK_TIMEOUT_MS, 60000).
@@ -76,6 +75,7 @@
     peer_refs = #{} :: #{reference() => {pid(), term()}},
     server = undefined :: pid() | undefined,
     server_ref = undefined :: reference() | undefined,
+    share = undefined :: pid() | undefined,
     tick_ref = undefined :: reference() | undefined,
     sched_cursor = {0, 0} :: {non_neg_integer(), non_neg_integer()},
     config :: map(),
@@ -136,12 +136,15 @@ init(Opts) ->
              IdBin when is_binary(IdBin) -> IdBin;
              _ -> invalid
          end,
+    Aich = maps:get(aich, Opts, undefined),
     Cases = [{byte_size(Hash) =:= 16, bad_hash},
              {is_integer(Size) andalso Size > 0, bad_size},
              {edl_path:safe_name(Name) =:= {ok, Name}, bad_name},
+             {Aich =:= undefined orelse (is_binary(Aich) andalso byte_size(Aich) =:= 20), bad_aich},
              %% the id becomes the resume record's file name: it must be a
-             %% single safe path component
-             {is_binary(Id) andalso edl_path:valid_component(Id), bad_id}],
+             %% single safe path component (with its suffix and temp suffix)
+             {is_binary(Id)
+              andalso edl_path:valid_component(<<Id/binary, ".json.tmp">>), bad_id}],
     case [R || {false, R} <- Cases] of
         [Reason | _] ->
             {stop, Reason};
@@ -176,7 +179,8 @@ init(Opts) ->
             },
             S = #state{
                 id = Id, dir = Dir, name = Name, size = Size, hash = Hash,
-                aich = maps:get(aich, Opts, undefined),
+                aich = Aich,
+                share = maps:get(share, Opts, undefined),
                 state_dir = StateDir,
                 resume_file = filename:join(StateDir, <<Id/binary, ".json">>),
                 part_count = PartCount, parts = Parts, total_blocks = TotalBlocks,
@@ -349,8 +353,10 @@ fail_source(SrcKey, Src, Now, S) ->
 upload_timeout(S) ->
     maps:get(upload_timeout_ms, S#state.config).
 
-clamp_inflight(N) when is_integer(N), N >= 1 -> min(N, ?PEER_MAX_PENDING_RANGES);
-clamp_inflight(_) -> ?DEFAULT_MAX_INFLIGHT.
+clamp_inflight(N) when is_integer(N), N >= 1 ->
+    min(N, edl_ed2k_peer:max_pending_ranges());
+clamp_inflight(_) ->
+    ?DEFAULT_MAX_INFLIGHT.
 
 connect_new_sources(S) ->
     Max = maps:get(max_connected, S#state.config),
@@ -742,6 +748,7 @@ complete(S = #state{state = State}) when State =/= error ->
         ok ->
             S1 = disconnect_all(S),
             S2 = detach_server(S1),
+            _ = maybe_add_to_share(S2),
             _ = write_resume(S2),
             S2#state{state = seeding, paused_state = undefined, last_error = undefined};
         {error, Reason} ->
@@ -749,6 +756,21 @@ complete(S = #state{state = State}) when State =/= error ->
     end;
 complete(S) ->
     S.
+
+%% A finished download enters the shared index when a share process is
+%% configured: the download coordinator holds the verified hashset, so the
+%% index gets the wire answer list without re-reading the file.
+maybe_add_to_share(S = #state{share = Share, hashset = Hashset})
+  when is_pid(Share), is_tuple(Hashset) ->
+    Entry = #{path => filename:join(S#state.dir, S#state.name),
+              name => S#state.name,
+              size => S#state.size,
+              hash => S#state.hash,
+              hashset => edl_ed2k_hash:answer_hashset(S#state.size, tuple_to_list(Hashset))},
+    _ = try edl_ed2k_share:add_file(Share, Entry) catch _:_ -> ok end,
+    ok;
+maybe_add_to_share(_S) ->
+    ok.
 
 error_state(S, Reason) ->
     logger:warning("edl: ed2k download ~s failed: ~0p", [S#state.id, Reason]),
@@ -882,7 +904,8 @@ write_resume(S) ->
             <<"hash">> => edl_hex:encode(S#state.hash),
             <<"aich">> => case S#state.aich of
                               undefined -> null;
-                              A when is_binary(A) -> edl_hex:encode(A)
+                              A when is_binary(A) -> edl_hex:encode(A);
+                              _ -> null
                           end,
             <<"parts">> => Parts,
             <<"bytes">> => downloaded_bytes(S)},

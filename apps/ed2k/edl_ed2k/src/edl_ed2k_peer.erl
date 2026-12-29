@@ -33,7 +33,7 @@
 -include_lib("edl_ed2k_core/include/edl_ed2k_wire.hrl").
 
 -export([start/1, start_inbound/1, request_blocks/2, proceed/1, retry_upload/1, stop/1,
-         status/1]).
+         status/1, max_pending_ranges/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(CONNECT_TIMEOUT_MS, 5000).
@@ -77,8 +77,17 @@
     upload_entry = undefined :: map() | undefined,
     serve_queue = [] :: list(),
     serve_timer = undefined :: reference() | undefined,
+    idle_ref = undefined :: reference() | undefined,
+    idle_timeout_ms = 300000 :: pos_integer(),
+    send_timeout_ms = 10000 :: pos_integer(),
     limiter = undefined :: term()
 }).
+
+%% The most outstanding range requests one peer accepts (the download
+%% coordinator clamps max_inflight_blocks to this).
+-spec max_pending_ranges() -> pos_integer().
+max_pending_ranges() ->
+    ?MAX_PENDING_RANGES.
 
 %% --- API ---------------------------------------------------------------------
 
@@ -114,10 +123,15 @@ retry_upload(Peer) ->
 
 -spec stop(pid()) -> ok.
 stop(Peer) ->
-    %% bounded: a peer stuck in a connect attempt is killed rather than
-    %% blocking the caller
-    _ = try gen_server:stop(Peer, normal, 1000) catch _:_ -> ok end,
-    ok.
+    %% bounded: a peer that does not reach a message boundary in time is
+    %% killed rather than blocking the caller (gen_server:stop/3 only exits
+    %% the caller on timeout, it does not stop the server)
+    try gen_server:stop(Peer, normal, 1000) of
+        _ -> ok
+    catch
+        exit:_ -> exit(Peer, kill), ok;
+        _:_ -> ok
+    end.
 
 -spec status(pid()) -> map().
 status(Peer) ->
@@ -144,7 +158,11 @@ init_upload(Opts) ->
                 nickname = maps:get(nickname, Opts, <<"edl">>),
                 handshake_timeout_ms = maps:get(handshake_timeout_ms, Opts, ?HANDSHAKE_TIMEOUT_MS),
                 block_timeout_ms = maps:get(block_timeout_ms, Opts, ?BLOCK_TIMEOUT_MS),
-                limiter = edl_rate_limit:new(maps:get(upload_rate, Opts, 0)),
+                idle_timeout_ms = maps:get(idle_timeout_ms, Opts, 300000),
+                send_timeout_ms = maps:get(send_timeout_ms, Opts, 10000),
+                %% the capacity must cover the largest admitted range
+                %% (3 blocks), or a slow rate could never grant it
+                limiter = edl_rate_limit:new(maps:get(upload_rate, Opts, 0), ?MAX_BLOCK_REQUEST),
                 hash = <<>>, size = 0}}.
 
 init_download(Opts) ->
@@ -211,11 +229,12 @@ handle_cast(_Msg, S) ->
     {noreply, S}.
 
 handle_info({edl_ed2k_peer_socket, Sock}, S = #state{mode = upload, phase = await_socket}) ->
-    case inet:setopts(Sock, [{active, once}]) of
+    SendT = S#state.send_timeout_ms,
+    case inet:setopts(Sock, [{active, once}, {send_timeout, SendT}, {send_timeout_close, true}]) of
         ok ->
             Ref = make_ref(),
             erlang:send_after(S#state.handshake_timeout_ms, self(), {handshake_timeout, Ref}),
-            {noreply, S#state{sock = Sock, phase = hello, handshake_ref = Ref}};
+            {noreply, arm_idle_timer(S#state{sock = Sock, phase = hello, handshake_ref = Ref})};
         {error, _Reason} ->
             close_sock(Sock),
             {stop, normal, S}
@@ -291,13 +310,17 @@ handle_info({tcp, Sock, Data}, S = #state{sock = Sock}) ->
             case S1#state.sock of
                 Sock ->
                     _ = inet:setopts(Sock, [{active, once}]),
-                    {noreply, S1};
+                    {noreply, arm_idle_timer(S1)};
                 _ ->
                     {stop, normal, S1}
             end;
         {stop, normal, S1} ->
             {stop, normal, S1}
     end;
+handle_info({idle_timeout, Ref}, S = #state{idle_ref = Ref}) when Ref =/= undefined ->
+    {stop, normal, S};
+handle_info({idle_timeout, _}, S) ->
+    {noreply, S};
 handle_info({tcp_closed, Sock}, S = #state{sock = Sock}) ->
     notify(S, {error, tcp_closed}),
     {stop, normal, S#state{sock = undefined}};
@@ -551,6 +574,15 @@ handshake_done(S = #state{hash = Hash}) ->
         Stop -> Stop
     end.
 
+%% Upload-mode idle deadline: re-armed on every received message, so a
+%% connection that stops talking is closed and its slot released.
+arm_idle_timer(S = #state{mode = upload, idle_timeout_ms = Ms}) ->
+    Ref = make_ref(),
+    erlang:send_after(Ms, self(), {idle_timeout, Ref}),
+    S#state{idle_ref = Ref};
+arm_idle_timer(S) ->
+    S.
+
 %% The handshake deadline is re-armed for every file-request step up to the
 %% hashset answer; once the owner holds the peer (hashset phase awaiting its
 %% decision) no timer runs.
@@ -602,12 +634,17 @@ handle_upload_msg({hashset_request, Hash}, S) ->
     send_upload(S, upload_reply(share_lookup(S, Hash),
                                 fun(Entry) -> {hashset_answer, Hash, maps:get(hashset, Entry)} end,
                                 {file_req_ans_no_fil, Hash}));
-handle_upload_msg({start_upload_req, Hash}, S = #state{share = Share}) ->
+handle_upload_msg({start_upload_req, Hash0}, S = #state{share = Share}) ->
+    %% a queued peer retrying keeps the file it was queued for
+    Hash = case S#state.phase of
+               queued -> S#state.upload_hash;
+               _ -> Hash0
+           end,
     case share_lookup(S, Hash) of
         error ->
             send_upload(S, {file_req_ans_no_fil, Hash});
         {ok, Entry} ->
-            case edl_ed2k_share:request_upload(Share, self(), Hash) of
+            case safe_request_upload(Share, self(), Hash) of
                 accept ->
                     case send(S, accept_upload_req) of
                         {ok, S1} -> {ok, start_serving(Hash, Entry, S1)};
@@ -620,7 +657,9 @@ handle_upload_msg({start_upload_req, Hash}, S = #state{share = Share}) ->
                         Stop -> Stop
                     end;
                 {error, _} ->
-                    send_upload(S, {file_req_ans_no_fil, Hash})
+                    %% share unavailable or queue full: close rather than
+                    %% telling the peer the file does not exist
+                    {stop, normal, S}
             end
     end;
 handle_upload_msg({request_parts, Hash, Ranges}, S = #state{phase = transfer, upload_hash = Hash}) ->
@@ -637,6 +676,15 @@ handle_upload_msg(_Msg, S) ->
     %% EMULEINFO answers, queue retries while a slot is held, unknown
     %% opcodes and other harmless traffic are ignored
     {ok, S}.
+
+safe_request_upload(Share, Peer, Hash) when is_pid(Share) ->
+    try edl_ed2k_share:request_upload(Share, Peer, Hash) of
+        Reply -> Reply
+    catch
+        _:_ -> {error, unavailable}
+    end;
+safe_request_upload(_, _, _) ->
+    {error, unavailable}.
 
 share_lookup(#state{share = Share}, Hash) when is_pid(Share) ->
     try edl_ed2k_share:lookup(Share, Hash) of
@@ -679,7 +727,8 @@ enqueue_ranges(Hash, Ranges, Large, S) ->
     Valid = [{Start, End, Large} || {Start, End} <- Ranges,
                                    is_integer(Start), is_integer(End),
                                    Start >= 0, Start < End, End =< Size,
-                                   End - Start =< ?MAX_BLOCK_REQUEST],
+                                   End - Start =< ?MAX_BLOCK_REQUEST,
+                                   Large orelse End =< 16#FFFFFFFF],
     Queue = S#state.serve_queue ++ Valid,
     S1 = S#state{serve_queue = lists:sublist(Queue, ?MAX_SERVE_QUEUE)},
     _ = Hash,
@@ -704,8 +753,11 @@ serve_next(S = #state{serve_queue = [{Start, End, Large} | Rest], upload_entry =
                         {ok, S3} -> serve_next(S3);
                         {stop, normal, S3} -> S3
                     end;
-                {error, _} ->
-                    serve_next(S1)
+                {error, _R, S2} ->
+                    %% the file changed under us: drop the descriptor and
+                    %% skip this range (the next one reopens)
+                    close_fd(S#state.fd),
+                    serve_next(S2#state{fd = undefined})
             end;
         {false, Limiter} ->
             case S#state.serve_timer of
@@ -724,10 +776,10 @@ read_block(#{path := Path}, Start, Len, S = #state{fd = Fd}) ->
             S1 = S#state{fd = Fd1},
             case file:pread(Fd1, Start, Len) of
                 {ok, Data} when byte_size(Data) =:= Len -> {ok, Data, S1};
-                _ -> {error, short_read}
+                _ -> {error, short_read, S1}
             end;
-        {error, _} = E ->
-            E
+        {error, Reason} ->
+            {error, Reason, S}
     end.
 
 ensure_upload_fd(_Path, Fd) when Fd =/= undefined ->

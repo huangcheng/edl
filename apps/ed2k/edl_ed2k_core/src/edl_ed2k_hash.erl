@@ -16,8 +16,8 @@
 %% hashset.
 -module(edl_ed2k_hash).
 -export([part_size/0, block_size/0, part_count/1, status_part_count/1,
-         hashset_count/1, part_hashes/1, root_hash/1, assemble/2, validate_hashset/3,
-         aich_part_hashes/1, aich_root/1, aich_blocks/1]).
+         hashset_count/1, part_hashes/1, root_hash/1, assemble/2, answer_hashset/2,
+         validate_hashset/3, aich_part_hashes/1, aich_root/1, aich_blocks/1]).
 
 -define(PART_SIZE, 9728000).
 -define(BLOCK_SIZE, 184320).
@@ -43,10 +43,10 @@ hashset_count(Size) when is_integer(Size), Size >= 0, Size < ?PART_SIZE -> 0;
 hashset_count(Size) when is_integer(Size), Size >= ?PART_SIZE ->
     Size div ?PART_SIZE + 1.
 
-%% The hashset entries as computed from file content (length = hashset_count
-%% of the size, which is part_count + 1 for an exact multiple of the part
-%% size and 1 for a file shorter than one part -- callers indexing data
-%% parts by number should use the list returned by validate_hashset/3).
+%% One MD4 per data part (length = part_count(Size)), plus the trailing
+%% empty-part hash when the size is an exact multiple of the part size.
+%% Callers that need the OP_HASHSETANSWER entry list use assemble/2 or
+%% answer_hashset/2 instead.
 -spec part_hashes(binary()) -> [binary()].
 part_hashes(Data) ->
     Parts = [edl_md4:hash(Part) || Part <- chunks(Data, ?PART_SIZE)],
@@ -61,6 +61,8 @@ part_hashes(Data) ->
 root_hash(Data) ->
     maps:get(root, assemble(byte_size(Data), data_part_hashes(Data))).
 
+data_part_hashes(<<>>) ->
+    [];
 data_part_hashes(Data) ->
     [edl_md4:hash(Part) || Part <- chunks(Data, ?PART_SIZE)].
 
@@ -71,6 +73,15 @@ data_part_hashes(Data) ->
 %% part) answers with no hashset entries at all.
 -spec assemble(non_neg_integer(), [binary()]) -> #{root := binary(), hashset := [binary()]}.
 assemble(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataParts) ->
+    %% DataParts is the MD4 of every data part, nothing else: a wrong count
+    %% or a malformed entry is a caller bug and fails loudly
+    Valid = try
+                length(DataParts) =:= part_count(Size) andalso
+                    lists:all(fun(H) -> is_binary(H) andalso byte_size(H) =:= 16 end, DataParts)
+            catch
+                _:_ -> false
+            end,
+    Valid orelse error({bad_data_part_hashes, DataParts}),
     Parts = case Size of
                 0 -> [];
                 _ ->
@@ -88,6 +99,20 @@ assemble(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataParts) -
                   _ -> Parts
               end,
     #{root => Root, hashset => Hashset}.
+
+%% The OP_HASHSETANSWER entry list for a file: [] below one part, the data
+%% part hashes otherwise (with the trailing empty-part hash for exact
+%% multiples). Inverse of the list validate_hashset/3 returns.
+-spec answer_hashset(non_neg_integer(), [binary()]) -> [binary()].
+answer_hashset(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataParts) ->
+    case hashset_count(Size) of
+        0 ->
+            [];
+        _ when Size rem ?PART_SIZE =:= 0 ->
+            DataParts ++ [edl_md4:hash(<<>>)];
+        _ ->
+            DataParts
+    end.
 
 %% Trust rule for a peer's hashset (docs/ED2K.md 3.2): the count must match
 %% the link's size and MD4 over the entries must equal the root hash; the

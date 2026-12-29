@@ -18,6 +18,8 @@ recv(Sock, TimeoutMs) ->
     case gen_tcp:recv(Sock, 5, TimeoutMs) of
         {ok, <<Proto:8, Len:32/little>>} ->
             case gen_tcp:recv(Sock, Len, TimeoutMs) of
+                {error, timeout} ->
+                    timeout;
                 {ok, Body} ->
                     Frame = <<Proto:8, Len:32/little, Body/binary>>,
                     case edl_ed2k_wire:decode_frame(Frame) of
@@ -31,6 +33,8 @@ recv(Sock, TimeoutMs) ->
             end;
         {error, timeout} ->
             timeout;
+        {error, closed} ->
+            closed;
         {error, _} = E ->
             E
     end.

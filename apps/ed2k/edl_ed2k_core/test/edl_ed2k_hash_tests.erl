@@ -100,8 +100,18 @@ assemble_matches() ->
       end, Cases),
     %% an exact multiple gets the empty-part hash appended
     One = binary:copy(<<"a">>, 9728000),
-    A = edl_ed2k_hash:assemble(9728000, [edl_md4:hash(One)]),
-    ?assertEqual([edl_md4:hash(One), edl_md4:hash(<<>>)], maps:get(hashset, A)),
+    H = edl_md4:hash(One),
+    A = edl_ed2k_hash:assemble(9728000, [H]),
+    ?assertEqual([H, edl_md4:hash(<<>>)], maps:get(hashset, A)),
+    %% answer_hashset/2 rebuilds the wire list from the data part hashes
+    ?assertEqual([H, edl_md4:hash(<<>>)], edl_ed2k_hash:answer_hashset(9728000, [H])),
+    ?assertEqual([], edl_ed2k_hash:answer_hashset(10, [H])),
+    ?assertEqual([edl_md4:hash(<<"x">>), H],
+                 edl_ed2k_hash:answer_hashset(9728001, [edl_md4:hash(<<"x">>), H])),
+    %% assemble/2 refuses wrong counts and malformed entries
+    ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:assemble(9728000, [H, edl_md4:hash(<<>>)])),
+    ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:assemble(9728001, [H])),
+    ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:assemble(9728001, [H, <<"short">>])),
     ok.
 
 %% docs/ED2K.md 3.2: hashset acceptance against the link's size and root.
@@ -142,10 +152,9 @@ validate_hashset_check() ->
     ?assertEqual({error, invalid_hashset}, edl_ed2k_hash:validate_hashset(Root, 0, [])),
     ?assertEqual({error, invalid_hashset}, edl_ed2k_hash:validate_hashset(<<"short">>, 10, [])),
     %% wrong-length entries with the right count and concatenation are refused
+    WrongLen = [<<P1/binary, (binary:first(P2))>>, binary:part(P2, 1, 15)],
     ?assertEqual({error, invalid_hashset},
-                 edl_ed2k_hash:validate_hashset(Root, 9728001,
-                                                [binary:part(P1, 0, 8), binary:part(P2, 8, 8),
-                                                 binary:part(P1, 8, 8), binary:part(P2, 0, 8)])),
+                 edl_ed2k_hash:validate_hashset(Root, 9728001, WrongLen)),
     %% an improper list does not crash the validator
     BadList = [P1 | P2],
     ?assertEqual({error, invalid_hashset}, edl_ed2k_hash:validate_hashset(Root, 9728001, BadList)),

@@ -213,13 +213,20 @@ respond(Sock, {start_upload_req, _Hash}, S) ->
     U = maps:get(Sock, S#state.uploads, #{start_uploads => 0, accepted => false}),
     N = maps:get(start_uploads, U) + 1,
     S1 = S#state{uploads = (S#state.uploads)#{Sock => U#{start_uploads => N}}},
-    case S#state.mode of
-        #{queue := #{rank := Rank, accept_after := AcceptAfter}} when N =< AcceptAfter ->
-            send(Sock, {queue_ranking, Rank}),
+    Ignore = maps:get(ignore_first_uploads, S#state.mode, 0),
+    case N =< Ignore of
+        true ->
+            %% leave this upload request unanswered
             S1;
-        _ ->
-            send(Sock, accept_upload_req),
-            S1#state{uploads = (S1#state.uploads)#{Sock => U#{start_uploads => N, accepted => true}}}
+        false ->
+            case S#state.mode of
+                #{queue := #{rank := Rank, accept_after := AcceptAfter}} when N =< AcceptAfter ->
+                    send(Sock, {queue_ranking, Rank}),
+                    S1;
+                _ ->
+                    send(Sock, accept_upload_req),
+                    S1#state{uploads = (S1#state.uploads)#{Sock => U#{start_uploads => N, accepted => true}}}
+            end
     end;
 respond(Sock, {request_parts, Hash, Ranges}, S) ->
     case upload_accepted(Sock, S) of

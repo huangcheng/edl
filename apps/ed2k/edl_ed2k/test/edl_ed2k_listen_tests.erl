@@ -11,7 +11,7 @@
 -define(PART, 9728000).
 -define(BS, 184320).
 -define(MULTI_SIZE, 9828000).
--define(SMALL_SIZE, 300000).
+-define(SMALL_SIZE, 600000).   %% > 3 blocks, so the block-size cap is testable
 
 make_data(Size) ->
     Unit = << <<(X rem 251)>> || X <- lists:seq(1, 1024) >>,
@@ -70,7 +70,7 @@ second_client_downloads_from_edl() ->
     {Share, Listen, Port, _} = start_shop(ServeDir, Fix, #{}),
     DownloadOpts = #{dir => DlDir, state_dir => StateDir, name => <<"served.bin">>,
                      size => maps:get(size, Fix), hash => maps:get(root, Fix),
-                     peers => [{{127, 0, 0, 1}, Port}],
+                     peers => [{{127, 0, 0, 1}, Port}], share => Share,
                      tick_ms => 5, connect_timeout_ms => 2000,
                      handshake_timeout_ms => 10000, block_timeout_ms => 10000},
     {ok, D} = edl_ed2k_download:start_link(DownloadOpts),
@@ -80,6 +80,9 @@ second_client_downloads_from_edl() ->
         {ok, OnDisk} = file:read_file(filename:join(DlDir, <<"served.bin">>)),
         ?assertEqual(maps:get(data, Fix), OnDisk),
         ?assertEqual(1, maps:get(files, edl_ed2k_share:status(Share))),
+        %% completing the download registered its own path in the shared index
+        {ok, Shared} = edl_ed2k_share:lookup(Share, maps:get(root, Fix)),
+        ?assertEqual(filename:join(DlDir, <<"served.bin">>), maps:get(path, Shared)),
         %% the upload peer released its slot when the download finished
         ?assert(wait_for(fun() -> maps:get(slots, edl_ed2k_share:status(Share)) =:= 0 end, 2000))
     after
@@ -165,6 +168,66 @@ raw_dialog_and_bounds_test() ->
         ?assert(wait_for(fun() -> maps:get(slots, edl_ed2k_share:status(Share)) =:= 0 end, 2000))
     after
         edl_ed2k_test_client:close(Sock),
+        edl_ed2k_listen:stop(Listen),
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
+max_peers_test() ->
+    Fix = small_file(),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    ok = file:write_file(filename:join(Dir, <<"small.bin">>), maps:get(data, Fix)),
+    {Share, Listen, Port, _} = start_shop(Dir, Fix, #{max_peers => 1}),
+    {ok, A} = edl_ed2k_test_client:connect(Port),
+    try
+        {ok, _} = edl_ed2k_test_client:hello(A, binary:copy(<<16#88>>, 16)),
+        %% the second connection is over the cap: closed right away
+        {ok, B} = edl_ed2k_test_client:connect(Port),
+        ?assertEqual(closed, edl_ed2k_test_client:recv(B, 1000)),
+        edl_ed2k_test_client:close(B),
+        %% once the first peer is gone the listener accepts again
+        edl_ed2k_test_client:close(A),
+        ?assert(wait_for(fun() -> maps:get(peers, edl_ed2k_listen:status(Listen)) =:= 0 end, 2000)),
+        {ok, C} = edl_ed2k_test_client:connect(Port),
+        {ok, _} = edl_ed2k_test_client:hello(C, binary:copy(<<16#99>>, 16)),
+        edl_ed2k_test_client:close(C)
+    after
+        edl_ed2k_test_client:close(A),
+        edl_ed2k_listen:stop(Listen),
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
+peer_close_promotes_queued_test() ->
+    %% the slot holder disconnects: its peer process stops and the share
+    %% promotes the queued client
+    Fix = small_file(),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    ok = file:write_file(filename:join(Dir, <<"small.bin">>), maps:get(data, Fix)),
+    {Share, Listen, Port, _} = start_shop(Dir, Fix, #{upload_slots => 1}),
+    Hash = maps:get(root, Fix),
+    {ok, A} = edl_ed2k_test_client:connect(Port),
+    {ok, B} = edl_ed2k_test_client:connect(Port),
+    try
+        lists:foreach(
+          fun(Sock) ->
+              {ok, _} = edl_ed2k_test_client:hello(Sock, binary:copy(<<16#77>>, 16)),
+              ok = edl_ed2k_test_client:send(Sock, {request_filename, Hash}),
+              {ok, _} = edl_ed2k_test_client:recv_match(
+                          Sock, fun({req_filename_answer, _, _}) -> true; (_) -> false end, 2000)
+          end, [A, B]),
+        ok = edl_ed2k_test_client:send(A, {start_upload_req, Hash}),
+        {ok, accept_upload_req} =
+            edl_ed2k_test_client:recv_match(A, fun(accept_upload_req) -> true; (_) -> false end, 2000),
+        ok = edl_ed2k_test_client:send(B, {start_upload_req, Hash}),
+        {ok, {queue_ranking, 1}} =
+            edl_ed2k_test_client:recv_match(B, fun({queue_ranking, _}) -> true; (_) -> false end, 2000),
+        %% A drops its connection; its peer process exits and releases the slot
+        edl_ed2k_test_client:close(A),
+        ?assertEqual({ok, accept_upload_req},
+                     edl_ed2k_test_client:recv_match(B, fun(accept_upload_req) -> true; (_) -> false end, 3000))
+    after
+        edl_ed2k_test_client:close(B),
         edl_ed2k_listen:stop(Listen),
         edl_ed2k_share:stop(Share),
         edl_ed2k_test_server:rm_rf(Dir)

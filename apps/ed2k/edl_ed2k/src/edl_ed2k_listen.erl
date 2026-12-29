@@ -12,6 +12,8 @@
 -define(DEFAULT_PORT, 4662).
 -define(DEFAULT_MAX_PEERS, 128).
 -define(DEFAULT_HANDSHAKE_TIMEOUT_MS, 10000).
+-define(DEFAULT_SEND_TIMEOUT_MS, 10000).
+-define(DEFAULT_IDLE_TIMEOUT_MS, 300000).
 
 -record(state, {
     listen :: gen_tcp:socket(),
@@ -26,7 +28,8 @@
 %% Opts: #{name => atom() | undefined (default edl_ed2k_listen),
 %%         port => 0..65535 (default 4662), ip => ip tuple (default any),
 %%         share => pid() | undefined, max_peers => pos_integer(),
-%%         my_hash, my_id, my_port, nickname, handshake_timeout_ms,
+%%         my_hash, my_id, my_port (default: the bound port), nickname,
+%%         handshake_timeout_ms, send_timeout_ms, idle_timeout_ms,
 %%         upload_rate => bytes/sec (0 = unlimited)}
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() ->
@@ -49,7 +52,7 @@ status(Server) ->
 
 -spec stop(gen_server:server_ref()) -> ok.
 stop(Server) ->
-    _ = try gen_server:stop(Server) catch _:_ -> ok end,
+    _ = try gen_server:stop(Server, normal, 5000) catch _:_ -> ok end,
     ok.
 
 %% --- gen_server --------------------------------------------------------------
@@ -67,12 +70,18 @@ init(Opts) ->
             {ok, Actual} = inet:port(Listen),
             PeerOpts = maps:merge(
                          #{share => Share,
+                           %% advertises the port this listener really bound
+                           my_port => Actual,
                            handshake_timeout_ms => maps:get(handshake_timeout_ms, Opts,
                                                             ?DEFAULT_HANDSHAKE_TIMEOUT_MS),
+                           send_timeout_ms => maps:get(send_timeout_ms, Opts,
+                                                       ?DEFAULT_SEND_TIMEOUT_MS),
+                           idle_timeout_ms => maps:get(idle_timeout_ms, Opts,
+                                                       ?DEFAULT_IDLE_TIMEOUT_MS),
                            upload_rate => maps:get(upload_rate, Opts, 0)},
                          maps:with([my_hash, my_id, my_port, nickname], Opts)),
             Self = self(),
-            Acceptor = spawn(fun() -> accept_loop(Listen, Self) end),
+            Acceptor = spawn_link(fun() -> accept_loop(Listen, Self) end),
             {ok, #state{listen = Listen, port = Actual, share = Share,
                         peer_opts = PeerOpts, acceptor = Acceptor, max_peers = MaxPeers}};
         {error, Reason} ->
@@ -117,11 +126,19 @@ handle_info({accepted, Sock}, S) ->
     end;
 handle_info({'DOWN', Ref, process, _Pid, _Reason}, S) ->
     {noreply, S#state{peers = maps:remove(Ref, S#state.peers)}};
+handle_info({'EXIT', Acceptor, Reason}, S = #state{acceptor = Acceptor}) ->
+    %% the acceptor never exits on its own (transient accept errors are
+    %% retried): let the supervisor see it and restart the listener
+    {stop, {acceptor, Reason}, S};
 handle_info(_Info, S) ->
     {noreply, S}.
 
 terminate(_Reason, S) ->
     _ = try gen_tcp:close(S#state.listen) catch _:_ -> ok end,
+    case S#state.acceptor of
+        undefined -> ok;
+        Acc -> exit(Acc, kill)
+    end,
     lists:foreach(fun(Peer) -> edl_ed2k_peer:stop(Peer) end, maps:values(S#state.peers)),
     ok.
 
