@@ -46,6 +46,8 @@
 -define(DEFAULT_BOOTSTRAP, [{<<"router.bittorrent.com">>, 6881},
                             {<<"router.utorrent.com">>, 6881},
                             {<<"dht.transmissionbt.com">>, 6881}]).
+-define(IP_VOTES, 3).                       %% distinct responders that must agree on our address (BEP-42)
+-define(ID_CHANGE_COOLDOWN, 10 * 60 * 1000). %% at most one node ID change per window
 -define(ID_FILE, <<"dht.id">>).
 
 -type addr() :: inet:ip_address().
@@ -90,6 +92,9 @@
     serving = #{} :: #{binary() => [peer()]},
     secrets :: {binary(), binary()},
     secret_rotated :: integer(),
+    %% BEP-42: our address as responders reported it in `ip`, by voter
+    ip_votes = #{} :: #{addr() => #{peer() => true}},
+    id_changed = undefined :: integer() | undefined,
     refreshed = #{} :: #{non_neg_integer() => integer()},
     tick :: reference() | undefined
 }).
@@ -352,21 +357,21 @@ code_change(_OldVsn, S, _Extra) ->
 %%-----------------------------------------------------------------------------
 
 on_datagram(Data, Addr, Port, S) ->
-    case edl_bt_krpc:decode(Data) of
-        {ok, {response, Tid, Response}} -> handle_response(Tid, Response, Addr, Port, S);
-        {ok, {error, Tid, _Code, _Msg}} -> handle_remote_error(Tid, Addr, Port, S);
-        {ok, {query, Tid, Query}} -> handle_query(Tid, Query, Addr, Port, S);
+    case edl_bt_krpc:decode_ip(Data) of
+        {ok, {response, Tid, Response}, Ip} -> handle_response(Tid, Response, Ip, Addr, Port, S);
+        {ok, {error, Tid, _Code, _Msg}, Ip} -> handle_remote_error(Tid, Ip, Addr, Port, S);
+        {ok, {query, Tid, Query}, _Ip} -> handle_query(Tid, Query, Addr, Port, S);
         {error, _Reason} -> S
     end.
 
 %% A response counts only for the transaction it names and only from the
 %% address the query went to; anything else is spoofed or stale.
-handle_response(Tid, Response, Addr, Port, #state{transactions = Txs} = S) ->
+handle_response(Tid, Response, Ip, Addr, Port, #state{transactions = Txs} = S) ->
     case maps:find(Tid, Txs) of
         {ok, #{to := To} = Tx} when To =:= {Addr, Port} ->
             _ = erlang:cancel_timer(maps:get(timer, Tx)),
             {Id, Token, Peers, Nodes} = response_parts(Response),
-            S1 = observe(Id, Addr, Port, S#state{transactions = maps:remove(Tid, Txs)}),
+            S1 = learn_ip(Ip, {Addr, Port}, observe(Id, Addr, Port, S#state{transactions = maps:remove(Tid, Txs)})),
             case maps:get(kind, Tx) of
                 lookup ->
                     lookup_answer(maps:get(ref, Tx), {Id, Addr, Port}, Token, Peers, Nodes, S1);
@@ -386,11 +391,12 @@ response_parts({get_peers, Id, Token, Peers, Nodes}) -> {Id, Token, Peers, Nodes
 
 %% An error reply still resolves the transaction; its sender proved alive
 %% but its ID is not learned.
-handle_remote_error(Tid, Addr, Port, #state{transactions = Txs} = S) ->
+handle_remote_error(Tid, Ip, Addr, Port, #state{transactions = Txs} = S) ->
     case maps:find(Tid, Txs) of
         {ok, #{to := {Addr, Port}} = Tx} ->
             _ = erlang:cancel_timer(maps:get(timer, Tx)),
-            S1 = S#state{transactions = maps:remove(Tid, Txs)},
+            %% an enforcing node's error reply still tells us our address
+            S1 = learn_ip(Ip, {Addr, Port}, S#state{transactions = maps:remove(Tid, Txs)}),
             case Tx of
                 #{kind := lookup, ref := Ref} ->
                     lookup_answer(Ref, {maps:get(id, Tx, undefined), Addr, Port}, undefined, [], [], S1);
@@ -404,12 +410,12 @@ handle_remote_error(Tid, Addr, Port, #state{transactions = Txs} = S) ->
             S
     end.
 
-%% BEP-42: a query from an ID that does not belong to its address is
-%% ignored (and never enters the table); local addresses are exempt.
+%% BEP-42: queries are always serviced; an ID that does not belong to its
+%% address only costs the sender its place in the routing table (observe/4
+%% decides that; local addresses are exempt).
 handle_query(Tid, Query, Addr, Port, #state{id = OwnId} = S) ->
     %% the sender's ID is the second element of every query shape
-    Id = element(2, Query),
-    case Id =/= OwnId andalso compliant(Id, Addr) of
+    case element(2, Query) =/= OwnId of
         true -> answer(Tid, Query, Addr, Port, S);
         false -> S
     end.
@@ -439,8 +445,9 @@ answer(Tid, {announce_peer, Id, InfoHash, PortN, Token, Implied}, Addr, Port, S)
 closest_except(#state{table = T}, Target, Except) ->
     [{Id, A, P} || {Id, A, P, _} <- edl_bt_dht_table:closest(T, Target, ?K), Id =/= Except].
 
+%% Replies carry the requestor's address as we see it (BEP-42 `ip`).
 reply(Msg, Addr, Port, #state{sock = Sock} = S) ->
-    case gen_udp:send(Sock, Addr, Port, edl_bt_krpc:encode(Msg)) of
+    case gen_udp:send(Sock, Addr, Port, edl_bt_krpc:encode(Msg, #{ip => {Addr, Port}})) of
         ok ->
             ok;
         {error, Reason} ->
@@ -712,6 +719,47 @@ finish_lookup(#lookup{ref = Ref, timer = Timer, client = Client, info_hash = IH,
     end.
 
 %%-----------------------------------------------------------------------------
+%% External address (BEP-42 `ip`)
+%%-----------------------------------------------------------------------------
+
+%% Responders name our address as they see it; a single node is not to be
+%% trusted, so the address is adopted once IP_VOTES distinct responders
+%% agree, and a local address (seen by a LAN peer) is never adopted.
+learn_ip(undefined, _Responder, S) ->
+    S;
+learn_ip({Ip, _}, Responder, #state{ip_votes = Votes, id_ip = IdIp} = S) ->
+    case edl_bt_dht_id:local(Ip) orelse Ip =:= IdIp of
+        true ->
+            S;
+        false ->
+            Before = maps:get(Ip, Votes, #{}),
+            Voters = Before#{Responder => true},
+            S1 = S#state{ip_votes = Votes#{Ip => Voters}},
+            case map_size(Voters) >= ?IP_VOTES andalso cooldown_over(S1) of
+                true -> adopt_ip(Ip, S1);
+                false -> S1
+            end
+    end.
+
+cooldown_over(#state{id_changed = undefined}) ->
+    true;
+cooldown_over(#state{id_changed = At}) ->
+    now_ms() - At >= ?ID_CHANGE_COOLDOWN.
+
+%% A new external address means a new node ID, persisted for the next start;
+%% the known nodes stay, re-filed under the new ID's buckets.
+adopt_ip(Ip, #state{table = T, state_dir = StateDir} = S) ->
+    {Id, Ip} = create_id(filename:join(StateDir, ?ID_FILE), Ip),
+    logger:info("edl: DHT node ID regenerated for a newly confirmed external address", []),
+    T2 = lists:foldl(fun({Nid, A, P}, Acc) ->
+                             case edl_bt_dht_table:insert(Acc, {Nid, A, P}, now_ms()) of
+                                 {ok, A2} -> A2;
+                                 {full, _, A2} -> A2
+                             end
+                     end, edl_bt_dht_table:new(Id), edl_bt_dht_table:entries(T)),
+    S#state{id = Id, id_ip = Ip, table = T2, ip_votes = #{}, id_changed = now_ms()}.
+
+%%-----------------------------------------------------------------------------
 %% Tokens and the announce store
 %%-----------------------------------------------------------------------------
 
@@ -840,9 +888,10 @@ random_in_bucket(OwnId, Index) ->
     <<_:Index/bits, _:1, Rest/bits>> = crypto:strong_rand_bytes(20),
     <<Keep:Index, (1 - Bit):1, Rest/bits>>.
 
-build_status(#state{id = Id, port = Port, table = T, transactions = Txs, lookups = Lookups,
+build_status(#state{id = Id, id_ip = IdIp, port = Port, table = T, transactions = Txs, lookups = Lookups,
                     announces = A, serving = Serving, bootstrap_addrs = Addrs}) ->
     #{id => edl_hex:encode(Id),
+      external_ip => IdIp,
       port => Port,
       nodes => edl_bt_dht_table:size(T),
       node_ids => lists:sort([edl_hex:encode(Nid) || {Nid, _, _, _} <- edl_bt_dht_table:closest(T, Id, 160 * ?K)]),

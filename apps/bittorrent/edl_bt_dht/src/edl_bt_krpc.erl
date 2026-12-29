@@ -9,7 +9,7 @@
 %% no clock, no randomness; transactions and sockets belong to the node.
 -module(edl_bt_krpc).
 
--export([encode/1, decode/1]).
+-export([encode/1, encode/2, decode/1, decode_ip/1]).
 -export([compact_nodes/1, parse_nodes/2, compact_peer/1, parse_peer/1, distance/2, max_nodes/0]).
 
 -type node_id() :: binary().
@@ -46,18 +46,31 @@ max_nodes() -> ?MAX_NODES.
 %%-----------------------------------------------------------------------------
 
 -spec encode(message()) -> binary().
-encode({query, Tid, Query}) ->
+encode(Msg) ->
+    encode(Msg, #{}).
+
+%% Opts: #{ip => {ipv4(), udp_port()}} — the requestor's address as we see
+%% it, published in the top-level `ip` field of a response or error reply
+%% (BEP-42) so the requestor can learn its external address. Every other
+%% key is ignored.
+-spec encode(message(), map()) -> binary().
+encode({query, Tid, Query}, _Opts) ->
     {Method, Args} = encode_query(Query),
     edl_bt_bencode:encode_bin(#{<<"a">> => Args, <<"q">> => Method,
                                 <<"t">> => Tid, <<"y">> => <<"q">>});
-encode({response, Tid, Response}) ->
+encode({response, Tid, Response}, Opts) ->
     %% nodes is the one field a response may carry in bulk: trim it until
     %% the whole message fits one datagram
-    fit_message(#{<<"r">> => encode_response(Response),
-                  <<"t">> => Tid, <<"y">> => <<"r">>});
-encode({error, Tid, Code, Message}) ->
-    edl_bt_bencode:encode_bin(#{<<"e">> => [Code, Message],
-                                <<"t">> => Tid, <<"y">> => <<"e">>}).
+    fit_message(with_ip(#{<<"r">> => encode_response(Response),
+                          <<"t">> => Tid, <<"y">> => <<"r">>}, Opts));
+encode({error, Tid, Code, Message}, Opts) ->
+    edl_bt_bencode:encode_bin(with_ip(#{<<"e">> => [Code, Message],
+                                        <<"t">> => Tid, <<"y">> => <<"e">>}, Opts)).
+
+with_ip(Msg, #{ip := Req}) ->
+    Msg#{<<"ip">> => compact_peer(Req)};
+with_ip(Msg, _Opts) ->
+    Msg.
 
 fit_message(Msg) ->
     Bin = edl_bt_bencode:encode_bin(Msg),
@@ -152,15 +165,27 @@ ipv4({A, B, C, D}) -> <<A, B, C, D>>.
 %%-----------------------------------------------------------------------------
 
 -spec decode(binary()) -> {ok, message()} | {error, term()}.
-decode(Bin) when byte_size(Bin) > ?MAX_MESSAGE ->
-    {error, {message_too_large, byte_size(Bin)}};
 decode(Bin) when is_binary(Bin) ->
+    case decode_ip(Bin) of
+        {ok, Msg, _Ip} -> {ok, Msg};
+        {error, Reason} -> {error, Reason}
+    end;
+decode(_) ->
+    {error, not_a_binary}.
+
+%% As decode/1, plus the top-level `ip` field a responder may add to a
+%% response or error reply (BEP-42): our address as the responder saw it,
+%% 6 bytes for IPv4. Absent, IPv6 (18 bytes) or malformed gives undefined.
+-spec decode_ip(binary()) -> {ok, message(), {ipv4(), udp_port()} | undefined} | {error, term()}.
+decode_ip(Bin) when byte_size(Bin) > ?MAX_MESSAGE ->
+    {error, {message_too_large, byte_size(Bin)}};
+decode_ip(Bin) when is_binary(Bin) ->
     case edl_bt_bencode:decode(Bin) of
         {ok, Dict, <<>>} when is_map(Dict) ->
             case {field(Dict, <<"t">>, fun tid/1), field(Dict, <<"y">>, fun kind/1)} of
-                {{ok, Tid}, {ok, <<"q">>}} -> decode_query(Dict, Tid);
-                {{ok, Tid}, {ok, <<"r">>}} -> decode_response(Dict, Tid);
-                {{ok, Tid}, {ok, <<"e">>}} -> decode_error(Dict, Tid);
+                {{ok, Tid}, {ok, <<"q">>}} -> attach_ip(decode_query(Dict, Tid), Dict);
+                {{ok, Tid}, {ok, <<"r">>}} -> attach_ip(decode_response(Dict, Tid), Dict);
+                {{ok, Tid}, {ok, <<"e">>}} -> attach_ip(decode_error(Dict, Tid), Dict);
                 _ -> {error, {bad_krpc, Dict}}
             end;
         {ok, _, _} ->
@@ -168,8 +193,16 @@ decode(Bin) when is_binary(Bin) ->
         {error, Reason} ->
             {error, Reason}
     end;
-decode(_) ->
+decode_ip(_) ->
     {error, not_a_binary}.
+
+attach_ip({ok, Msg}, Dict) ->
+    {ok, Msg, parse_ip(maps:get(<<"ip">>, Dict, undefined))};
+attach_ip({error, Reason}, _Dict) ->
+    {error, Reason}.
+
+parse_ip(<<A, B, C, D, Port:16>>) -> {{A, B, C, D}, Port};
+parse_ip(_Other) -> undefined.
 
 tid(Bin) when is_binary(Bin), byte_size(Bin) > 0, byte_size(Bin) =< 20 -> {ok, Bin};
 tid(_) -> {error, bad_transaction_id}.

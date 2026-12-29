@@ -85,6 +85,22 @@ error_test() ->
     ?assertEqual(Bin, edl_bt_krpc:encode({error, <<"aa">>, 201, <<"A Generic Error Ocurred">>})),
     ok.
 
+%% BEP-42: every reply may name the requestor's address top-level so it can
+%% learn its external address; absent, IPv6 or malformed decodes as undefined.
+ip_field_test() ->
+    Me = {{124, 31, 75, 21}, 6881},
+    R = edl_bt_krpc:encode({response, <<"aa">>, {ping, ?ID1}}, #{ip => Me}),
+    ?assertMatch({ok, {response, <<"aa">>, {ping, ?ID1}}, Me}, edl_bt_krpc:decode_ip(R)),
+    ?assertMatch({ok, {response, <<"aa">>, {ping, ?ID1}}}, edl_bt_krpc:decode(R)),
+    E = edl_bt_krpc:encode({error, <<"aa">>, 203, <<"Protocol Error">>}, #{ip => Me}),
+    ?assertMatch({ok, {error, <<"aa">>, 203, _}, Me}, edl_bt_krpc:decode_ip(E)),
+    ?assertMatch({ok, _, undefined}, edl_bt_krpc:decode_ip(edl_bt_krpc:encode({response, <<"aa">>, {ping, ?ID1}}))),
+    Top = fun(Ip) -> edl_bt_bencode:encode_bin(#{<<"r">> => #{<<"id">> => ?ID1}, <<"t">> => <<"aa">>,
+                                                 <<"y">> => <<"r">>, <<"ip">> => Ip}) end,
+    ?assertMatch({ok, _, undefined}, edl_bt_krpc:decode_ip(Top(binary:copy(<<0>>, 18)))),
+    ?assertMatch({ok, _, undefined}, edl_bt_krpc:decode_ip(Top(<<"junk">>))),
+    ok.
+
 %% Every field is untrusted: malformed shapes are {error, _}, never a crash.
 malformed_test() ->
     [?assertMatch({error, _}, edl_bt_krpc:decode(B))

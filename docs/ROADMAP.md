@@ -507,9 +507,12 @@ started by `edl_engine_sup` behind `edl_dht.enabled` / `edl_dht.port` /
 peers up and announce through it (never when private, BEP-27), answer
 get_peers with their connected peers, set the DHT handshake bit and feed
 `dht_port` to the node; a trackerless magnet download through a loopback
-DHT passes (`edl_engine_tests:dht_test_`). Still open: reading the BEP-5
-`ip` field to learn the external address (today it must be configured for
-a BEP-42-compliant ID).
+DHT passes (`edl_engine_tests:dht_test_`). The BEP-42 `ip` field is read from
+every reply and published in our own: three distinct responders must agree
+on the node's external address before a compliant ID is generated and
+persisted (at most one change per 10 minutes; a local address is never
+adopted), and queries from non-compliant IDs are serviced as the BEP
+requires, only without a place in the routing table.
 
 ### Acceptance
 

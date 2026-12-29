@@ -135,7 +135,7 @@ A systemd unit for Linux lives in `packaging/systemd/`.
 | `edl_dht.enabled` | `true` | run a BitTorrent DHT node (BEP-5/42): trackerless peer discovery for non-private torrents |
 | `edl_dht.port` | `edl_engine.listen_port` | UDP port of the DHT node (0 = ephemeral; falls back to an ephemeral port when busy) |
 | `edl_dht.bootstrap` | `router.bittorrent.com:6881`, `router.utorrent.com:6881`, `dht.transmissionbt.com:6881` | routers contacted when the routing table is thin |
-| `edl_dht.external_ip` | unset | the node's public IPv4 address: the node ID is generated per BEP-42 for it (persisted under `state_dir`); unset means a random ID, which strict public nodes may ignore |
+| `edl_dht.external_ip` | unset | the node's public IPv4 address: the node ID is generated per BEP-42 for it (persisted under `state_dir`). Unset means a random ID until three DHT responders agree on the address (BEP-42 `ip` field), when a compliant ID is generated; strict public nodes may ignore a random ID until then |
 | `edl_api.ip` | `{127,0,0,1}` | API bind address |
 | `edl_api.port` | `37878` | API port (outside common ephemeral ranges) |
 | `edl_api.max_body` | `20000000` | maximum request body bytes; larger uploads get 413 |
@@ -266,10 +266,9 @@ clients (e.g. transmission-daemon) are planned for CI.
 
 ## Current limitations (honest list)
 
-- **No PEX yet** (M7). The DHT node runs by default but its node ID is
-  random until `edl_dht.external_ip` names the node's public address
-  (BEP-42), so strict public nodes may ignore it until then; the DHT
-  `ip` field for learning that address is not read yet.
+- The DHT node ID is random until `edl_dht.external_ip` is set or three
+  DHT responders agree on the node's public address (BEP-42 `ip` field);
+  strict public nodes may ignore a random ID until then.
   Fast-extension codecs are present but not wired into transfers.
 - **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
   layers are not implemented yet (M8).

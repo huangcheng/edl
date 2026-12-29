@@ -142,7 +142,7 @@ recv(Sock, Tid) ->
 node_test_() ->
     [?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_token),
      ?NET_TEST(t_spoofed_source), ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence),
-     ?NET_TEST(t_port_publish),
+     ?NET_TEST(t_port_publish), ?NET_TEST(t_learn_ip),
      ?NET_TEST(t_busy), ?NET_TEST(t_status)].
 
 %% Bootstrap, get_peers, announce_peer with the tokens the looked-up nodes
@@ -420,6 +420,77 @@ t_port_publish() ->
         cleanup()
     end.
 
+%% BEP-42: responders name our address in `ip`; three distinct responders
+%% must agree before it is adopted and the node ID regenerated for it, a
+%% local address is never adopted, and a second change waits out the
+%% cooldown. The adopted address and ID persist.
+t_learn_ip() ->
+    Dir = mk_tmp_dir(),
+    put(dht_dirs, [Dir | dirs()]),
+    Public = {124, 31, 75, 21},
+    Other = {21, 75, 31, 124},
+    A = start(edl_dht_test_a, [], #{state_dir => Dir}),
+    try
+        Socks = [raw() || _ <- lists:seq(1, 5)],
+        try
+            %% two agreeing responders are not enough
+            [begin
+                 {S, Port} = lists:nth(N, Socks),
+                 ok = edl_bt_dht_node:add_node(A, {127, 0, 0, 1}, Port),
+                 {ok, _, {query, Tid, {ping, _}}} = recv_any(S),
+                 ok = gen_udp:send(S, {127, 0, 0, 1}, maps:get(port, status(A)),
+                                   edl_bt_krpc:encode({response, Tid, {ping, ?ID(N)}}, #{ip => {Public, 6881}}))
+             end || N <- [1, 2]],
+            ok = wait(fun() -> maps:get(nodes, status(A)) =:= 2 end, 3000),
+            ?assertEqual(undefined, maps:get(external_ip, status(A))),
+            %% the third distinct responder adopts the address and regenerates the ID
+            {S3, Port3} = lists:nth(3, Socks),
+            ok = edl_bt_dht_node:add_node(A, {127, 0, 0, 1}, Port3),
+            {ok, _, {query, Tid3, {ping, _}}} = recv_any(S3),
+            ok = gen_udp:send(S3, {127, 0, 0, 1}, maps:get(port, status(A)),
+                              edl_bt_krpc:encode({response, Tid3, {ping, ?ID(3)}}, #{ip => {Public, 6881}})),
+            ok = wait(fun() -> maps:get(external_ip, status(A)) =:= Public end, 3000),
+            {ok, IdBin} = edl_hex:decode(maps:get(id, status(A))),
+            ?assert(edl_bt_dht_id:valid(IdBin, Public)),
+            ?assertEqual(3, maps:get(nodes, status(A))),
+            %% a local address is never adopted, whatever the votes
+            {S4, Port4} = lists:nth(4, Socks),
+            ok = edl_bt_dht_node:add_node(A, {127, 0, 0, 1}, Port4),
+            {ok, _, {query, Tid4, {ping, _}}} = recv_any(S4),
+            ok = gen_udp:send(S4, {127, 0, 0, 1}, maps:get(port, status(A)),
+                              edl_bt_krpc:encode({response, Tid4, {ping, ?ID(4)}}, #{ip => {{10, 0, 0, 5}, 6881}})),
+            ok = wait(fun() -> maps:get(nodes, status(A)) =:= 4 end, 3000),
+            ?assertEqual(Public, maps:get(external_ip, status(A))),
+            %% three votes for another address change nothing within the cooldown
+            [begin
+                 {S, Port} = lists:nth(N, Socks),
+                 ok = edl_bt_dht_node:add_node(A, {127, 0, 0, 1}, Port),
+                 {ok, _, {query, T, {ping, _}}} = recv_any(S),
+                 ok = gen_udp:send(S, {127, 0, 0, 1}, maps:get(port, status(A)),
+                                   edl_bt_krpc:encode({response, T, {ping, ?ID(N)}}, #{ip => {Other, 6881}}))
+             end || N <- [1, 2, 3]],
+            timer:sleep(100),
+            ?assertEqual(Public, maps:get(external_ip, status(A))),
+            ?assertEqual(IdBin, case edl_hex:decode(maps:get(id, status(A))) of {ok, B} -> B end),
+            IdAfter = maps:get(id, status(A)),
+            ok = gen_server:stop(A),
+            %% the adopted address and ID survive a restart
+            A2 = start(edl_dht_test_a, [], #{state_dir => Dir}),
+            try
+                ?assertEqual(Public, maps:get(external_ip, status(A2))),
+                ?assertEqual(IdAfter, maps:get(id, status(A2))),
+                ok
+            after
+                stop(A2)
+            end
+        after
+            [gen_udp:close(S) || {S, _} <- Socks]
+        end
+    after
+        stop(A),
+        cleanup()
+    end.
+
 %% Lookups are bounded: a ninth concurrent one is refused.
 t_busy() ->
     A = start(edl_dht_test_a, [{{127, 0, 0, 1}, 1}]),
@@ -441,10 +512,11 @@ t_status() ->
     A = start(edl_dht_test_a, []),
     try
         S = status(A),
-        ?assertEqual([announced, bootstrap, id, lookups, node_ids, nodes, port, serving, transactions],
+        ?assertEqual([announced, bootstrap, external_ip, id, lookups, node_ids, nodes, port, serving, transactions],
                      lists:sort(maps:keys(S))),
         ?assertEqual(40, byte_size(maps:get(id, S))),
         ?assert(is_integer(maps:get(port, S)) andalso maps:get(port, S) > 0),
+        ?assertEqual(undefined, maps:get(external_ip, S)),
         ?assertEqual([], maps:get(bootstrap, S)),
         ?assertEqual(#{}, maps:get(announced, S)),
         ok

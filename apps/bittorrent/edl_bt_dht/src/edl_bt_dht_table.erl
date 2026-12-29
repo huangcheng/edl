@@ -9,7 +9,8 @@
 %% Entry: {Id, Addr, Port, LastSeenMs}
 -module(edl_bt_dht_table).
 
--export([bucket_index/2, closest/3, contains/2, insert/3, new/1, oldest/2, remove/2, size/1, stale/2, touch/3]).
+-export([bucket_index/2, closest/3, contains/2, entries/1, insert/3, new/1, oldest/2, remove/2, size/1,
+         stale/2, touch/3]).
 -export_type([entry/0, id/0, table/0]).
 
 -define(K, 8).
@@ -96,6 +97,11 @@ closest(#{buckets := Buckets}, Target, K) ->
 closest(Entries, Target, K) when byte_size(Target) =:= 20 ->
     Sorted = lists:sort([{edl_bt_krpc:distance(Id, Target), E} || {Id, _, _, _} = E <- Entries]),
     [E || {_, E} <- lists:sublist(Sorted, K)].
+
+%% Every entry as {Id, Addr, Port}, nearest first is not implied.
+-spec entries(table()) -> [{id(), inet:ip_address(), inet:port_number()}].
+entries(#{buckets := Buckets}) ->
+    [{Id, A, P} || B <- maps:values(Buckets), {Id, A, P, _} <- B].
 
 -spec size(table()) -> non_neg_integer().
 size(#{buckets := Buckets}) ->
