@@ -365,7 +365,7 @@ encode_message({found_sources, Hash, Sources}) when byte_size(Hash) =:= 16,
                                                     length(Sources) =< 255 ->
     {edonkey, ?OP_FOUNDSOURCES,
      <<Hash:16/binary, (length(Sources)):8,
-       (iolist_to_binary([<<Id:32/little, Port:16/little>> || {Id, Port} <- Sources]))/binary>>};
+       (iolist_to_binary([encode_source(S) || S <- Sources]))/binary>>};
 
 %% Client-connection messages, eDonkey namespace.
 encode_message({hello, Hash, Id, Port, Tags}) when byte_size(Hash) =:= 16 ->
@@ -465,6 +465,10 @@ encode_message({request_parts_i64, Hash, Ranges}) when byte_size(Hash) =:= 16 ->
 
 encode_ip_port({<<_:4/binary>> = Ip, Port}) when is_integer(Port), Port >= 0, Port =< 65535 ->
     <<Ip/binary, Port:16/little>>.
+
+encode_source({Id, Port}) when is_integer(Id), Id >= 0, Id =< 16#FFFFFFFF,
+                               is_integer(Port), Port >= 0, Port =< 65535 ->
+    <<Id:32/little, Port:16/little>>.
 
 encode_file_entry({Hash, Id, Port, Tags}) when byte_size(Hash) =:= 16 ->
     <<Hash:16/binary, Id:32/little, Port:16/little,

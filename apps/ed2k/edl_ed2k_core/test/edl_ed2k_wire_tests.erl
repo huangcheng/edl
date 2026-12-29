@@ -170,6 +170,15 @@ golden_found_sources_test() ->
     ?assertEqual(Expected, edl_ed2k_wire:encode({found_sources, ?HASH, Sources})),
     ?assertEqual({ok, {found_sources, ?HASH, Sources}}, decode_server_frame(Expected)).
 
+found_sources_bounds_test() ->
+    %% out-of-range source fields have no wire form and are refused on encode
+    ?assertError(function_clause,
+                 edl_ed2k_wire:encode({found_sources, ?HASH, [{1, 70000}]})),
+    ?assertError(function_clause,
+                 edl_ed2k_wire:encode({found_sources, ?HASH, [{16#100000000, 1}]})),
+    ?assertError(function_clause,
+                 edl_ed2k_wire:encode({found_sources, ?HASH, [{-1, 1}]})).
+
 golden_callback_requested_test() ->
     Expected = <<16#E3, 16#07, 16#00, 16#00, 16#00, 16#35, 16#0A, 16#00, 16#00, 16#05, 16#36, 16#12>>,
     ?assertEqual(Expected, edl_ed2k_wire:encode({callback_requested, <<10, 0, 0, 5>>, 4662})),

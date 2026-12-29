@@ -1,0 +1,615 @@
+%% eD2k server link: keeps one TCP connection to an eD2k server from the
+%% configured list, logs in, tracks the assigned client ID, publishes the
+%% wanted files and asks for their sources, and feeds deduplicated found
+%% sources to subscribers.
+%%
+%% A rejected or dead server rotates to the next configured entry with
+%% exponential backoff (reset after a successful login); every close, send
+%% failure and protocol error lands back in the disconnected state, and bad
+%% server data closes the connection instead of crashing the process, so a
+%% server going down never affects a download.
+%%
+%% Reference (aMule master, 2026-12-29):
+%%   ServerConnect.cpp    LOGINREQUEST: client hash, id 0, port, four tags
+%%                        (CT_NAME, CT_VERSION = 0x3C from ClientVersion.h,
+%%                        CT_SERVER_FLAGS, CT_EMULE_VERSION); an empty
+%%                        OFFERFILES (count 0) is the keepalive
+%%   SharedFileList.cpp   OFFERFILES publishes files; offered-file entries
+%%                        from KnownFile.cpp: hash, id, port, filename,
+%%                        filesize (+ filesize-high for >4 GiB); an
+%%                        incomplete file may use the 0xFCFCFCFC/0xFCFC
+%%                        marker when the server advertises compression
+%%   ServerSocket.cpp     IDCHANGE: id, optional TCP flags, optional aux port
+%%   NetworkFunctions.h   IsLowID: id < 0x01000000 (16777216)
+%%
+%% The client hash is persisted in <state_dir>/ed2k.hash (16 raw bytes) so
+%% the server sees the same user across restarts.
+%%
+%% Wanted files (`want/2,3`) are offered and their sources asked right after
+%% login and again every ask_interval_ms; subscribers receive
+%%   {ed2k_sources, Hash, [{Id, Port}]}   newly found, deduplicated sources
+%%   {ed2k_callback_requested, Ip, Port}  Ip is the 4 wire bytes
+-module(edl_ed2k_server).
+-behaviour(gen_server).
+
+-include_lib("edl_ed2k_core/include/edl_ed2k_wire.hrl").
+
+-export([start_link/0, start_link/1,
+         want/3, want/4,
+         unwant/2,
+         subscribe/2, unsubscribe/2,
+         request_callback/2,
+         sources/2,
+         status/0, status/1]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+
+%% Client software byte for CT_EMULE_VERSION: SO_COMPAT_UNK << 24 with a
+%% version built as aMule's make_full_ed2k_version(0, 1, 0) = 0x400
+%% (OtherFunctions.h: (major << 17) | (minor << 10) | (update << 7)).
+-define(EDL_CLIENT_VERSION, ((16#FF bsl 24) bor (1 bsl 10))).
+-define(EDONKEY_VERSION, 16#3C).
+-define(LOW_ID_LIMIT, 16#01000000).
+-define(FILE_INCOMPLETE_ID, 16#FCFCFCFC).
+-define(FILE_INCOMPLETE_PORT, 16#FCFC).
+
+-define(MAX_SUBSCRIBERS, 256).
+-define(MAX_WANTED, 256).
+-define(MAX_NAME, 1024).
+
+-define(DEFAULT_BACKOFF_MS, 1000).
+-define(DEFAULT_BACKOFF_MAX_MS, 60000).
+-define(DEFAULT_CONNECT_TIMEOUT_MS, 5000).
+-define(DEFAULT_LOGIN_TIMEOUT_MS, 10000).
+-define(DEFAULT_KEEPALIVE_MS, 60000).
+-define(DEFAULT_ASK_INTERVAL_MS, 600000).
+-define(DEFAULT_OFFER_INTERVAL_MS, 600000).
+-define(DEFAULT_TICK_MS, 1000).
+-define(DEFAULT_MAX_SOURCES, 500).
+
+-record(state, {
+    servers :: [{term(), inet:port_number()}],
+    next_index = 0 :: non_neg_integer(),
+    current = undefined :: {term(), inet:port_number()} | undefined,
+    sock = undefined :: gen_tcp:socket() | undefined,
+    phase = disconnected :: disconnected | waiting_login | connected,
+    buffer = <<>> :: binary(),
+    client_id = undefined :: non_neg_integer() | undefined,
+    server_flags = undefined :: non_neg_integer() | undefined,
+    server_users = undefined :: non_neg_integer() | undefined,
+    server_files = undefined :: non_neg_integer() | undefined,
+    last_error = undefined :: term(),
+    attempts = 0 :: non_neg_integer(),
+    client_hash :: binary(),
+    port :: inet:port_number(),
+    nickname :: binary(),
+    state_dir :: binary(),
+    backoff_ms :: pos_integer(),
+    backoff_max_ms :: pos_integer(),
+    connect_timeout_ms :: pos_integer(),
+    login_timeout_ms :: pos_integer(),
+    keepalive_ms :: pos_integer(),
+    ask_interval_ms :: pos_integer(),
+    offer_interval_ms :: pos_integer(),
+    tick_ms :: pos_integer(),
+    tick_ref = undefined :: reference() | undefined,
+    login_ref = undefined :: reference() | undefined,
+    last_send = 0 :: integer(),
+    last_offer = 0 :: integer(),
+    %% hash => #{size := non_neg_integer(), name := binary(),
+    %%           last_ask := integer() | undefined, sources := #{{Id, Port} => true}}
+    wanted = #{} :: map(),
+    subscribers = [] :: [pid()],
+    max_sources_per_file :: pos_integer()
+}).
+
+%%-----------------------------------------------------------------------------
+%% API
+%%-----------------------------------------------------------------------------
+
+-spec start_link() -> {ok, pid()} | {error, term()}.
+start_link() ->
+    start_link(#{}).
+
+%% Opts: #{name => atom() | undefined (default edl_ed2k_server),
+%%         servers => [{Host, Port}], port => 0..65535 (advertised TCP port),
+%%         nickname => binary(), client_hash => binary(16),
+%%         state_dir => binary(),
+%%         backoff_ms, backoff_max_ms, connect_timeout_ms, login_timeout_ms,
+%%         keepalive_ms, ask_interval_ms, offer_interval_ms, tick_ms,
+%%         max_sources_per_file}. Unset keys fall back to the edl_ed2k /
+%%         edl_engine application environment, then to the defaults above.
+-spec start_link(map()) -> {ok, pid()} | {error, term()}.
+start_link(Opts) when is_map(Opts) ->
+    case maps:get(name, Opts, edl_ed2k_server) of
+        undefined -> gen_server:start_link(?MODULE, Opts, []);
+        Name -> gen_server:start_link({local, Name}, ?MODULE, Opts, [])
+    end.
+
+-spec want(gen_server:server_ref(), binary(), non_neg_integer()) -> ok | {error, term()}.
+want(Server, Hash, Size) ->
+    want(Server, Hash, Size, hex_name(Hash)).
+
+-spec want(gen_server:server_ref(), binary(), non_neg_integer(), binary()) -> ok | {error, term()}.
+want(Server, Hash, Size, Name) ->
+    gen_server:call(Server, {want, Hash, Size, Name}).
+
+-spec unwant(gen_server:server_ref(), binary()) -> ok.
+unwant(Server, Hash) ->
+    gen_server:call(Server, {unwant, Hash}).
+
+%% A subscriber pid receives {ed2k_sources, Hash, Sources} and
+%% {ed2k_callback_requested, Ip, Port} messages.
+-spec subscribe(gen_server:server_ref(), pid()) -> ok | {error, term()}.
+subscribe(Server, Pid) ->
+    gen_server:call(Server, {subscribe, Pid}).
+
+-spec unsubscribe(gen_server:server_ref(), pid()) -> ok.
+unsubscribe(Server, Pid) ->
+    gen_server:call(Server, {unsubscribe, Pid}).
+
+%% Ask the server for a callback to a low-ID client (OP_CALLBACKREQUEST).
+-spec request_callback(gen_server:server_ref(), non_neg_integer()) -> ok | {error, term()}.
+request_callback(Server, Id) ->
+    gen_server:call(Server, {request_callback, Id}).
+
+-spec sources(gen_server:server_ref(), binary()) ->
+          {ok, [{non_neg_integer(), inet:port_number()}]} | {error, not_wanted}.
+sources(Server, Hash) ->
+    gen_server:call(Server, {sources, Hash}).
+
+-spec status() -> map().
+status() ->
+    gen_server:call(edl_ed2k_server, status).
+
+-spec status(gen_server:server_ref()) -> map().
+status(Server) ->
+    gen_server:call(Server, status).
+
+hex_name(Hash) when is_binary(Hash), byte_size(Hash) =:= 16 ->
+    edl_hex:encode(Hash);
+hex_name(_) ->
+    <<"">>.
+
+%%-----------------------------------------------------------------------------
+%% gen_server
+%%-----------------------------------------------------------------------------
+
+init(Opts) ->
+    process_flag(trap_exit, true),
+    Servers = normalize_servers(opt(servers, Opts, edl_ed2k, servers, [])),
+    StateDir = iolist_to_binary(opt(state_dir, Opts, edl_engine, state_dir, <<"./state">>)),
+    ClientHash = client_hash(Opts, StateDir),
+    S = #state{
+        servers = Servers,
+        client_hash = ClientHash,
+        state_dir = StateDir,
+        port = opt(port, Opts, edl_ed2k, listen_port, 4662),
+        nickname = opt(nickname, Opts, edl_ed2k, nickname, <<"edl">>),
+        backoff_ms = opt(backoff_ms, Opts, edl_ed2k, backoff_ms, ?DEFAULT_BACKOFF_MS),
+        backoff_max_ms = opt(backoff_max_ms, Opts, edl_ed2k, backoff_max_ms, ?DEFAULT_BACKOFF_MAX_MS),
+        connect_timeout_ms = opt(connect_timeout_ms, Opts, edl_ed2k, connect_timeout_ms,
+                                 ?DEFAULT_CONNECT_TIMEOUT_MS),
+        login_timeout_ms = opt(login_timeout_ms, Opts, edl_ed2k, login_timeout_ms,
+                               ?DEFAULT_LOGIN_TIMEOUT_MS),
+        keepalive_ms = opt(keepalive_ms, Opts, edl_ed2k, keepalive_ms, ?DEFAULT_KEEPALIVE_MS),
+        ask_interval_ms = opt(ask_interval_ms, Opts, edl_ed2k, ask_interval_ms,
+                              ?DEFAULT_ASK_INTERVAL_MS),
+        offer_interval_ms = opt(offer_interval_ms, Opts, edl_ed2k, offer_interval_ms,
+                                ?DEFAULT_OFFER_INTERVAL_MS),
+        tick_ms = opt(tick_ms, Opts, edl_ed2k, tick_ms, ?DEFAULT_TICK_MS),
+        max_sources_per_file = opt(max_sources_per_file, Opts, edl_ed2k, max_sources_per_file,
+                                   ?DEFAULT_MAX_SOURCES)
+    },
+    case Servers of
+        [] -> {ok, S};
+        _ -> self() ! connect, {ok, S}
+    end.
+
+handle_call({want, Hash, Size, Name}, _From, S)
+  when byte_size(Hash) =:= 16, is_integer(Size), Size >= 0,
+       is_binary(Name), byte_size(Name) >= 1, byte_size(Name) =< ?MAX_NAME ->
+    Wanted = S#state.wanted,
+    case maps:find(Hash, Wanted) of
+        {ok, Info} ->
+            W1 = Wanted#{Hash => Info#{size => Size, name => Name}},
+            {reply, ok, S#state{wanted = W1}};
+        error when map_size(Wanted) >= ?MAX_WANTED ->
+            {reply, {error, too_many}, S};
+        error ->
+            Info = #{size => Size, name => Name, last_ask => undefined, sources => #{}},
+            S1 = S#state{wanted = Wanted#{Hash => Info}},
+            S2 = case S1#state.phase of
+                     connected ->
+                         S3 = send_offers(S1),
+                         maybe_ask(Hash, Info, now_ms(), S3);
+                     _ ->
+                         S1
+                 end,
+            {reply, ok, S2}
+    end;
+handle_call({want, _, _, _}, _From, S) ->
+    {reply, {error, badarg}, S};
+handle_call({unwant, Hash}, _From, S) when is_binary(Hash) ->
+    case maps:is_key(Hash, S#state.wanted) of
+        false ->
+            {reply, ok, S};
+        true ->
+            S1 = S#state{wanted = maps:remove(Hash, S#state.wanted)},
+            S2 = case S1#state.phase of
+                     connected -> send_offers(S1);
+                     _ -> S1
+                 end,
+            {reply, ok, S2}
+    end;
+handle_call({subscribe, Pid}, _From, S) when is_pid(Pid) ->
+    case lists:member(Pid, S#state.subscribers) of
+        true ->
+            {reply, ok, S};
+        false when length(S#state.subscribers) >= ?MAX_SUBSCRIBERS ->
+            {reply, {error, too_many}, S};
+        false ->
+            {reply, ok, S#state{subscribers = [Pid | S#state.subscribers]}}
+    end;
+handle_call({unsubscribe, Pid}, _From, S) when is_pid(Pid) ->
+    {reply, ok, S#state{subscribers = lists:delete(Pid, S#state.subscribers)}};
+handle_call({request_callback, Id}, _From, S)
+  when is_integer(Id), Id >= 0, Id =< 16#FFFFFFFF ->
+    case S#state.phase of
+        connected -> {reply, ok, send(S, {callback_request, Id})};
+        _ -> {reply, {error, not_connected}, S}
+    end;
+handle_call({request_callback, _}, _From, S) ->
+    {reply, {error, badarg}, S};
+handle_call({sources, Hash}, _From, S) when is_binary(Hash) ->
+    case maps:find(Hash, S#state.wanted) of
+        {ok, #{sources := Seen}} -> {reply, {ok, maps:keys(Seen)}, S};
+        error -> {reply, {error, not_wanted}, S}
+    end;
+handle_call(status, _From, S) ->
+    {reply, build_status(S), S};
+handle_call(_Request, _From, S) ->
+    {reply, {error, unknown_call}, S}.
+
+handle_cast(_Msg, S) ->
+    {noreply, S}.
+
+%% --- connection management ---------------------------------------------------
+
+handle_info(connect, S = #state{phase = disconnected, servers = Servers}) when Servers =/= [] ->
+    Count = length(Servers),
+    {Host, Port} = lists:nth((S#state.next_index rem Count) + 1, Servers),
+    NextIndex = (S#state.next_index + 1) rem Count,
+    S0 = S#state{current = {Host, Port}, next_index = NextIndex},
+    case gen_tcp:connect(host_arg(Host), Port,
+                         [binary, {active, false}, {packet, raw}, {nodelay, true}],
+                         S0#state.connect_timeout_ms) of
+        {ok, Sock} ->
+            ok = inet:setopts(Sock, [{active, once}]),
+            Ref = make_ref(),
+            erlang:send_after(S0#state.login_timeout_ms, self(), {login_timeout, Sock, Ref}),
+            S1 = S0#state{sock = Sock, phase = waiting_login, buffer = <<>>,
+                          login_ref = Ref, last_error = undefined},
+            {noreply, send_login(S1)};
+        {error, Reason} ->
+            {noreply, fail(S0, {connect, Reason})}
+    end;
+handle_info(connect, S) ->
+    {noreply, S};
+handle_info({login_timeout, Sock, Ref}, S = #state{sock = Sock, login_ref = Ref,
+                                                   phase = waiting_login}) ->
+    {noreply, fail(S, login_timeout)};
+handle_info({login_timeout, _, _}, S) ->
+    {noreply, S};
+handle_info({tcp, Sock, Data}, S = #state{sock = Sock}) ->
+    S1 = drain(S#state{buffer = <<(S#state.buffer)/binary, Data/binary>>}),
+    case S1#state.sock of
+        Sock ->
+            _ = inet:setopts(Sock, [{active, once}]),
+            {noreply, S1};
+        _ ->
+            {noreply, S1}
+    end;
+handle_info({tcp_closed, Sock}, S = #state{sock = Sock}) ->
+    {noreply, fail(S, tcp_closed)};
+handle_info({tcp_error, Sock, Reason}, S = #state{sock = Sock}) ->
+    {noreply, fail(S, {tcp_error, Reason})};
+handle_info({tick, Ref}, S = #state{tick_ref = Ref, phase = connected}) ->
+    S1 = tick(S#state{tick_ref = undefined}),
+    {noreply, start_tick(S1)};
+handle_info({tick, _}, S) ->
+    {noreply, S};
+handle_info(_Info, S) ->
+    {noreply, S}.
+
+terminate(_Reason, S) ->
+    close_sock(S#state.sock),
+    ok.
+
+code_change(_OldVsn, S, _Extra) ->
+    {ok, S}.
+
+%% --- sending -----------------------------------------------------------------
+
+send(S = #state{sock = undefined}, _Msg) ->
+    S;
+send(S = #state{sock = Sock}, Msg) ->
+    Frame = edl_ed2k_wire:encode(Msg),
+    case gen_tcp:send(Sock, Frame) of
+        ok -> S#state{last_send = now_ms()};
+        {error, Reason} -> fail(S, {send, Reason})
+    end.
+
+send_login(S = #state{client_hash = Hash, port = Port, nickname = Nick}) ->
+    Tags = [{?CT_NAME, {str, Nick}},
+            {?CT_VERSION, {u32, ?EDONKEY_VERSION}},
+            {?CT_SERVER_FLAGS, {u32, client_flags()}},
+            {?CT_EMULE_VERSION, {u32, ?EDL_CLIENT_VERSION}}],
+    send(S, {login_request, Hash, Port, Tags}).
+
+%% What we tell the server we can do: zlib frames, new tags, UTF-8 names and
+%% large files. No aux port and no obfuscation (none is implemented).
+client_flags() ->
+    ?SRVCAP_ZLIB bor ?SRVCAP_NEWTAGS bor ?SRVCAP_UNICODE bor ?SRVCAP_LARGEFILES.
+
+%% Close the socket and schedule the next attempt (next server in the list)
+%% with exponential backoff.
+fail(S, Reason) when S#state.servers =/= [] ->
+    close_sock(S#state.sock),
+    Attempts = S#state.attempts + 1,
+    Delay = backoff_delay(Attempts, S#state.backoff_ms, S#state.backoff_max_ms),
+    erlang:send_after(Delay, self(), connect),
+    S#state{sock = undefined, phase = disconnected, buffer = <<>>,
+            client_id = undefined, server_flags = undefined,
+            tick_ref = undefined, login_ref = undefined,
+            last_error = Reason, attempts = Attempts};
+fail(S, Reason) ->
+    close_sock(S#state.sock),
+    S#state{sock = undefined, phase = disconnected, buffer = <<>>,
+            client_id = undefined, server_flags = undefined,
+            tick_ref = undefined, login_ref = undefined,
+            last_error = Reason, attempts = S#state.attempts + 1}.
+
+backoff_delay(Attempts, Base, Max) ->
+    min(Max, Base bsl min(max(Attempts - 1, 0), 20)).
+
+%% --- receiving ---------------------------------------------------------------
+
+drain(S = #state{sock = undefined}) ->
+    S;
+drain(S = #state{buffer = Buffer}) ->
+    case edl_ed2k_wire:decode_frame(Buffer) of
+        {ok, #{opcode := Opcode, payload := Payload}, Rest} ->
+            S1 = S#state{buffer = Rest},
+            S2 = case edl_ed2k_wire:decode_server(Opcode, Payload) of
+                     {ok, Msg} -> handle_message(Msg, S1);
+                     {error, _} -> fail(S1, {bad_server_message, Opcode})
+                 end,
+            drain(S2);
+        more ->
+            S;
+        {error, Reason} ->
+            fail(S, {frame, Reason})
+    end.
+
+handle_message({id_change, Id}, S) ->
+    logged_in(Id, 0, S);
+handle_message({id_change, Id, Flags}, S) ->
+    logged_in(Id, Flags, S);
+handle_message({reject, Reason}, S) ->
+    fail(S, {rejected, Reason});
+handle_message({server_status, Users, Files}, S) ->
+    S#state{server_users = Users, server_files = Files};
+handle_message({server_message, Msg}, S) ->
+    logger:info("edl: ed2k server message: ~0p", [truncate(Msg, 256)]),
+    S;
+handle_message({found_sources, Hash, Sources}, S) ->
+    add_sources(Hash, Sources, S);
+handle_message({callback_requested, Ip, Port}, S) ->
+    notify(S, {ed2k_callback_requested, Ip, Port}),
+    S;
+handle_message(callback_fail, S) ->
+    S;
+handle_message({server_list, _}, S) ->
+    S;
+handle_message({unknown, _, _}, S) ->
+    S.
+
+logged_in(Id, Flags, S = #state{phase = waiting_login}) ->
+    logger:info("edl: ed2k server connected, client id ~8.16.0b", [Id]),
+    %% a fresh login asks for sources of every wanted file again
+    Wanted = maps:map(fun(_, Info) -> Info#{last_ask => undefined} end, S#state.wanted),
+    S1 = S#state{phase = connected, client_id = Id, server_flags = Flags,
+                 attempts = 0, login_ref = undefined, last_error = undefined,
+                 wanted = Wanted},
+    S2 = start_tick(S1),
+    publish_wanted(S2);
+logged_in(Id, Flags, S) ->
+    %% a server may re-assign the client id at any time
+    S#state{client_id = Id, server_flags = Flags}.
+
+start_tick(S = #state{tick_ref = undefined, phase = connected}) ->
+    Ref = make_ref(),
+    erlang:send_after(S#state.tick_ms, self(), {tick, Ref}),
+    S#state{tick_ref = Ref};
+start_tick(S) ->
+    S.
+
+%% --- periodic work -----------------------------------------------------------
+
+tick(S = #state{wanted = Wanted}) ->
+    Now = now_ms(),
+    S1 = case map_size(Wanted) > 0 andalso Now - S#state.last_offer >= S#state.offer_interval_ms of
+             true -> send_offers(S);
+             false -> S
+         end,
+    S2 = maps:fold(fun(Hash, Info, Acc) -> maybe_ask(Hash, Info, Now, Acc) end, S1, Wanted),
+    case S2#state.sock =/= undefined andalso Now - S2#state.last_send >= S#state.keepalive_ms of
+        true -> send(S2, {offer_files, []});   %% empty OFFERFILES is the keepalive
+        false -> S2
+    end.
+
+publish_wanted(S = #state{wanted = Wanted}) when map_size(Wanted) =:= 0 ->
+    S;
+publish_wanted(S) ->
+    S1 = send_offers(S),
+    Now = now_ms(),
+    maps:fold(fun(Hash, Info, Acc) -> maybe_ask(Hash, Info, Now, Acc) end, S1, S1#state.wanted).
+
+send_offers(S = #state{wanted = Wanted}) ->
+    Entries = [offer_entry(Hash, Info, S) || {Hash, Info} <- maps:to_list(Wanted)],
+    S1 = send(S, {offer_files, Entries}),
+    S1#state{last_offer = now_ms()}.
+
+maybe_ask(Hash, Info = #{size := Size}, Now, S) ->
+    Due = case maps:get(last_ask, Info, undefined) of
+              undefined -> true;
+              Last -> Now - Last >= S#state.ask_interval_ms
+          end,
+    case Due andalso S#state.sock =/= undefined of
+        false ->
+            S;
+        true ->
+            S1 = send(S, {get_sources, Hash, Size}),
+            case S1#state.sock of
+                undefined ->
+                    S1;
+                _ ->
+                    Wanted = S1#state.wanted,
+                    S1#state{wanted = Wanted#{Hash => Info#{last_ask => Now}}}
+            end
+    end.
+
+offer_entry(Hash, #{size := Size, name := Name}, S) ->
+    {Id, Port} = offer_identity(S),
+    Tags = [{?TAG_FILENAME, {str, Name}} | filesize_tags(Size)],
+    {Hash, Id, Port, Tags}.
+
+%% aMule (KnownFile.cpp): incomplete files are offered with the marker id/port
+%% when the server supports compression, else with our own high id and port,
+%% else with zeros.
+offer_identity(#state{server_flags = Flags, client_id = Id, port = Port}) ->
+    Compression = is_integer(Flags) andalso (Flags band ?SRVCAP_ZLIB) =/= 0,
+    case Compression of
+        true ->
+            {?FILE_INCOMPLETE_ID, ?FILE_INCOMPLETE_PORT};
+        false when is_integer(Id), Id >= ?LOW_ID_LIMIT ->
+            {Id, Port};
+        false ->
+            {0, 0}
+    end.
+
+filesize_tags(Size) when Size =< 16#FFFFFFFF ->
+    [{?TAG_FILESIZE, {u32, Size}}];
+filesize_tags(Size) ->
+    [{?TAG_FILESIZE, {u32, Size band 16#FFFFFFFF}},
+     {?TAG_FILESIZE_HI, {u32, Size bsr 32}}].
+
+add_sources(Hash, Sources, S = #state{wanted = Wanted, max_sources_per_file = Max}) ->
+    case maps:find(Hash, Wanted) of
+        error ->
+            S;
+        {ok, Info = #{sources := Seen}} ->
+            New = new_sources(Sources, Seen, Max - map_size(Seen)),
+            case New of
+                [] ->
+                    S;
+                _ ->
+                    Seen1 = lists:foldl(fun(Pair, Acc) -> Acc#{Pair => true} end, Seen, New),
+                    notify(S, {ed2k_sources, Hash, New}),
+                    S#state{wanted = Wanted#{Hash => Info#{sources => Seen1}}}
+            end
+    end.
+
+new_sources(Sources, Seen, Room) ->
+    new_sources(Sources, Seen, #{}, Room, []).
+
+new_sources([], _Seen, _Taken, _Room, Acc) ->
+    lists:reverse(Acc);
+new_sources(_Sources, _Seen, _Taken, Room, Acc) when Room =< 0 ->
+    lists:reverse(Acc);
+new_sources([{Id, Port} = Src | Rest], Seen, Taken, Room, Acc)
+  when is_integer(Id), Id =/= 0, is_integer(Port), Port > 0, Port =< 65535 ->
+    case maps:is_key(Src, Seen) orelse maps:is_key(Src, Taken) of
+        true -> new_sources(Rest, Seen, Taken, Room, Acc);
+        false -> new_sources(Rest, Seen, Taken#{Src => true}, Room - 1, [Src | Acc])
+    end;
+new_sources([_ | Rest], Seen, Taken, Room, Acc) ->
+    new_sources(Rest, Seen, Taken, Room, Acc).
+
+notify(S, Msg) ->
+    lists:foreach(fun(Pid) -> Pid ! Msg end, S#state.subscribers),
+    ok.
+
+%% --- helpers -----------------------------------------------------------------
+
+opt(Key, Opts, App, EnvKey, Default) ->
+    maps:get(Key, Opts, application:get_env(App, EnvKey, Default)).
+
+normalize_servers(Servers) when is_list(Servers) ->
+    [{normalize_host(Host), Port}
+     || {Host, Port} <- Servers,
+        is_integer(Port), Port >= 1, Port =< 65535];
+normalize_servers(_) ->
+    [].
+
+normalize_host(Host) when is_binary(Host) ->
+    Host;
+normalize_host(Host) when is_list(Host) ->
+    unicode:characters_to_binary(Host);
+normalize_host(Host) ->
+    Host.
+
+host_arg(Host) when is_binary(Host) ->
+    binary_to_list(Host);
+host_arg(Host) ->
+    Host.
+
+client_hash(Opts, StateDir) ->
+    case maps:get(client_hash, Opts, undefined) of
+        Hash when is_binary(Hash), byte_size(Hash) =:= 16 ->
+            Hash;
+        undefined ->
+            File = filename:join(StateDir, <<"ed2k.hash">>),
+            case file:read_file(File) of
+                {ok, <<Hash:16/binary>>} ->
+                    Hash;
+                _ ->
+                    Hash = crypto:strong_rand_bytes(16),
+                    _ = filelib:ensure_dir(File),
+                    case file:write_file(File, Hash) of
+                        ok -> ok;
+                        {error, Reason} ->
+                            logger:warning("edl: cannot persist the ed2k client hash (~0p)", [Reason])
+                    end,
+                    Hash
+            end
+    end.
+
+build_status(S) ->
+    #{state => S#state.phase,
+      server => S#state.current,
+      client_id => S#state.client_id,
+      high_id => case S#state.client_id of
+                     undefined -> undefined;
+                     Id -> Id >= ?LOW_ID_LIMIT
+                 end,
+      server_flags => S#state.server_flags,
+      attempts => S#state.attempts,
+      wanted => map_size(S#state.wanted),
+      sources => maps:map(fun(_, #{sources := Seen}) -> map_size(Seen) end, S#state.wanted),
+      subscribers => length(S#state.subscribers),
+      server_users => S#state.server_users,
+      server_files => S#state.server_files,
+      last_error => S#state.last_error}.
+
+now_ms() ->
+    erlang:monotonic_time(millisecond).
+
+close_sock(Sock) ->
+    _ = try gen_tcp:close(Sock) catch _:_ -> ok end,
+    ok.
+
+truncate(Bin, Max) when byte_size(Bin) > Max ->
+    binary:part(Bin, 0, Max);
+truncate(Bin, _Max) ->
+    Bin.

@@ -176,7 +176,7 @@ parallel with M8.3/M8.4; M8.6 last.
       vectors per message, framing vectors for all three protocol bytes,
       oversize frames and zlib bombs rejected, malformed Kad datagrams
       rejected without a crash.
-- [ ] **M8.2 Server link.** `edl_ed2k_server`: login with the persisted
+- [x] **M8.2 Server link.** `edl_ed2k_server`: login with the persisted
       client hash, ID tracking, keepalive, rejection → rotate to the next
       server, publishing wanted hashes, found-sources into the source
       table, callback requests. An in-test loopback server implements the
