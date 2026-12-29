@@ -692,7 +692,128 @@ is refused; `/api/fleet/*` works in control role and 503s in standalone;
 tooling produces a working fleet from scratch; a Windows node completes
 the join flow; compile, eunit and xref are green.
 
-### 13.2 Later-stage task lists
+### 13.2 M11.3a work breakdown
+
+**Scope.** `edl_http` only, plus the API boundary: the 1 MiB chunk work
+queue replacing fixed per-connection ranges, `mirrors` and `checksum` on
+`POST /api/downloads`, state-file v2 with a persisted have-map, and the
+docs. No fleet code: TLS, the data listener, manifests, have-map
+advertising and fleet peers arrive in M11.3b. FTP keeps its coordinator;
+its `checksum` arrives with the M11.3b manifest code path, and mirrors
+are HTTP/HTTPS only.
+
+**Fixed decisions**
+
+- Chunk = 1 MiB, the same unit the M11.3b manifest uses, so per-chunk
+  hashing can be added to the writer without re-cutting files. Files
+  below 1 MiB, origins without range support and unknown sizes stay on
+  the single-stream path unchanged (no mirrors there: sameness cannot be
+  verified without size and validator).
+- Progress is derived from the have-map: `downloaded` is the sum of the
+  lengths of completed chunks; bytes of an interrupted chunk are not
+  counted and the chunk is refetched whole.
+- `connections` keeps its meaning — total concurrent range requests
+  across all sources — clamped 1–16 as today. Mirrors are capped at 8
+  per task (constant, not a knob).
+- A mirror is usable only when its probe returns the same size and the
+  same non-empty ETag as the origin; otherwise it is dropped for the
+  task before any range request. An origin without an ETag therefore
+  downloads from the origin alone.
+- Source choice among usable sources is round-robin over pending chunks;
+  throughput-aware preference and demotion are M11.3b concerns, where a
+  slow peer is a real case.
+- `checksum` is `sha256:<64 hex>`, verified over the completed file in
+  a monitored worker. A mismatch is a terminal `error` with
+  `{checksum_mismatch, {expected, actual}}`: the state file is removed
+  (nothing to resume) and the data file is kept for inspection.
+
+**Code map**
+
+| App | Module | Change |
+|---|---|---|
+| `edl_api` | `edl_api_downloads` | `opts_from/1`: `mirrors` (array of http/https URL binaries, 1–8, no credentials) and `checksum`; errors `{bad_mirrors, _}` / `{invalid_checksum, _}` |
+| | `edl_api_json` | both new reasons → 400 |
+| | OpenAPI document | `mirrors`, `checksum` on the download request; `chunks`, `mirrors` on status |
+| `edl_engine` | `edl_engine`, `edl_engine_session` | pass-through only; a test asserts both fields reach the child spec unchanged |
+| `edl_http` | `edl_http_download` | chunk planner, source registry, `{next_chunk}` grant protocol, state v2 + legacy conversion, checksum worker, status fields |
+| | `edl_http_test_server` | per-connection delay option and a request counter per path, if absent |
+| `edl_daemon` | — | none (no new config keys) |
+
+**Worker protocol (replaces one worker per fixed range)**
+
+- One worker per usable source, at most `connections` in total. A worker
+  asks `{next_chunk, Source}` and receives `{ok, Index, Offset, Len}` or
+  `none`; it streams `Range: bytes=Offset-(Offset+Len-1)` with
+  `If-Range`, writes at `Offset` through the existing rate-limit
+  `{grant, Bytes}` calls, and reports `{chunk_done, Index, Bytes}` or
+  `{chunk_error, Index, Reason}`.
+- A completed chunk is marked in `done` and persisted immediately (one
+  JSON write per MiB). An errored chunk returns to the pending set with
+  the existing per-segment backoff (1 s base, ×2, cap 30 s, 5 tries)
+  and is retried on any usable source; after the last try the task
+  fails as today.
+- A worker `DOWN` re-queues exactly the chunk it held: no chunk may stay
+  in flight after a crash (engine invariant). Pause stops workers and
+  keeps the have-map; resume re-probes the origin, re-validates
+  mirrors and continues with pending chunks only.
+- Reports from a worker no longer in `workers` are stale and ignored,
+  as today.
+
+**State file v2** (`<state_dir>/<id>.json`)
+
+| Field | Meaning |
+|---|---|
+| `v` | `2` |
+| `url_hash`, `file`, `size`, `validator`, `connections` | as today |
+| `chunk_size` | `1048576` |
+| `chunks` | total chunk count |
+| `done` | sorted list of completed chunk indices |
+
+Legacy files (no `v`) are converted on load: every chunk fully inside a
+done segment is done, other chunks are pending, and `downloaded` is
+recomputed from the have-map. Size or validator change restarts from
+zero as today. The file is written atomically (temp file + rename).
+
+**Status fields**: `chunks` (total) replaces `segments`; `done` is the
+completed-chunk count; `mirrors` is the number of usable mirrors; the
+rest is unchanged.
+
+**Sequencing**
+
+1. API boundary and OpenAPI. Gate: `mirrors`/`checksum` reach the child
+   spec; malformed shapes → 400 over `httpc`; OpenAPI parity test green.
+2. State v2 and legacy conversion. Gate: a v1 fixture resumes with the
+   covered chunks done; a v2 round-trips; a truncated file restarts.
+3. Chunk planner, worker protocol and retry, single source. Gate: the
+   existing HTTP suite passes unchanged in behaviour; a killed worker's
+   chunk is refetched and completes; pause/resume mid-chunk loses only
+   that chunk.
+4. Mirror probing and the source registry. Gate: with a throttled mirror
+   the faster source serves strictly more chunks; a mirror with another
+   ETag receives no range request; an origin without ETag uses no
+   mirror; a mirror that fails mid-task has its chunks reassigned.
+5. Checksum worker. Gate: a matching `checksum` completes; a wrong one
+   ends in `error` with the state file gone and the data file kept.
+6. README (options, status fields, resume semantics, the no-ETag rule),
+   operations notes, full `rebar3 eunit` per app, `xref`, gitleaks.
+
+**Test matrix**
+
+| Layer | Tests |
+|---|---|
+| API | field validation for both options; 400 shapes; OpenAPI parity |
+| Coordinator | v1→v2 conversion; have-map progress; retry/backoff; worker `DOWN` re-queue; pause/resume; stale reports ignored |
+| Multi-source | two in-test servers, one throttled: interleaving and skew; ETag mismatch isolation; no-ETag origin; mirror loss mid-task |
+| Integrity | checksum pass/fail; state-file removal on mismatch |
+| Regression | single-stream mode, unknown size, no range support, rate limit, stale validator restart |
+
+**Exit criteria for M11.3a.** Two mirrors interleave chunks with the
+faster one serving more; a kill resumes with only missing chunks
+refetched; a mirror with a differing validator is never requested; a
+wrong `checksum` fails the task; a v1 state file restarts cleanly; the
+HTTP suite passes standalone; compile, eunit and xref are green.
+
+### 13.3 Later-stage task lists
 
 - **M11.2 Placement and federation.** Owner/executor resolution with
   capacity tie-break; task records keyed `{owner, id}`; snapshot merge in
