@@ -701,9 +701,9 @@ sse_transitions(Port) ->
         end,
         Magnet = <<"magnet:?xt=urn:btih:", Id/binary>>,
         {201, _} = post(Port, "/api/downloads", "application/json", json:encode(#{<<"magnet">> => Magnet}), []),
-            %% the hash check may still be running when we look
-        {200, #{<<"state">> := State}} = get(Port, "/api/downloads/" ++ binary_to_list(Id)),
-        ?assert(lists:member(State, [<<"checking">>, <<"downloading">>])),
+            %% the hash check is still running when we look; let it report
+        %% downloading before the download goes away
+        ?assertEqual(ok, wait_state(Port, Id, <<"downloading">>, 50)),
         {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)),
             Events = sse_events(ReqId, [], 2000),
             %% one `data:` line per event, in order, each naming the download
@@ -717,6 +717,15 @@ sse_transitions(Port) ->
     after
         httpc:cancel_request(ReqId, ?SSE_PROFILE),
         inets:stop(httpc, ?SSE_PROFILE)
+    end.
+
+wait_state(_Port, _Id, _State, 0) ->
+    {error, timeout};
+wait_state(Port, Id, State, Tries) ->
+    {200, #{<<"state">> := Current}} = get(Port, "/api/downloads/" ++ binary_to_list(Id)),
+    case Current =:= State of
+        true -> ok;
+        false -> timer:sleep(100), wait_state(Port, Id, State, Tries - 1)
     end.
 
 %% Collects `data:` payloads until the stream goes quiet for QuietMs.
