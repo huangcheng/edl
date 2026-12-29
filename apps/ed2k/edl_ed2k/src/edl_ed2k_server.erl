@@ -53,8 +53,10 @@
 -define(FILE_INCOMPLETE_PORT, 16#FCFC).
 
 -define(MAX_SUBSCRIBERS, 256).
+-define(MAX_SUBSCRIBER_QUEUE, 1000).
 -define(MAX_WANTED, 256).
 -define(MAX_NAME, 1024).
+-define(MAX_FILE_SIZE, 16#FFFFFFFFFFFFFFFF).
 
 -define(DEFAULT_BACKOFF_MS, 1000).
 -define(DEFAULT_BACKOFF_MAX_MS, 60000).
@@ -71,7 +73,7 @@
     next_index = 0 :: non_neg_integer(),
     current = undefined :: {term(), inet:port_number()} | undefined,
     sock = undefined :: gen_tcp:socket() | undefined,
-    phase = disconnected :: disconnected | waiting_login | connected,
+    phase = disconnected :: disconnected | connecting | waiting_login | connected,
     buffer = <<>> :: binary(),
     client_id = undefined :: non_neg_integer() | undefined,
     server_flags = undefined :: non_neg_integer() | undefined,
@@ -93,12 +95,13 @@
     tick_ms :: pos_integer(),
     tick_ref = undefined :: reference() | undefined,
     login_ref = undefined :: reference() | undefined,
+    connect_ref = undefined :: reference() | undefined,
     last_send = 0 :: integer(),
     last_offer = 0 :: integer(),
     %% hash => #{size := non_neg_integer(), name := binary(),
     %%           last_ask := integer() | undefined, sources := #{{Id, Port} => true}}
     wanted = #{} :: map(),
-    subscribers = [] :: [pid()],
+    subscribers = #{} :: #{pid() => reference()},
     max_sources_per_file :: pos_integer()
 }).
 
@@ -178,13 +181,35 @@ init(Opts) ->
     process_flag(trap_exit, true),
     Servers = normalize_servers(opt(servers, Opts, edl_ed2k, servers, [])),
     StateDir = iolist_to_binary(opt(state_dir, Opts, edl_engine, state_dir, <<"./state">>)),
-    ClientHash = client_hash(Opts, StateDir),
+    case init_config(Opts, StateDir) of
+        {error, Reason} ->
+            {stop, Reason};
+        {ok, Port, Nickname, ClientHash} ->
+            init_state(Opts, Servers, StateDir, Port, Nickname, ClientHash)
+    end.
+
+init_config(Opts, StateDir) ->
+    Port = opt(port, Opts, edl_ed2k, listen_port, 4662),
+    case {valid_port(Port),
+          to_binary(opt(nickname, Opts, edl_ed2k, nickname, <<"edl">>)),
+          client_hash(Opts, StateDir)} of
+        {true, {ok, Nick}, {ok, Hash}} ->
+            {ok, Port, Nick, Hash};
+        {false, _, _} ->
+            {error, bad_port};
+        {true, {error, _} = E, _} ->
+            E;
+        {true, _, {error, _} = E} ->
+            E
+    end.
+
+init_state(Opts, Servers, StateDir, Port, Nickname, ClientHash) ->
     S = #state{
         servers = Servers,
         client_hash = ClientHash,
         state_dir = StateDir,
-        port = opt(port, Opts, edl_ed2k, listen_port, 4662),
-        nickname = opt(nickname, Opts, edl_ed2k, nickname, <<"edl">>),
+        port = Port,
+        nickname = Nickname,
         backoff_ms = opt(backoff_ms, Opts, edl_ed2k, backoff_ms, ?DEFAULT_BACKOFF_MS),
         backoff_max_ms = opt(backoff_max_ms, Opts, edl_ed2k, backoff_max_ms, ?DEFAULT_BACKOFF_MAX_MS),
         connect_timeout_ms = opt(connect_timeout_ms, Opts, edl_ed2k, connect_timeout_ms,
@@ -206,13 +231,21 @@ init(Opts) ->
     end.
 
 handle_call({want, Hash, Size, Name}, _From, S)
-  when byte_size(Hash) =:= 16, is_integer(Size), Size >= 0,
+  when byte_size(Hash) =:= 16, is_integer(Size), Size >= 0, Size =< ?MAX_FILE_SIZE,
        is_binary(Name), byte_size(Name) >= 1, byte_size(Name) =< ?MAX_NAME ->
     Wanted = S#state.wanted,
     case maps:find(Hash, Wanted) of
         {ok, Info} ->
-            W1 = Wanted#{Hash => Info#{size => Size, name => Name}},
-            {reply, ok, S#state{wanted = W1}};
+            Info1 = Info#{size => Size, name => Name},
+            S1 = S#state{wanted = Wanted#{Hash => Info1}},
+            S2 = case S1#state.phase of
+                     connected ->
+                         S3 = send_offers(S1),
+                         maybe_ask(Hash, Info1, now_ms(), S3);
+                     _ ->
+                         S1
+                 end,
+            {reply, ok, S2};
         error when map_size(Wanted) >= ?MAX_WANTED ->
             {reply, {error, too_many}, S};
         error ->
@@ -242,16 +275,25 @@ handle_call({unwant, Hash}, _From, S) when is_binary(Hash) ->
             {reply, ok, S2}
     end;
 handle_call({subscribe, Pid}, _From, S) when is_pid(Pid) ->
-    case lists:member(Pid, S#state.subscribers) of
+    Subscribers = S#state.subscribers,
+    case maps:is_key(Pid, Subscribers) of
         true ->
             {reply, ok, S};
-        false when length(S#state.subscribers) >= ?MAX_SUBSCRIBERS ->
+        false when map_size(Subscribers) >= ?MAX_SUBSCRIBERS ->
             {reply, {error, too_many}, S};
         false ->
-            {reply, ok, S#state{subscribers = [Pid | S#state.subscribers]}}
+            Ref = erlang:monitor(process, Pid),
+            {reply, ok, S#state{subscribers = Subscribers#{Pid => Ref}}}
     end;
 handle_call({unsubscribe, Pid}, _From, S) when is_pid(Pid) ->
-    {reply, ok, S#state{subscribers = lists:delete(Pid, S#state.subscribers)}};
+    Subscribers = S#state.subscribers,
+    case maps:take(Pid, Subscribers) of
+        {Ref, Rest} ->
+            erlang:demonitor(Ref, [flush]),
+            {reply, ok, S#state{subscribers = Rest}};
+        error ->
+            {reply, ok, S}
+    end;
 handle_call({request_callback, Id}, _From, S)
   when is_integer(Id), Id >= 0, Id =< 16#FFFFFFFF ->
     case S#state.phase of
@@ -279,21 +321,55 @@ handle_info(connect, S = #state{phase = disconnected, servers = Servers}) when S
     Count = length(Servers),
     {Host, Port} = lists:nth((S#state.next_index rem Count) + 1, Servers),
     NextIndex = (S#state.next_index + 1) rem Count,
-    S0 = S#state{current = {Host, Port}, next_index = NextIndex},
-    case gen_tcp:connect(host_arg(Host), Port,
-                         [binary, {active, false}, {packet, raw}, {nodelay, true}],
-                         S0#state.connect_timeout_ms) of
-        {ok, Sock} ->
-            ok = inet:setopts(Sock, [{active, once}]),
-            Ref = make_ref(),
-            erlang:send_after(S0#state.login_timeout_ms, self(), {login_timeout, Sock, Ref}),
-            S1 = S0#state{sock = Sock, phase = waiting_login, buffer = <<>>,
-                          login_ref = Ref, last_error = undefined},
+    Self = self(),
+    Ref = make_ref(),
+    Opts = [binary, {active, false}, {packet, raw}, {nodelay, true},
+            {send_timeout, S#state.connect_timeout_ms}, {send_timeout_close, true}],
+    Timeout = S#state.connect_timeout_ms,
+    %% connecting in a helper process keeps the link responsive to status
+    %% and want calls while a slow server is being dialled
+    _ = spawn(fun() ->
+                      Result = try gen_tcp:connect(host_arg(Host), Port, Opts, Timeout) of
+                                   {ok, Sock} ->
+                                       case gen_tcp:controlling_process(Sock, Self) of
+                                           ok -> {connected, Sock};
+                                           {error, R} ->
+                                               close_sock(Sock),
+                                               {failed, {controlling_process, R}}
+                                       end;
+                                   {error, R} ->
+                                       {failed, R}
+                               catch
+                                   _:R -> {failed, R}
+                               end,
+                      case Result of
+                          {connected, Sock1} -> Self ! {connected, Ref, Sock1};
+                          {failed, R1} -> Self ! {connect_failed, Ref, R1}
+                      end
+              end),
+    {noreply, S#state{current = {Host, Port}, next_index = NextIndex,
+                      phase = connecting, connect_ref = Ref}};
+handle_info(connect, S) ->
+    {noreply, S};
+handle_info({connected, Ref, Sock}, S = #state{phase = connecting, connect_ref = Ref}) ->
+    case inet:setopts(Sock, [{active, once}]) of
+        ok ->
+            LoginRef = make_ref(),
+            erlang:send_after(S#state.login_timeout_ms, self(), {login_timeout, Sock, LoginRef}),
+            S1 = S#state{sock = Sock, phase = waiting_login, buffer = <<>>,
+                         connect_ref = undefined, login_ref = LoginRef, last_error = undefined},
             {noreply, send_login(S1)};
         {error, Reason} ->
-            {noreply, fail(S0, {connect, Reason})}
+            close_sock(Sock),
+            {noreply, fail(S#state{connect_ref = undefined}, {setopts, Reason})}
     end;
-handle_info(connect, S) ->
+handle_info({connected, _Ref, Sock}, S) ->
+    %% a late result from an abandoned attempt: never leak its socket
+    close_sock(Sock),
+    {noreply, S};
+handle_info({connect_failed, Ref, Reason}, S = #state{phase = connecting, connect_ref = Ref}) ->
+    {noreply, fail(S#state{connect_ref = undefined}, {connect, Reason})};
+handle_info({connect_failed, _Ref, _Reason}, S) ->
     {noreply, S};
 handle_info({login_timeout, Sock, Ref}, S = #state{sock = Sock, login_ref = Ref,
                                                    phase = waiting_login}) ->
@@ -318,6 +394,12 @@ handle_info({tick, Ref}, S = #state{tick_ref = Ref, phase = connected}) ->
     {noreply, start_tick(S1)};
 handle_info({tick, _}, S) ->
     {noreply, S};
+handle_info({'DOWN', Ref, process, Pid, _Reason}, S) ->
+    Subscribers = S#state.subscribers,
+    case maps:find(Pid, Subscribers) of
+        {ok, Ref} -> {noreply, S#state{subscribers = maps:remove(Pid, Subscribers)}};
+        _ -> {noreply, S}
+    end;
 handle_info(_Info, S) ->
     {noreply, S}.
 
@@ -360,13 +442,15 @@ fail(S, Reason) when S#state.servers =/= [] ->
     erlang:send_after(Delay, self(), connect),
     S#state{sock = undefined, phase = disconnected, buffer = <<>>,
             client_id = undefined, server_flags = undefined,
-            tick_ref = undefined, login_ref = undefined,
+            server_users = undefined, server_files = undefined,
+            tick_ref = undefined, login_ref = undefined, connect_ref = undefined,
             last_error = Reason, attempts = Attempts};
 fail(S, Reason) ->
     close_sock(S#state.sock),
     S#state{sock = undefined, phase = disconnected, buffer = <<>>,
             client_id = undefined, server_flags = undefined,
-            tick_ref = undefined, login_ref = undefined,
+            server_users = undefined, server_files = undefined,
+            tick_ref = undefined, login_ref = undefined, connect_ref = undefined,
             last_error = Reason, attempts = S#state.attempts + 1}.
 
 backoff_delay(Attempts, Base, Max) ->
@@ -392,7 +476,7 @@ drain(S = #state{buffer = Buffer}) ->
     end.
 
 handle_message({id_change, Id}, S) ->
-    logged_in(Id, 0, S);
+    logged_in(Id, undefined, S);
 handle_message({id_change, Id, Flags}, S) ->
     logged_in(Id, Flags, S);
 handle_message({reject, Reason}, S) ->
@@ -418,13 +502,17 @@ logged_in(Id, Flags, S = #state{phase = waiting_login}) ->
     logger:info("edl: ed2k server connected, client id ~8.16.0b", [Id]),
     %% a fresh login asks for sources of every wanted file again
     Wanted = maps:map(fun(_, Info) -> Info#{last_ask => undefined} end, S#state.wanted),
-    S1 = S#state{phase = connected, client_id = Id, server_flags = Flags,
+    S1 = S#state{phase = connected, client_id = Id,
+                 server_flags = case Flags of undefined -> 0; _ -> Flags end,
                  attempts = 0, login_ref = undefined, last_error = undefined,
                  wanted = Wanted},
     S2 = start_tick(S1),
     publish_wanted(S2);
+logged_in(Id, undefined, S) ->
+    %% a server may re-assign the client id with a bare 4-byte IDCHANGE;
+    %% the capabilities learned at login stay
+    S#state{client_id = Id};
 logged_in(Id, Flags, S) ->
-    %% a server may re-assign the client id at any time
     S#state{client_id = Id, server_flags = Flags}.
 
 start_tick(S = #state{tick_ref = undefined, phase = connected}) ->
@@ -536,9 +624,18 @@ new_sources([{Id, Port} = Src | Rest], Seen, Taken, Room, Acc)
 new_sources([_ | Rest], Seen, Taken, Room, Acc) ->
     new_sources(Rest, Seen, Taken, Room, Acc).
 
+%% Subscribers are monitored (a dead one is pruned on DOWN) and a slow one
+%% whose mailbox is already at the bound is skipped, following edl_events.
 notify(S, Msg) ->
-    lists:foreach(fun(Pid) -> Pid ! Msg end, S#state.subscribers),
+    lists:foreach(fun(Pid) -> deliver(Pid, Msg) end, maps:keys(S#state.subscribers)),
     ok.
+
+deliver(Pid, Msg) ->
+    case process_info(Pid, message_queue_len) of
+        {message_queue_len, Len} when Len >= ?MAX_SUBSCRIBER_QUEUE -> ok;
+        {message_queue_len, _} -> Pid ! Msg;
+        undefined -> ok
+    end.
 
 %% --- helpers -----------------------------------------------------------------
 
@@ -567,12 +664,12 @@ host_arg(Host) ->
 client_hash(Opts, StateDir) ->
     case maps:get(client_hash, Opts, undefined) of
         Hash when is_binary(Hash), byte_size(Hash) =:= 16 ->
-            Hash;
+            {ok, Hash};
         undefined ->
             File = filename:join(StateDir, <<"ed2k.hash">>),
             case file:read_file(File) of
                 {ok, <<Hash:16/binary>>} ->
-                    Hash;
+                    {ok, Hash};
                 _ ->
                     Hash = crypto:strong_rand_bytes(16),
                     _ = filelib:ensure_dir(File),
@@ -581,9 +678,26 @@ client_hash(Opts, StateDir) ->
                         {error, Reason} ->
                             logger:warning("edl: cannot persist the ed2k client hash (~0p)", [Reason])
                     end,
-                    Hash
-            end
+                    {ok, Hash}
+            end;
+        _Other ->
+            {error, bad_client_hash}
     end.
+
+to_binary(V) when is_binary(V) ->
+    {ok, V};
+to_binary(V) when is_list(V) ->
+    try unicode:characters_to_binary(V) of
+        B when is_binary(B) -> {ok, B};
+        _ -> {error, bad_nickname}
+    catch
+        _:_ -> {error, bad_nickname}
+    end;
+to_binary(_) ->
+    {error, bad_nickname}.
+
+valid_port(P) when is_integer(P), P >= 0, P =< 65535 -> true;
+valid_port(_) -> false.
 
 build_status(S) ->
     #{state => S#state.phase,
@@ -597,13 +711,14 @@ build_status(S) ->
       attempts => S#state.attempts,
       wanted => map_size(S#state.wanted),
       sources => maps:map(fun(_, #{sources := Seen}) -> map_size(Seen) end, S#state.wanted),
-      subscribers => length(S#state.subscribers),
+      subscribers => map_size(S#state.subscribers),
       server_users => S#state.server_users,
       server_files => S#state.server_files,
       last_error => S#state.last_error}.
 
 now_ms() ->
     erlang:monotonic_time(millisecond).
+
 
 close_sock(Sock) ->
     _ = try gen_tcp:close(Sock) catch _:_ -> ok end,

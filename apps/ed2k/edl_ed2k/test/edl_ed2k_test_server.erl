@@ -62,6 +62,8 @@ push_raw(Pid, Bytes) ->
 set_mode(Pid, Mode) ->
     gen_server:call(Pid, {set_mode, Mode}).
 
+%% Number of connections accepted since start; not decremented when a
+%% connection closes.
 connections(Pid) ->
     gen_server:call(Pid, connections).
 
@@ -85,11 +87,17 @@ accept_loop(Listen, Owner) ->
         {ok, Sock} ->
             case gen_tcp:controlling_process(Sock, Owner) of
                 ok -> Owner ! {accepted, Sock};
-                {error, _} -> catch gen_tcp:close(Sock)
+                {error, _} -> _ = try gen_tcp:close(Sock) catch _:_ -> ok end
             end,
             accept_loop(Listen, Owner);
-        {error, _} ->
-            ok
+        {error, closed} ->
+            ok;
+        {error, einval} ->
+            ok;
+        {error, _Transient} ->
+            %% transient conditions (emfile, ...) must not end the acceptor
+            timer:sleep(10),
+            accept_loop(Listen, Owner)
     end.
 
 handle_call(port, _From, S) ->
@@ -100,10 +108,10 @@ handle_call(clear, _From, S) ->
     {reply, ok, S#state{messages = []}};
 handle_call({push, Msg}, _From, S) ->
     Frame = edl_ed2k_wire:encode(Msg),
-    lists:foreach(fun(Sock) -> catch gen_tcp:send(Sock, Frame) end, S#state.conns),
+    lists:foreach(fun(Sock) -> _ = try gen_tcp:send(Sock, Frame) catch _:_ -> ok end end, S#state.conns),
     {reply, ok, S};
 handle_call({push_raw, Bytes}, _From, S) ->
-    lists:foreach(fun(Sock) -> catch gen_tcp:send(Sock, Bytes) end, S#state.conns),
+    lists:foreach(fun(Sock) -> _ = try gen_tcp:send(Sock, Bytes) catch _:_ -> ok end end, S#state.conns),
     {reply, ok, S};
 handle_call({set_mode, Mode}, _From, S) ->
     {reply, ok, S#state{mode = Mode}};
@@ -116,20 +124,16 @@ handle_cast(_Msg, S) ->
     {noreply, S}.
 
 handle_info({accepted, Sock}, S) ->
-    ok = inet:setopts(Sock, [{active, once}]),
+    _ = inet:setopts(Sock, [{active, once}]),
     {noreply, S#state{conns = [Sock | S#state.conns],
                       buffers = (S#state.buffers)#{Sock => <<>>},
                       connections = S#state.connections + 1}};
 handle_info({tcp, Sock, Data}, S) ->
     Buffer = <<(maps:get(Sock, S#state.buffers, <<>>))/binary, Data/binary>>,
     S1 = drain(Sock, Buffer, S),
-    case lists:member(Sock, S1#state.conns) of
-        true ->
-            _ = inet:setopts(Sock, [{active, once}]),
-            {noreply, S1};
-        false ->
-            {noreply, S1}
-    end;
+    %% a dropped connection already closed the socket; setopts then just fails
+    _ = inet:setopts(Sock, [{active, once}]),
+    {noreply, S1};
 handle_info({tcp_closed, Sock}, S) ->
     {noreply, drop_conn(Sock, S)};
 handle_info({tcp_error, Sock, _Reason}, S) ->
@@ -140,15 +144,15 @@ handle_info(_Info, S) ->
     {noreply, S}.
 
 terminate(_Reason, S) ->
-    catch gen_tcp:close(S#state.listen),
-    lists:foreach(fun(Sock) -> catch gen_tcp:close(Sock) end, S#state.conns),
+    _ = try gen_tcp:close(S#state.listen) catch _:_ -> ok end,
+    lists:foreach(fun(Sock) -> _ = try gen_tcp:close(Sock) catch _:_ -> ok end end, S#state.conns),
     ok.
 
 code_change(_OldVsn, S, _Extra) ->
     {ok, S}.
 
 drop_conn(Sock, S) ->
-    catch gen_tcp:close(Sock),
+    _ = try gen_tcp:close(Sock) catch _:_ -> ok end,
     S#state{conns = lists:delete(Sock, S#state.conns),
             buffers = maps:remove(Sock, S#state.buffers)}.
 
@@ -181,10 +185,10 @@ respond(Sock, {login_request, _Hash, _Port, _Tags}, S) ->
                       undefined -> {id_change, S#state.id};
                       Flags -> {id_change, S#state.id, Flags}
                   end,
-            catch gen_tcp:send(Sock, edl_ed2k_wire:encode(Msg)),
+            _ = try gen_tcp:send(Sock, edl_ed2k_wire:encode(Msg)) catch _:_ -> ok end,
             S;
         reject ->
-            catch gen_tcp:send(Sock, edl_ed2k_wire:encode({reject, S#state.reject_reason})),
+            _ = try gen_tcp:send(Sock, edl_ed2k_wire:encode({reject, S#state.reject_reason})) catch _:_ -> ok end,
             S;
         silent ->
             S
@@ -214,12 +218,16 @@ mk_tmp_dir(Attempts) ->
 rm_rf(Path) ->
     case file:read_file_info(Path) of
         {ok, #file_info{type = directory}} ->
-            {ok, Entries} = file:list_dir(Path),
-            lists:foreach(fun(E) -> rm_rf(filename:join(Path, E)) end, Entries),
-            _ = try file:del_dir(Path) catch _:_ -> ok end,
+            case file:list_dir(Path) of
+                {ok, Entries} ->
+                    lists:foreach(fun(E) -> rm_rf(filename:join(Path, E)) end, Entries);
+                {error, _} ->
+                    ok
+            end,
+            _ = file:del_dir(Path),
             ok;
         _ ->
-            _ = try file:delete(Path) catch _:_ -> ok end,
+            _ = file:delete(Path),
             ok
     end.
 

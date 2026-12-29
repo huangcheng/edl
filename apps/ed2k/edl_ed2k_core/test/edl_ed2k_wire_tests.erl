@@ -172,12 +172,18 @@ golden_found_sources_test() ->
 
 found_sources_bounds_test() ->
     %% out-of-range source fields have no wire form and are refused on encode
-    ?assertError(function_clause,
+    ?assertError({bad_source, _},
                  edl_ed2k_wire:encode({found_sources, ?HASH, [{1, 70000}]})),
-    ?assertError(function_clause,
+    ?assertError({bad_source, _},
                  edl_ed2k_wire:encode({found_sources, ?HASH, [{16#100000000, 1}]})),
-    ?assertError(function_clause,
-                 edl_ed2k_wire:encode({found_sources, ?HASH, [{-1, 1}]})).
+    ?assertError({bad_source, _},
+                 edl_ed2k_wire:encode({found_sources, ?HASH, [{-1, 1}]})),
+    %% offer_files validates its id/port the same way
+    ?assertError({bad_source, _},
+                 edl_ed2k_wire:encode({offer_files, [{?HASH, 1, 70000, []}]})),
+    %% the largest source values are accepted and round-trip
+    Max = {found_sources, ?HASH, [{16#FFFFFFFF, 65535}]},
+    ?assertEqual({ok, Max}, decode_server_frame(edl_ed2k_wire:encode(Max))).
 
 golden_callback_requested_test() ->
     Expected = <<16#E3, 16#07, 16#00, 16#00, 16#00, 16#35, 16#0A, 16#00, 16#00, 16#05, 16#36, 16#12>>,
@@ -261,11 +267,14 @@ golden_emule_info_test() ->
                  decode_client_frame(AnswerOs)).
 
 golden_hashset_answer_test() ->
+    %% <HASH 16><count 2><HASH[count] 16>: the file hash leads (aMule
+    %% SendHashsetPacket), the part hashes follow the count
     Expected =
-        <<16#E3, 16#23, 16#00, 16#00, 16#00, 16#52, 16#02, 16#00, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01,
+        <<16#E3, 16#33, 16#00, 16#00, 16#00, 16#52, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB,
+          16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#02, 16#00, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01,
           16#01, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01, 16#01, 16#02, 16#02, 16#02, 16#02, 16#02, 16#02, 16#02, 16#02,
           16#02, 16#02, 16#02, 16#02, 16#02, 16#02, 16#02, 16#02>>,
-    Msg = {hashset_answer, [?H2, ?H3]},
+    Msg = {hashset_answer, ?HASH, [?H2, ?H3]},
     ?assertEqual(Expected, edl_ed2k_wire:encode(Msg)),
     ?assertEqual({ok, Msg}, decode_client_frame(Expected)).
 
@@ -314,9 +323,10 @@ golden_compressed_part_test() ->
     ?assertEqual({ok, Msg}, decode_client_frame(Expected)).
 
 golden_req_filename_answer_test() ->
+    %% <HASH 16><len 2><name>: WriteString writes a 16-bit byte length
     Expected =
-        <<16#E3, 16#1A, 16#00, 16#00, 16#00, 16#59, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB,
-          16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#05, 16#00, 16#00, 16#00, 16#61, 16#2E, 16#62, 16#69, 16#6E>>,
+        <<16#E3, 16#18, 16#00, 16#00, 16#00, 16#59, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB,
+          16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#AB, 16#05, 16#00, 16#61, 16#2E, 16#62, 16#69, 16#6E>>,
     Msg = {req_filename_answer, ?HASH, <<"a.bin">>},
     ?assertEqual(Expected, edl_ed2k_wire:encode(Msg)),
     ?assertEqual({ok, Msg}, decode_client_frame(Expected)).
@@ -348,8 +358,8 @@ client_messages_roundtrip_test() ->
     client_round_trip({file_status, ?HASH, 0, <<>>}),
     client_round_trip({file_status, ?HASH, 9, <<0, 255>>}),
     client_round_trip({hashset_request, ?HASH}),
-    client_round_trip({hashset_answer, []}),
-    client_round_trip({hashset_answer, [?H2]}),
+    client_round_trip({hashset_answer, ?HASH, []}),
+    client_round_trip({hashset_answer, ?HASH, [?H2]}),
     client_round_trip({start_upload_req, ?HASH}),
     client_round_trip(accept_upload_req),
     client_round_trip(cancel_transfer),
@@ -416,7 +426,11 @@ malformed_client_messages_test() ->
                                              <<?HASH/binary, 10:16/little, 1:8>>)),
     ?assertMatch({error, {bad_payload, ?OP_HASHSETANSWER}},
                  edl_ed2k_wire:decode_client(edonkey, ?OP_HASHSETANSWER,
-                                             <<2:16/little, ?H2/binary>>)),
+                                             <<?HASH/binary, 2:16/little, ?H2/binary>>)),
+    %% a hashset answer without the leading file hash is rejected too
+    ?assertMatch({error, {bad_payload, ?OP_HASHSETANSWER}},
+                 edl_ed2k_wire:decode_client(edonkey, ?OP_HASHSETANSWER,
+                                             <<2:16/little, ?H2/binary, ?H3/binary>>)),
     ?assertMatch({error, {bad_payload, ?OP_QUEUERANKING}},
                  edl_ed2k_wire:decode_client(emule, ?OP_QUEUERANKING, <<1, 2>>)),
     ?assertMatch({error, {bad_payload, ?OP_EMULEINFO}},
@@ -425,7 +439,7 @@ malformed_client_messages_test() ->
                  edl_ed2k_wire:decode_client(emule, ?OP_EMULEINFO, <<16#3C, 7:8, 0:32>>)),
     ?assertMatch({error, {bad_payload, ?OP_REQFILENAMEANSWER}},
                  edl_ed2k_wire:decode_client(edonkey, ?OP_REQFILENAMEANSWER,
-                                             <<?HASH/binary, 10:32/little, "short">>)),
+                                             <<?HASH/binary, 10:16/little, "short">>)),
     ?assertMatch({error, {bad_payload, ?OP_COMPRESSEDPART}},
                  edl_ed2k_wire:decode_client(emule, ?OP_COMPRESSEDPART,
                                              <<?HASH/binary, 0:32/little, 0:32/little>>)).

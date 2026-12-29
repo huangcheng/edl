@@ -408,10 +408,13 @@ encode_message({file_status, Hash, Count, Bits})
     {edonkey, ?OP_FILESTATUS, <<Hash:16/binary, Count:16/little, Bits/binary>>};
 encode_message({hashset_request, Hash}) when byte_size(Hash) =:= 16 ->
     {edonkey, ?OP_HASHSETREQUEST, Hash};
-encode_message({hashset_answer, Hashes}) when is_list(Hashes), length(Hashes) =< 65535 ->
+%% aMule UploadClient.cpp SendHashsetPacket: the file hash, then the count,
+%% then the part hashes (the TCP.h comment omits the leading hash).
+encode_message({hashset_answer, Hash, Hashes}) when byte_size(Hash) =:= 16,
+                                                   is_list(Hashes), length(Hashes) =< 65535 ->
     true = lists:all(fun(H) -> is_binary(H) andalso byte_size(H) =:= 16 end, Hashes),
     {edonkey, ?OP_HASHSETANSWER,
-     <<(length(Hashes)):16/little, (iolist_to_binary(Hashes))/binary>>};
+     <<Hash:16/binary, (length(Hashes)):16/little, (iolist_to_binary(Hashes))/binary>>};
 encode_message({start_upload_req, Hash}) when byte_size(Hash) =:= 16 ->
     {edonkey, ?OP_STARTUPLOADREQ, Hash};
 encode_message(accept_upload_req) ->
@@ -422,10 +425,12 @@ encode_message(out_of_part_reqs) ->
     {edonkey, ?OP_OUTOFPARTREQS, <<>>};
 encode_message({request_filename, Hash}) when byte_size(Hash) =:= 16 ->
     {edonkey, ?OP_REQUESTFILENAME, Hash};
+%% aMule ClientTCPSocket.cpp writes WriteHash + WriteString: a 16-bit length
+%% in bytes (the TCP.h comment says 4, the code writes 2).
 encode_message({req_filename_answer, Hash, Name})
-  when byte_size(Hash) =:= 16, is_binary(Name), byte_size(Name) =< 16#FFFFFFFF ->
+  when byte_size(Hash) =:= 16, is_binary(Name), byte_size(Name) =< 65535 ->
     {edonkey, ?OP_REQFILENAMEANSWER,
-     <<Hash:16/binary, (byte_size(Name)):32/little, Name/binary>>};
+     <<Hash:16/binary, (byte_size(Name)):16/little, Name/binary>>};
 encode_message({queue_rank, Rank}) when Rank >= 0, Rank =< 16#FFFFFFFF ->
     {edonkey, ?OP_QUEUERANK, <<Rank:32/little>>};
 encode_message(ask_shared_dirs) ->
@@ -464,15 +469,21 @@ encode_message({request_parts_i64, Hash, Ranges}) when byte_size(Hash) =:= 16 ->
     {emule, ?OP_REQUESTPARTS_I64, encode_ranges(Hash, Ranges, 8)}.
 
 encode_ip_port({<<_:4/binary>> = Ip, Port}) when is_integer(Port), Port >= 0, Port =< 65535 ->
-    <<Ip/binary, Port:16/little>>.
+    <<Ip/binary, Port:16/little>>;
+encode_ip_port(Entry) ->
+    error({bad_ip_port, Entry}).
 
 encode_source({Id, Port}) when is_integer(Id), Id >= 0, Id =< 16#FFFFFFFF,
-                               is_integer(Port), Port >= 0, Port =< 65535 ->
-    <<Id:32/little, Port:16/little>>.
+                                   is_integer(Port), Port >= 0, Port =< 65535 ->
+    <<Id:32/little, Port:16/little>>;
+encode_source(Other) ->
+    error({bad_source, Other}).
 
 encode_file_entry({Hash, Id, Port, Tags}) when byte_size(Hash) =:= 16 ->
-    <<Hash:16/binary, Id:32/little, Port:16/little,
-      (length(Tags)):32/little, (encode_tags(Tags))/binary>>.
+    <<Hash:16/binary, (encode_source({Id, Port}))/binary,
+      (length(Tags)):32/little, (encode_tags(Tags))/binary>>;
+encode_file_entry(Other) ->
+    error({bad_file_entry, Other}).
 
 encode_ranges(Hash, Ranges, Width) when is_list(Ranges), length(Ranges) =< 3 ->
     Max = 1 bsl (Width * 8) - 1,
@@ -589,9 +600,9 @@ client_message(edonkey, ?OP_FILESTATUS, <<Hash:16/binary, Count:16/little, Bits/
     end;
 client_message(edonkey, ?OP_HASHSETREQUEST, <<Hash:16/binary>>) ->
     {hashset_request, Hash};
-client_message(edonkey, ?OP_HASHSETANSWER, <<Count:16/little, Rest/binary>>) ->
+client_message(edonkey, ?OP_HASHSETANSWER, <<Hash:16/binary, Count:16/little, Rest/binary>>) ->
     case byte_size(Rest) =:= Count * 16 of
-        true -> {hashset_answer, [H || <<H:16/binary>> <= Rest]};
+        true -> {hashset_answer, Hash, [H || <<H:16/binary>> <= Rest]};
         false -> throw(bad)
     end;
 client_message(edonkey, ?OP_STARTUPLOADREQ, <<Hash:16/binary>>) ->
@@ -604,7 +615,7 @@ client_message(edonkey, ?OP_OUTOFPARTREQS, <<>>) ->
     out_of_part_reqs;
 client_message(edonkey, ?OP_REQUESTFILENAME, <<Hash:16/binary>>) ->
     {request_filename, Hash};
-client_message(edonkey, ?OP_REQFILENAMEANSWER, <<Hash:16/binary, Len:32/little,
+client_message(edonkey, ?OP_REQFILENAMEANSWER, <<Hash:16/binary, Len:16/little,
                                                  Name:Len/binary>>) ->
     {req_filename_answer, Hash, Name};
 client_message(edonkey, ?OP_QUEUERANK, <<Rank:32/little>>) ->

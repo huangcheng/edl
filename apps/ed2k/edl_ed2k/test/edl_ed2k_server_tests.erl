@@ -13,6 +13,98 @@
 -define(HIGH_ID, 16#04030201).
 -define(LOW_ID, 16#00123456).
 
+interval_republish_and_reask_test() ->
+    {ok, Ts} = edl_ed2k_test_server:start(#{mode => accept, id => ?HIGH_ID}),
+    Port = edl_ed2k_test_server:port(Ts),
+    Opts = with(base([{<<"127.0.0.1">>, Port}]),
+                #{offer_interval_ms => 30, ask_interval_ms => 25, tick_ms => 10}),
+    {ok, Srv} = edl_ed2k_server:start_link(Opts),
+    try
+        ?assert(wait_connected(Srv)),
+        ok = edl_ed2k_server:want(Srv, ?HASH, 100),
+        ?assert(edl_ed2k_test_server:wait_for(
+                  fun() ->
+                      Msgs = edl_ed2k_test_server:messages(Ts),
+                      Offers = length([E || {offer_files, [E]} <- Msgs, element(1, E) =:= ?HASH]),
+                      Asks = length([1 || {get_sources, H, 100} <- Msgs, H =:= ?HASH]),
+                      Offers >= 2 andalso Asks >= 2
+                  end, 3000))
+    after
+        gen_server:stop(Srv),
+        edl_ed2k_test_server:stop(Ts)
+    end.
+
+id_change_reassignment_test() ->
+    {ok, Ts} = edl_ed2k_test_server:start(#{mode => accept, id => ?HIGH_ID, flags => 16#0100}),
+    Port = edl_ed2k_test_server:port(Ts),
+    {ok, Srv} = edl_ed2k_server:start_link(base([{<<"127.0.0.1">>, Port}])),
+    try
+        ?assert(wait_connected(Srv)),
+        %% a bare 4-byte IDCHANGE keeps the flags learned at login
+        edl_ed2k_test_server:push(Ts, {id_change, 16#01020304}),
+        ?assert(wait_status(Srv, fun(St) -> maps:get(client_id, St) =:= 16#01020304 end)),
+        St1 = edl_ed2k_server:status(Srv),
+        ?assertEqual(16#0100, maps:get(server_flags, St1)),
+        %% one with flags replaces them
+        edl_ed2k_test_server:push(Ts, {id_change, 16#05060708, 16#0200}),
+        ?assert(wait_status(Srv, fun(St) -> maps:get(client_id, St) =:= 16#05060708 end)),
+        ?assertEqual(16#0200, maps:get(server_flags, edl_ed2k_server:status(Srv)))
+    after
+        gen_server:stop(Srv),
+        edl_ed2k_test_server:stop(Ts)
+    end.
+
+subscription_lifecycle_test() ->
+    {ok, Ts} = edl_ed2k_test_server:start(#{mode => silent}),
+    Port = edl_ed2k_test_server:port(Ts),
+    {ok, Srv} = edl_ed2k_server:start_link(base([{<<"127.0.0.1">>, Port}])),
+    Subs = [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, 256)],
+    try
+        %% not connected yet: callback requests are refused, not queued
+        ?assertEqual({error, not_connected}, edl_ed2k_server:request_callback(Srv, 1)),
+        lists:foreach(fun(P) -> ?assertEqual(ok, edl_ed2k_server:subscribe(Srv, P)) end, Subs),
+        Extra = spawn(fun() -> receive stop -> ok end end),
+        ?assertEqual({error, too_many}, edl_ed2k_server:subscribe(Srv, Extra)),
+        %% a dead subscriber is pruned by its monitor, freeing the slot
+        [First | _] = Subs,
+        First ! stop,
+        ?assert(edl_ed2k_test_server:wait_for(
+                  fun() ->
+                      ok =:= edl_ed2k_server:subscribe(Srv, Extra)
+                  end, 2000))
+    after
+        gen_server:stop(Srv),
+        edl_ed2k_test_server:stop(Ts),
+        lists:foreach(fun(P) -> exit(P, kill) end, Subs)
+    end.
+
+invalid_options_test() ->
+    Base = base([{<<"127.0.0.1">>, 1}]),
+    %% gen_server:start is unlinked, so a rejected init cannot take the test
+    %% process down with it
+    ?assertEqual({error, bad_client_hash},
+                 gen_server:start(edl_ed2k_server,
+                                  with(Base, #{client_hash => <<"short">>}), [])),
+    ?assertEqual({error, bad_port},
+                 gen_server:start(edl_ed2k_server, with(Base, #{port => 70000}), [])),
+    ?assertEqual({error, bad_nickname},
+                 gen_server:start(edl_ed2k_server, with(Base, #{nickname => 123}), [])),
+    %% a list nickname is normalized to a binary
+    {ok, Srv} = gen_server:start(edl_ed2k_server, with(Base, #{nickname => "edl-list"}), []),
+    ?assertEqual(ok, gen_server:stop(Srv)).
+
+want_size_bound_test() ->
+    {ok, Ts} = edl_ed2k_test_server:start(#{mode => silent}),
+    Port = edl_ed2k_test_server:port(Ts),
+    {ok, Srv} = edl_ed2k_server:start_link(base([{<<"127.0.0.1">>, Port}])),
+    try
+        ?assertEqual({error, badarg}, edl_ed2k_server:want(Srv, ?HASH, 16#10000000000000000)),
+        ?assertEqual(ok, edl_ed2k_server:want(Srv, ?HASH, 16#FFFFFFFFFFFFFFFF))
+    after
+        gen_server:stop(Srv),
+        edl_ed2k_test_server:stop(Ts)
+    end.
+
 %% --- helpers ----------------------------------------------------------------
 
 base(Servers) ->
@@ -46,9 +138,9 @@ wait_status(Srv, Pred) ->
     edl_ed2k_test_server:wait_for(fun() -> Pred(edl_ed2k_server:status(Srv)) end, 3000).
 
 wait_msg(Ts, Pred) ->
-    wait_msg(Ts, Pred, 3000, []).
+    wait_msg(Ts, Pred, 3000).
 
-wait_msg(Ts, Pred, Timeout, _Acc) ->
+wait_msg(Ts, Pred, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
     wait_msg_loop(Ts, Pred, Deadline).
 
@@ -173,14 +265,18 @@ dead_server_backoff_test() ->
     T0 = erlang:monotonic_time(millisecond),
     {ok, Srv} = edl_ed2k_server:start_link(Opts),
     try
-        ?assert(wait_status(Srv, fun(St) -> maps:get(attempts, St) >= 4 end)),
+        Full = fun(St) ->
+                       maps:get(attempts, St) >= 4 andalso
+                           maps:get(state, St) =:= disconnected andalso
+                           maps:get(last_error, St) =:= {connect, econnrefused}
+               end,
+        ?assert(wait_status(Srv, Full)),
         Elapsed = erlang:monotonic_time(millisecond) - T0,
         %% delays 40 + 80 + 100 (capped) before the fourth attempt
         ?assert(Elapsed >= 200),
-        St = edl_ed2k_server:status(Srv),
-        ?assertEqual(disconnected, maps:get(state, St)),
-        ?assertMatch({connect, econnrefused}, maps:get(last_error, St)),
-        ?assert(is_process_alive(Srv))
+        %% the link keeps retrying after the fourth failure
+        A = maps:get(attempts, edl_ed2k_server:status(Srv)),
+        ?assert(wait_status(Srv, fun(St) -> maps:get(attempts, St) > A end))
     after
         gen_server:stop(Srv)
     end.
@@ -213,10 +309,12 @@ login_timeout_test() ->
     Opts = with(base([{<<"127.0.0.1">>, Port}]), #{login_timeout_ms => 60, backoff_ms => 20}),
     {ok, Srv} = edl_ed2k_server:start_link(Opts),
     try
-        ?assert(wait_status(Srv, fun(St) -> maps:get(attempts, St) >= 2 end)),
-        St = edl_ed2k_server:status(Srv),
-        ?assertEqual(disconnected, maps:get(state, St)),
-        ?assertEqual(login_timeout, maps:get(last_error, St)),
+        Full = fun(St) ->
+                       maps:get(attempts, St) >= 2 andalso
+                           maps:get(state, St) =:= disconnected andalso
+                           maps:get(last_error, St) =:= login_timeout
+               end,
+        ?assert(wait_status(Srv, Full)),
         ?assert(edl_ed2k_test_server:connections(Ts) >= 2)
     after
         gen_server:stop(Srv),
@@ -256,7 +354,8 @@ want_publishes_and_asks_sources_test() ->
                      wait_msg(Ts, fun({get_sources, ?HASH2, N}) -> N =:= BigSize;
                                       (_) -> false
                                    end)),
-        %% unwant offers the remaining list
+        %% unwant offers the remaining list (only frames after the clear count)
+        ok = edl_ed2k_test_server:clear(Ts),
         ok = edl_ed2k_server:unwant(Srv, ?HASH2),
         ?assertMatch({offer_files, [_]},
                      wait_msg(Ts, fun({offer_files, [{?HASH, _, _, _}]}) -> true; (_) -> false end)),
@@ -345,7 +444,10 @@ found_sources_dedup_test() ->
         ?assertEqual({error, not_wanted}, edl_ed2k_server:sources(Srv, ?HASH2)),
         ?assertEqual(4, maps:get(?HASH, maps:get(sources, edl_ed2k_server:status(Srv)))),
         ok = edl_ed2k_server:unsubscribe(Srv, self()),
-        ok = refute_message(60)
+        %% a new source with remaining room is not delivered after unsubscribe
+        ok = edl_ed2k_server:want(Srv, ?HASH2, 10),
+        edl_ed2k_test_server:push(Ts, {found_sources, ?HASH2, [S5]}),
+        ok = refute_message(80)
     after
         gen_server:stop(Srv),
         edl_ed2k_test_server:stop(Ts)
@@ -391,9 +493,11 @@ server_status_and_message_test() ->
     {ok, Srv} = edl_ed2k_server:start_link(base([{<<"127.0.0.1">>, Port}])),
     try
         ?assert(wait_connected(Srv)),
-        edl_ed2k_test_server:push(Ts, {server_status, 1000, 50000}),
+        %% pushed last: TCP ordering makes observing server_users prove the
+        %% earlier two frames (no observable state) were handled too
         edl_ed2k_test_server:push(Ts, {server_message, <<"hello\r\nworld">>}),
         edl_ed2k_test_server:push(Ts, callback_fail),
+        edl_ed2k_test_server:push(Ts, {server_status, 1000, 50000}),
         ?assert(wait_status(Srv, fun(St) -> maps:get(server_users, St) =:= 1000 end)),
         St = edl_ed2k_server:status(Srv),
         ?assertEqual(1000, maps:get(server_users, St)),
@@ -421,7 +525,13 @@ malformed_server_data_reconnects_test() ->
         edl_ed2k_test_server:push_raw(Ts, <<16#E3, 3:32/little, ?OP_IDCHANGE, 1, 2>>),
         ?assert(edl_ed2k_test_server:wait_for(
                   fun() -> edl_ed2k_test_server:connections(Ts) =:= Conn1 + 1 end, 3000)),
-        ?assert(wait_connected(Srv))
+        ?assert(wait_connected(Srv)),
+        %% an opcode the codec does not model is ignored: the link stays up
+        Conn2 = edl_ed2k_test_server:connections(Ts),
+        edl_ed2k_test_server:push_raw(Ts, <<16#E3, 3:32/little, 16#FE, 1, 2>>),
+        edl_ed2k_test_server:push(Ts, {server_status, 1, 2}),
+        ?assert(wait_status(Srv, fun(St) -> maps:get(server_users, St) =:= 1 end)),
+        ?assertEqual(Conn2, edl_ed2k_test_server:connections(Ts))
     after
         gen_server:stop(Srv),
         edl_ed2k_test_server:stop(Ts)
