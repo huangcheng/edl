@@ -115,6 +115,24 @@ it and removes it from placement; running tasks continue. `false`
 reverses it. Events `node_drained` / `node_undrained`. No auto-disconnect
 in M11.
 
+### 4.5 Revocation
+
+A join token is single-use, but a node's certificate and persisted id
+would otherwise be admitted for as long as the CA is trusted. The
+control keeps a persisted deny-list (`node_id`, certificate serial,
+revoked at): `PATCH /api/fleet/nodes/:id {"revoked": true}` adds to it,
+disconnects the node, emits `node_revoked` and refuses its next hello.
+Hello and heartbeat frames carry the deny-list version, so data listeners
+drop a revoked member without a restart and a running transfer with it is
+stopped (`fleet_transfer_failed`; verified chunks stay valid). In
+static-peer mode (§7) revocation is removing the fingerprint from every
+peer's `edl_fleet.peers`.
+
+CA key loss means no node can join until a new CA is minted and every
+node re-joins; existing certificates keep working meanwhile. A
+compromised CA means a new CA, re-joining every node, and treating every
+prior fleet transfer as exposed.
+
 ## 5. Task placement
 
 `POST /api/downloads` gains:
@@ -127,6 +145,9 @@ in M11.
 | `delegate_labels` | executor selector |
 | `delegate_mode` | `proxy` (HTTP/HTTPS) or `transfer` (BT/ed2k); default by protocol |
 | `fetch_back` | transfer mode only; default `true` |
+| `seed_to_fleet` | HTTP/FTP only; overrides `edl_fleet.seed_to_fleet` for this task — `false` keeps a private artifact out of fleet sharing (§7) |
+| `checksum` | HTTP/FTP only; expected `sha256:<hex>` of the file; verified on completion and the anchor for any fleet-sourced chunk (§7) |
+| `mirrors` | HTTP/FTP only; extra source URLs for the same representation; a mirror is used only while it presents the same size and validator as `url` (§7) |
 
 Rules:
 
@@ -200,7 +221,11 @@ protocol-derived id; the fleet key is `{owner, id}`.
 - Node-originated events are re-published with `node` set:
   `state_changed`, `piece_completed`, `download_completed`,
   `download_removed`, `error`. Fleet adds `node_joined`, `node_lost`,
-  `node_drained`, `node_undrained`, `task_delegated`, `task_adopted`.
+  `node_drained`, `node_undrained`, `node_revoked`, `task_delegated`,
+  `task_adopted`, and the data-channel events `fleet_transfer_started`
+  (`direction: serve | fetch`), `fleet_transfer_finished`,
+  `fleet_transfer_failed`, `fleet_peer_dropped` (served a bad chunk),
+  `fleet_denied` (authorization refused).
 
 ## 7. Fleet-private piece exchange
 
@@ -227,19 +252,52 @@ protocol-derived id; the fleet key is `{owner, id}`.
   protocol once M8 lands; until then the availability map omits ed2k.
 - **Generic artifacts.** HTTP/FTP results are shared and fetched with
   `edl_fleet_wire`: a framed chunk protocol with a manifest (`size`,
-  `chunk_size` default 1 MiB, SHA-256 per chunk). Used for fetch-back (§8)
-  and, when `edl_fleet.seed_to_fleet` is true, for fleet sharing of
-  completed HTTP/FTP files.
-- **Authorization.** The data listener is mTLS (same fleet CA); the
-  handshake carries node id + task/hash id. The serving node checks the
-  requester is an admitted member and, for fetch-back, that it is the task
-  owner — via a short `authorize` frame to the control, cached for the
-  connection.
+  `chunk_size` 1 MiB, SHA-256 per chunk) plus the node's chunk have-map.
+  Used for fetch-back (§8) and, when `edl_fleet.seed_to_fleet` is true
+  and the task did not opt out (`seed_to_fleet: false`), for fleet
+  sharing of HTTP/FTP files — completed ones in full, partial ones chunk
+  by chunk: a chunk is advertised only after it is written and hashed,
+  and after a restart unconfirmed chunks are re-hashed before they are
+  advertised again. The manifest digest is the content key: the receiver
+  verifies every chunk against it and trusts it only because its
+  producer fetched the bytes from the origin over TLS, or because the
+  task's `checksum` anchors it. A peer that serves a bad chunk is
+  dropped (`fleet_peer_dropped`).
+- **Chunk scheduler and source policy.** `edl_http_download` plans fixed
+  per-connection ranges today; it moves to a 1 MiB chunk work queue with
+  a persisted per-chunk have-map, and one worker per source (origin,
+  mirror, fleet peer) pulls the next pending chunk that source has.
+  Sources are **fleet-first with demotion**: a fleet peer that has a
+  chunk serves it, origin and mirrors fill the gaps and are the
+  permanent fallback, and a peer whose measured throughput stays below
+  the origin's for a bounded interval is demoted and its pending chunks
+  reassigned — a wrong choice costs one chunk. A mirror is used only
+  while it presents the same size and validator as `url`. Because the
+  origin is always a source, two nodes pulling from each other cannot
+  deadlock. The scheduler ships first without any fleet as `mirrors`.
+- **Authorization.** The data listener is mTLS with the fleet CA as the
+  only trust anchor (never system roots); plaintext and unknown CAs are
+  refused. The handshake carries node id + task/hash id, and the serving
+  node binds the claimed node id to the connection certificate (SAN): a
+  claim that does not match the certificate is dropped. It checks the
+  requester is an admitted member and, for fetch-back, that it is the
+  task owner — via a short `authorize` frame to the control, cached for
+  the connection but never longer than the heartbeat timeout. Without an
+  answer the fetch fails closed (`fleet_denied`); member-to-member
+  sharing may continue on cached membership within the same bound.
 - **Bounds.** `max_fleet_peers_per_torrent` (4), `max_transfers_per_node`
   (4), transfer window 4 MiB, chunk 1 MiB, handshake timeout 10 s, all
   through the existing rate limiter.
 - **Private torrents.** Never enter the availability map and are never
   served over the fleet channel (BEP-27 semantics).
+- **Static-peer mode (no control plane).** For a LAN or tailnet fleet
+  without a control node, `edl_fleet.peers` lists `host:port` plus a
+  pinned certificate fingerprint per peer. The data listener verifies the
+  leaf against the pin, so the pin is the node's identity, the list is
+  the membership and removing an entry is the revocation (§4.5). No
+  tokens, `authorize` frames, relay or availability map beyond the list.
+  mTLS stays mandatory: boot refuses a peer list without
+  `edl_fleet.tls_dir`, and plaintext is never a fallback.
 
 ## 8. Delegated egress
 
@@ -299,7 +357,7 @@ New routes (control role; bearer auth and CSRF rules unchanged):
 | GET | `/api/fleet` | fleet summary: enabled, role, node/task counts |
 | GET | `/api/fleet/nodes` | node list |
 | GET | `/api/fleet/nodes/:id` | labels, protocols, capacity, state, tasks |
-| PATCH | `/api/fleet/nodes/:id` | labels, `drained` |
+| PATCH | `/api/fleet/nodes/:id` | labels, `drained`, `revoked` (§4.5) |
 | POST | `/api/fleet/tokens` | mint a single-use join token |
 | GET | `/api/fleet/tokens` | outstanding tokens (hashes only) |
 
@@ -343,6 +401,7 @@ OpenAPI is updated; eunit asserts every route/method served by
 | `edl_fleet.proxy_enabled` | `true` | `EDL_FLEET_PROXY` | HTTP/HTTPS tunnel proxy mode |
 | `edl_fleet.proxy_ports` | `[80, 443]` | `EDL_FLEET_PROXY_PORTS` | tunnel target ports |
 | `edl_fleet.seed_to_fleet` | `true` | `EDL_FLEET_SEED_TO_FLEET` | serve fleet peers |
+| `edl_fleet.peers` | `[]` | `EDL_FLEET_PEERS` | static-peer mode: `host:port@sha256:<fingerprint>,…`; empty = control-discovered peers only |
 | `edl_fleet.fetch_back` | `true` | `EDL_FLEET_FETCH_BACK` | default for transfer delegation |
 | `edl_fleet.egress_rules` | `[]` | `EDL_FLEET_EGRESS_RULES_FILE` | ordered delegation rules |
 
@@ -393,6 +452,8 @@ main adoption blocker.
 | Slow node | forwarded ops time out at 2 s → 503; snapshots bounded ≤ 2 Hz; no coordinator blocking |
 | Hostile hello / frame / task spec | rejected at the boundary; never crashes registry or node |
 | Data-channel abuse | mTLS + member/owner authorization; per-connection, per-node and relay caps; rate limiter; proxy ports allow-listed |
+| Member revoked mid-transfer | transfer stopped `fleet_transfer_failed`; verified chunks stay valid, the source is replaced |
+| Control unreachable during a fetch | owner-authorized fetch-back fails closed (`fleet_denied`); member sharing continues on cached membership within the heartbeat timeout |
 | API exposure | fleet mode refuses plaintext or unauthenticated control API |
 
 No unbounded queues: task tables, token tables, snapshot maps, relay
@@ -415,12 +476,29 @@ fire-and-forget workers are monitored.
       node B runs there; a user can browse node B's directories within its
       roots; control list/status/actions work; node loss isolated;
       plaintext API refused.
-- [ ] **M11.3 Fleet-private exchange.** Availability map, mTLS data
-      listener, BT-over-fleet peers, generic chunk protocol + manifest,
-      relay fallback, seed_to_fleet, private-torrent exclusion. Gate:
-      node B completes a BT download from node A with no public peers;
-      pieces verified; the same works with direct connectivity blocked
-      via relay; private torrent never served.
+- [ ] **M11.3a HTTP chunk scheduler + mirrors (no fleet).** The 1 MiB
+      chunk work queue with persisted have-map in `edl_http_download`;
+      `mirrors` on `POST /api/downloads` with size + validator equality;
+      chunk-granularity resume; task `checksum` verified on completion.
+      Gate: two in-test mirrors (one throttled) interleave chunks by
+      throughput; a kill resumes with only missing chunks refetched; a
+      mirror whose validator differs is dropped; resume state in the old
+      segment format restarts cleanly.
+- [ ] **M11.3b Static-peer data plane.** mTLS data listener with pinned
+      fingerprints, `edl_fleet_wire` serve/fetch with manifest and
+      have-maps (partial copies serve), fleet-first source policy,
+      seed_to_fleet per task, private-torrent exclusion, `fleet_*`
+      events. Needs no control plane. Gate: node B completes an HTTP
+      download from node A with the origin unreachable; a partially
+      downloaded A serves its chunks; a tampered chunk is rejected and
+      the peer dropped; an unlisted fingerprint is refused.
+- [ ] **M11.3c Control-discovered exchange.** Availability map with
+      have-maps, `authorize` frames and membership caching, BT-over-fleet
+      peers (`-EDFL01-`), relay fallback, revocation on the data channel.
+      Needs M11.1. Gate: node B completes a BT download from node A with
+      no public peers; pieces verified; the same via relay with direct
+      connectivity blocked; a revoked certificate is refused; private
+      torrent never served.
 - [ ] **M11.4 Delegated egress.** Egress rules, explicit delegation,
       proxy mode for HTTP/HTTPS, transfer/fetch-back for BT/ed2k,
       resumable chunks, failure semantics. Gate: a rule-matched HTTPS task
@@ -433,8 +511,10 @@ fire-and-forget workers are monitored.
 
 Dependencies: M11.1–M11.2 need only M4/M6 (both done) and can proceed in
 parallel with M7–M9; the fleet must not starve protocol completeness.
-M11.3's BT path is independent of M7–M9; its ed2k path waits for M8.
-M11.4 is independent of M7–M9.
+M11.3a needs only M6 and M11.3b only M11.3a plus the fleet TLS material,
+so the data plane may land before or alongside M11.1–M11.2; M11.3c and
+M11.4 need M11.1. M11.3c's BT path is independent of M7–M9; its ed2k path
+waits for M8.
 
 ### 13.1 M11.1 work breakdown
 
@@ -565,7 +645,7 @@ returned by the API.
 | `edl_fleet.max_nodes` | `64` | `EDL_FLEET_MAX_NODES` |
 | `edl_fleet.max_tokens` | `100` | `EDL_FLEET_MAX_TOKENS` |
 
-`data_port` is reserved in M11.1 (the data listener arrives in M11.3);
+`data_port` is reserved in M11.1 (the data listener arrives in M11.3b);
 `control_addr` is required for the node role.
 
 **Tooling**
@@ -618,10 +698,16 @@ the join flow; compile, eunit and xref are green.
   capacity tie-break; task records keyed `{owner, id}`; snapshot merge in
   ETS; forwarded ops with a 2 s timeout; SSE federation with `node` set;
   new error codes; API TLS/auth enforcement verified end to end.
-- **M11.3 Fleet-private exchange.** Availability map; mTLS data
-  listener; BT-over-fleet peers with the fleet peer-ID prefix; generic
-  chunk protocol + SHA-256 manifest; bounded control relay; seed_to_fleet;
-  private-torrent exclusion.
+- **M11.3a Chunk scheduler.** Chunk work queue and persisted have-map in
+  `edl_http_download`; `mirrors` with validator equality; chunk resume;
+  `checksum` on completion.
+- **M11.3b Static-peer data plane.** Pinned-fingerprint mTLS data
+  listener; `edl_fleet_wire` serve/fetch; manifest + have-maps;
+  fleet-first source policy; seed_to_fleet per task; `fleet_*` events.
+- **M11.3c Control-discovered exchange.** Availability map with
+  have-maps; `authorize` + membership cache; BT-over-fleet peers with the
+  fleet peer-ID prefix; bounded control relay; revocation on the data
+  channel; private-torrent exclusion.
 - **M11.4 Delegated egress.** Egress rules and `delegate_mode`; proxy
   tunnel for HTTP/HTTPS; transfer + fetch-back for BT/ed2k; resumable
   chunks; delegate-loss semantics.
@@ -638,10 +724,16 @@ the join flow; compile, eunit and xref are green.
 - **Placement:** selectors, tie-break, every error code; forwarded
   actions; folder picker within roots (traversal, symlink escape,
   missing path, entry cap); SSE events; node-down isolation.
+- **Scheduler:** two in-test mirrors (one throttled) interleave chunks by
+  throughput; kill-and-resume refetches only missing chunks; a mirror
+  with a different validator is dropped; a wrong `checksum` fails the
+  task.
 - **Exchange:** BT fleet-peer download with hash verification; relay
-  path exercised with direct connectivity disabled; generic chunk
-  transfer with manifest tamper detection; private-torrent exclusion;
-  bounds under churn.
+  path exercised with direct connectivity disabled; static-peer mode
+  with no control (pinned fingerprints, unlisted fingerprint refused);
+  a partial copy serves only written-and-hashed chunks; generic chunk
+  transfer with manifest tamper detection; a demoted slow peer's chunks
+  are reassigned; private-torrent exclusion; bounds under churn.
 - **Delegation:** egress-rule matching (host suffix, URL prefix, tracker);
   proxy tunnel for HTTPS (local storage/resume, port allow-list);
   fetch-back verified and resumable; BT delegation; executor loss.
@@ -669,6 +761,29 @@ the join flow; compile, eunit and xref are green.
   specifics — so it remains a general "run this where egress is better"
   capability.
 
+### 15.1 Threat model and controls
+
+| Threat | Control |
+|---|---|
+| Rogue peer on the LAN / tailnet | mTLS with the fleet CA as the only trust anchor; plaintext refused; handshake timeout; a pre-auth connection cap; separate listener and caps from the public BitTorrent listener, which is unauthenticated by design |
+| Unauthenticated flood on the data port | Pre-auth connections counted and capped; after handshake, transfers per node (`max_transfers_per_node`) and the rate limiter |
+| Stolen device / certificate reuse | Deny-list pushed on hello and heartbeat (§4.5); static-peer mode: remove the pin |
+| Member reads artifacts it should not | Membership is read access to every shared `seed_to_fleet` artifact — stated, not implied; per-task opt-out; fetch-back owner-authorized |
+| Identity spoofing inside the channel | Node id bound to the connection certificate; static mode: the pin is the identity, no claims accepted |
+| Poisoned or substituted content | Per-chunk SHA-256 against a manifest trusted only via origin TLS or the task `checksum`; URL aliases require size and validator equality; bad-chunk peer dropped |
+| Metadata leakage | The availability map and `peers` answers expose what nodes hold to the operator and members; URLs stay hashed; keys `0600`, `tls_dir` `0700`, never in snapshots or API output |
+| Abuse without visibility | `fleet_transfer_*`, `fleet_peer_dropped`, `fleet_denied` events (§6) |
+| Exposure on personal devices | Fleet ports bind the fleet interface where possible, are never port-forwarded, and never share a port or cap with the public listener |
+
+### 15.2 Residual risks (accepted)
+
+- A compromised admitted member can read any shared artifact and serve
+  arbitrary bytes for its own chunks — bounded by per-chunk verification,
+  not prevented.
+- The control operator sees the fleet's download metadata.
+- A peer that answers slowly is a liveness problem bounded by per-chunk
+  timeouts and demotion, not a confidentiality one.
+
 ## 16. Decisions and open questions
 
 - **Control transport: custom mTLS protocol, not OTP distribution.**
@@ -678,6 +793,13 @@ the join flow; compile, eunit and xref are green.
   least privilege, one framing codec shared with the data channel, no
   epmd/cookie/long-name operations, and the same behaviour on Windows.
   Fleet semantics (roles, hello admission, drain, reconnect) are kept.
+- **Not the Erlang cookie, a fleet PSK or a hand-rolled key exchange.**
+  The distribution cookie is one shared secret granting full RPC over
+  every node (no least privilege, no per-node identity, no revocation)
+  over a cleartext channel whose remedy (`inet_tls`) needs certificates
+  anyway. A PSK keeps the cookie's defects minus the cleartext. Pinned
+  self-signed certificates are the no-CA variant (static-peer mode); a
+  hand-rolled handshake would invent a format for no gain over `ssl`.
 - **Delegated results:** proxy mode for HTTP/HTTPS (task stays local,
   bytes cross the restricted leg once, resume preserved); transfer +
   fetch-back for BT/ed2k, where a remote swarm peer cannot be proxied

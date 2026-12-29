@@ -798,6 +798,16 @@ fleet path tracks M8.
   (1 MiB chunks, 4 MiB window); `edl_fleet.seed_to_fleet` (default true)
   enables serving fleet peers. Private torrents never enter the map and
   are never served over the fleet channel (BEP-27).
+- HTTP/FTP downloads use a 1 MiB chunk scheduler fed by the origin,
+  `mirrors` and fleet peers (fleet-first with demotion; the origin is the
+  permanent fallback); a chunk is served only once written and hashed,
+  so partial copies serve. The scheduler ships first as `mirrors` without
+  any fleet.
+- Static-peer mode (no control): `edl_fleet.peers` lists `host:port` with
+  pinned certificate fingerprints — the pin is the identity, the list the
+  membership, mTLS still mandatory, no relay. HTTP/FTP sharing is per
+  task (`seed_to_fleet` overrides the global flag); the manifest digest
+  is the content key, anchored by origin TLS or the task `checksum`.
 - Bounds: max 4 fleet peers per torrent, 4 transfers per node, relay
   window 4 MiB, handshake timeout 10 s, all transfers through the
   existing rate limiter.
@@ -824,6 +834,10 @@ fleet path tracks M8.
 
 - Least-privilege control protocol (typed frames only, no RPC surface);
   fleet traffic is mTLS-only; join tokens are single-use and expire.
+- The fleet CA is the only trust anchor (no system roots); every data
+  frame's node id is bound to the connection certificate; revoked nodes
+  (persisted deny-list pushed on hello) are refused on reconnect and on
+  the data channel; a fetch that cannot be authorized fails closed.
 - In fleet mode the control API must be TLS (`edl_api.tls_*` or a trusted
   reverse proxy) with auth enforced; boot refuses plaintext or
   unauthenticated fleet control.
@@ -851,6 +865,11 @@ fleet path tracks M8.
       with no public peers; pieces hash-verified; the same works with
       direct connectivity blocked via the control relay; private torrents
       never exchanged.
+- [ ] Chunk scheduler and static-peer data plane: two mirrors interleave
+      by throughput and resume refetches only missing chunks; a mirror
+      with a differing validator is dropped; node B completes an HTTP
+      download from node A with the origin unreachable and no control
+      plane; a partial copy serves only written-and-hashed chunks.
 - [ ] Delegation: a rule-matched HTTPS task streams through the executor
       tunnel with local storage/resume; a BT task delegates and fetches
       back verified, resumable chunks; `fetch_back: false` keeps it
@@ -858,6 +877,10 @@ fleet path tracks M8.
 - [ ] Bad/expired/used tokens rejected; plaintext control/data refused;
       unauthorized fetch/tunnel rejected; plaintext or unauthenticated
       control API refused; node API loopback-only.
+- [ ] Revocation and anchoring: a revoked node's certificate is refused
+      on reconnect and on the data channel; static-peer mode refuses an
+      unlisted fingerprint; a tampered manifest chunk is rejected and the
+      serving peer dropped.
 - [ ] Golden vectors for framing, tokens, selectors, rule matching and
       manifests; `rebar3 eunit`, `rebar3 xref` green; README fleet/config
       sections and operations docs updated.
