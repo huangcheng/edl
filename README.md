@@ -135,9 +135,18 @@ a 3 MiB HTTP download against its sha256, the SSE stream during the
 download, the 409 for a duplicate, a magnet in the `metadata` state,
 404/400 answers, that removing a download keeps its data file, and a
 clean SIGTERM shutdown. Nothing is published to the host. The same image
-runs the daemon when the entrypoint is left alone
-(`docker run --rm -p 127.0.0.1:37878:37878 edl:live`); it disables DHT
-bootstrap (no outbound traffic) and keeps the API on loopback.
+runs the daemon when the entrypoint is left alone:
+
+```sh
+docker run --rm -p 127.0.0.1:37878:37878 edl:live
+```
+
+Inside the container the daemon binds the API on all interfaces so that
+published port reaches it, and it runs with the DHT node disabled (no
+outbound traffic): publish the port on the host's loopback only, and set
+`EDL_API_TOKEN` if anything beyond that is exposed — on a non-loopback
+listener the loopback `Host` check of the DNS-rebinding defence does not
+apply.
 
 ## Configuration
 
