@@ -27,7 +27,7 @@ more_test() ->
     Full = edl_ed2k_wire:encode({queue_rank, 42}),
     lists:foreach(
       fun(N) -> ?assertEqual(more, edl_ed2k_wire:decode_frame(binary:part(Full, 0, N))) end,
-      lists:seq(0, byte_size(Full) - 2)),
+      lists:seq(0, byte_size(Full) - 1)),
     lists:foreach(
       fun(N) -> ?assertEqual(more, edl_ed2k_wire:frame_size(binary:part(Full, 0, N))) end,
       lists:seq(0, 4)),
@@ -62,7 +62,11 @@ zlib_bomb_test() ->
     Z = zlib:compress(Plain),
     ?assert(byte_size(Z) < 10000),
     Frame = <<?OP_PACKEDPROT, (byte_size(Z) + 1):32/little, ?OP_QUEUERANK, Z/binary>>,
-    ?assertEqual({error, frame_too_large}, edl_ed2k_wire:decode_frame(Frame)).
+    ?assertEqual({error, frame_too_large}, edl_ed2k_wire:decode_frame(Frame)),
+    %% exact budget boundary of the shared inflate/2 (the cap is inclusive)
+    AtCap = binary:copy(<<0>>, ?ED2K_MAX_FRAME),
+    ?assertEqual({ok, AtCap}, edl_ed2k_wire:inflate(zlib:compress(AtCap), ?ED2K_MAX_FRAME)),
+    ?assertEqual({error, too_large}, edl_ed2k_wire:inflate(zlib:compress(AtCap), ?ED2K_MAX_FRAME - 1)).
 
 bad_zlib_test() ->
     ?assertEqual({error, bad_compressed},
@@ -75,18 +79,22 @@ bad_zlib_test() ->
                                              ?OP_QUEUERANK, Truncated/binary>>)).
 
 packed_roundtrip_test() ->
-    %% zlib:compress(<<7:16/little, 0:80>>) is 10 bytes, the payload 12
-    Expected = <<16#D4, 16#0C, 16#00, 16#00, 16#00, 16#60,
-                 16#78, 16#9C, 16#63, 16#67, 16#40, 16#00, 16#00, 16#00, 16#60, 16#00, 16#08>>,
+    Payload = <<7:16/little, 0:80>>,
+    Z = zlib:compress(Payload),
+    ?assert(byte_size(Z) < byte_size(Payload)),
+    %% framing contract: packed protocol byte, len = compressed + 1, opcode in the header
+    Expected = <<?OP_PACKEDPROT, (byte_size(Z) + 1):32/little, ?OP_QUEUERANKING, Z/binary>>,
     Packed = edl_ed2k_wire:encode_packed({queue_ranking, 7}),
     ?assertEqual(Expected, Packed),
     {ok, Frame, <<>>} = edl_ed2k_wire:decode_frame(Packed),
-    ?assertMatch(#{protocol := emule, opcode := ?OP_QUEUERANKING, packed := true}, Frame),
+    ?assertEqual(#{protocol => emule, opcode => ?OP_QUEUERANKING, payload => Payload, packed => true}, Frame),
     ?assertEqual({ok, {queue_ranking, 7}},
                  edl_ed2k_wire:decode_client(emule, ?OP_QUEUERANKING, maps:get(payload, Frame))).
 
 packed_fallback_test() ->
-    Data = crypto:strong_rand_bytes(200),
+    %% deterministic incompressible tail: 1 KiB of hashed counter bytes dwarfs
+    %% the ~14-byte savings on the header, so packing is not worthwhile
+    Data = noise(1024),
     Plain = edl_ed2k_wire:encode({compressed_part, ?HASH, 0, 184320, Data}),
     ?assertEqual(Plain, edl_ed2k_wire:encode_packed({compressed_part, ?HASH, 0, 184320, Data})),
     ?assertMatch(<<16#C5, _/binary>>, Plain).
@@ -97,7 +105,32 @@ not_packable_test() ->
 frame_too_large_on_encode_test() ->
     Huge = binary:copy(<<0>>, ?ED2K_MAX_FRAME),
     ?assertError({ed2k_frame_too_large, _},
-                 edl_ed2k_wire:encode({compressed_part, ?HASH, 0, 1, Huge})).
+                 edl_ed2k_wire:encode({compressed_part, ?HASH, 0, 1, Huge})),
+    %% encode_packed enforces the same cap on the unpacked payload
+    ?assertError({ed2k_frame_too_large, _},
+                 edl_ed2k_wire:encode_packed({compressed_part, ?HASH, 0, 1, Huge})).
+
+frame_size_boundary_test() ->
+    %% compressed_part header is 16 + 4 + 4 bytes, so this payload is exactly ?ED2K_MAX_FRAME
+    Data = binary:copy(<<0>>, ?ED2K_MAX_FRAME - 24),
+    Bin = edl_ed2k_wire:encode({compressed_part, ?HASH, 0, 1, Data}),
+    ?assertMatch(<<16#C5, (?ED2K_MAX_FRAME + 1):32/little, ?OP_COMPRESSEDPART, _/binary>>, Bin),
+    ?assertEqual({ok, ?ED2K_MAX_FRAME + 6}, edl_ed2k_wire:frame_size(Bin)),
+    {ok, Frame, <<>>} = edl_ed2k_wire:decode_frame(Bin),
+    ?assertEqual(?ED2K_MAX_FRAME, byte_size(maps:get(payload, Frame))),
+    %% and packing such a payload keeps it inside the cap too
+    {ok, PackedFrame, <<>>} = edl_ed2k_wire:decode_frame(
+                                edl_ed2k_wire:encode_packed({compressed_part, ?HASH, 0, 1, Data})),
+    ?assertEqual(?ED2K_MAX_FRAME, byte_size(maps:get(payload, PackedFrame))),
+    %% one byte more is refused on both paths
+    Bigger = binary:copy(<<0>>, ?ED2K_MAX_FRAME - 23),
+    ?assertError({ed2k_frame_too_large, _},
+                 edl_ed2k_wire:encode({compressed_part, ?HASH, 0, 1, Bigger})),
+    ?assertError({ed2k_frame_too_large, _},
+                 edl_ed2k_wire:encode_packed({compressed_part, ?HASH, 0, 1, Bigger})),
+    %% a header claiming a payload one byte over the cap is refused
+    ?assertEqual({error, frame_too_large},
+                 edl_ed2k_wire:frame_size(<<16#C5, (?ED2K_MAX_FRAME + 2):32/little>>)).
 
 %% --- server messages --------------------------------------------------------
 
@@ -213,7 +246,10 @@ golden_emule_info_test() ->
     ?assertEqual({ok, {emule_info_answer, 16#3C, Tags}}, decode_client_frame(Answer)),
     Os = edl_ed2k_wire:encode({emule_info_os, 16#3C, [{<<"os">>, {str, <<"linux">>}}]}),
     ?assertEqual({ok, {emule_info_os, 16#3C, [{<<"os">>, {str, <<"linux">>}}]}},
-                 decode_client_frame(Os)).
+                 decode_client_frame(Os)),
+    AnswerOs = edl_ed2k_wire:encode({emule_info_answer_os, 16#3C, [{<<"os">>, {str, <<"linux">>}}]}),
+    ?assertEqual({ok, {emule_info_answer_os, 16#3C, [{<<"os">>, {str, <<"linux">>}}]}},
+                 decode_client_frame(AnswerOs)).
 
 golden_hashset_answer_test() ->
     Expected =
@@ -297,7 +333,7 @@ client_messages_roundtrip_test() ->
     client_round_trip({file_req_ans_no_fil, ?HASH}),
     client_round_trip({end_of_download, ?HASH}),
     client_round_trip(ask_shared_files),
-    client_round_trip({change_client_id, 16#04030201, 16#0A000005}),
+    client_round_trip({change_client_id, 16#04030201, <<10, 0, 0, 5>>}),
     client_round_trip({message, <<"hi there">>}),
     client_round_trip({set_req_file_id, ?HASH}),
     client_round_trip({file_status, ?HASH, 0, <<>>}),
@@ -414,7 +450,27 @@ tags_golden_test() ->
     ?assertEqual(<<16#02, 16#08, 16#00, "filename", 3:16/little, "x.b">>,
                  edl_ed2k_wire:encode_tags([{<<"filename">>, {str, <<"x.b">>}}])),
     %% unnamed STR<n>: type is the length plus 0x10
-    ?assertEqual(<<16#13, "abc">>, edl_ed2k_wire:encode_tags([{<<>>, {str, <<"abc">>}}])).
+    ?assertEqual(<<16#13, "abc">>, edl_ed2k_wire:encode_tags([{<<>>, {str, <<"abc">>}}])),
+    %% an integer name is the same one-byte id string as its binary form
+    ?assertEqual(<<16#09, 16#01, 16#00, 16#01, 16#01>>,
+                 edl_ed2k_wire:encode_tags([{1, {u8, 1}}])),
+    ?assertEqual(edl_ed2k_wire:encode_tags([{<<1>>, {u8, 1}}]),
+                 edl_ed2k_wire:encode_tags([{1, {u8, 1}}])),
+    ?assertEqual({ok, [{<<1>>, {u8, 1}}], <<>>},
+                 edl_ed2k_wire:decode_tags(edl_ed2k_wire:encode_tags([{1, {u8, 1}}]), 1)),
+    %% an empty name only fits the unnamed STR<n> form
+    ?assertError({bad_unnamed_tag, _}, edl_ed2k_wire:encode_tags([{<<>>, {str, <<>>}}])),
+    ?assertError({bad_unnamed_tag, _},
+                 edl_ed2k_wire:encode_tags([{<<>>, {str, binary:copy(<<"a">>, 17)}}])).
+
+sending_part_bounds_test() ->
+    %% the largest classic block ends at 0xFFFFFFFF; anything beyond has no wire form
+    ?assertMatch(<<16#E3, _, _, _, _, ?OP_SENDINGPART, _/binary>>,
+                 edl_ed2k_wire:encode({sending_part, ?HASH, 16#FFFFFFFD, <<1, 2>>})),
+    ?assertError(function_clause,
+                 edl_ed2k_wire:encode({sending_part, ?HASH, 16#FFFFFFFF, <<1, 2>>})),
+    ?assertError(function_clause,
+                 edl_ed2k_wire:encode({sending_part_i64, ?HASH, 16#FFFFFFFFFFFFFFFF, <<1, 2>>})).
 
 tags_roundtrip_test() ->
     Tags = [{<<1>>, {str, <<"a">>}},
@@ -452,6 +508,9 @@ tag_lookup_test() ->
     ?assertEqual(error, edl_ed2k_wire:tag(2, Tags)).
 
 %% --- helpers ----------------------------------------------------------------
+
+noise(N) ->
+    << <<(crypto:hash(sha256, <<I:32>>))/binary>> || I <- lists:seq(1, (N + 31) div 32) >>.
 
 decode_client_frame(Bin) ->
     {ok, #{protocol := Proto, opcode := Op, payload := Pay, packed := false}, <<>>} =

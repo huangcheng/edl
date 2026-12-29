@@ -139,10 +139,12 @@ packed_roundtrip_test() ->
     ?assertEqual({ok, Msg}, edl_ed2k_kad:decode(Dg)).
 
 packed_fallback_test() ->
-    %% a mostly random payload does not shrink: the datagram stays plain
-    R1 = crypto:strong_rand_bytes(16),
-    R2 = crypto:strong_rand_bytes(16),
-    R3 = crypto:strong_rand_bytes(16),
+    %% a deterministic incompressible payload does not shrink: the datagram
+    %% stays plain (noise/1 = 384 bytes of hashed counter bytes)
+    N = noise(384),
+    R1 = binary:part(N, 0, 16),
+    R2 = binary:part(N, 16, 16),
+    R3 = binary:part(N, 32, 16),
     Msg = {publish_source_req, R1, R2, [{<<"k">>, {hash16, R3}}]},
     Plain = edl_ed2k_kad:encode(Msg),
     ?assertEqual(Plain, edl_ed2k_kad:encode_packed(Msg)),
@@ -161,7 +163,28 @@ unknown_opcode_test() ->
     %% packed Kad1 opcode also decodes as unknown
     Z = zlib:compress("kad1"),
     ?assertEqual({ok, {unknown, ?KADEMLIA_SEARCH_REQ, <<"kad1">>}},
-                 edl_ed2k_kad:decode(<<16#E5, ?KADEMLIA_SEARCH_REQ, Z/binary>>)).
+                 edl_ed2k_kad:decode(<<16#E5, ?KADEMLIA_SEARCH_REQ, Z/binary>>)),
+    %% the declared but unmodelled Kad2 opcodes are carried as unknown too
+    ?assertEqual({ok, {unknown, ?KADEMLIA2_SEARCH_KEY_REQ, <<"x">>}},
+                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_SEARCH_KEY_REQ, "x">>)),
+    ?assertEqual({ok, {unknown, ?KADEMLIA2_PUBLISH_NOTES_REQ, <<>>}},
+                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_PUBLISH_NOTES_REQ>>)),
+    %% an unknown tuple re-encodes to the same datagram
+    ?assertEqual(<<16#E4, ?KADEMLIA_SEARCH_REQ, "kad1">>,
+                 edl_ed2k_kad:encode({unknown, ?KADEMLIA_SEARCH_REQ, <<"kad1">>})).
+
+multi_entry_test() ->
+    C1 = {?A, <<10, 0, 0, 1>>, 4672, 4662, 8},
+    C2 = {?B, <<10, 0, 0, 2>>, 4673, 4663, 7},
+    C3 = {?C, <<10, 0, 0, 3>>, 4674, 4664, 6},
+    Bs = {bootstrap_res, ?A, 4662, 8, [C1, C2, C3]},
+    ?assertEqual({ok, Bs}, edl_ed2k_kad:decode(edl_ed2k_kad:encode(Bs))),
+    Res = {res, ?A, [C3, C1]},
+    ?assertEqual({ok, Res}, edl_ed2k_kad:decode(edl_ed2k_kad:encode(Res))),
+    A1 = {?B, [{?TAG_FILENAME, {str, <<"one">>}}]},
+    A2 = {?C, [{?TAG_FILENAME, {str, <<"two">>}}, {?TAG_SOURCETYPE, {u8, 4}}]},
+    Sr = {search_res, ?A, ?B, [A1, A2]},
+    ?assertEqual({ok, Sr}, edl_ed2k_kad:decode(edl_ed2k_kad:encode(Sr))).
 
 malformed_datagrams_test() ->
     ?assertEqual({error, truncated}, edl_ed2k_kad:decode(<<>>)),
@@ -170,13 +193,19 @@ malformed_datagrams_test() ->
     ?assertEqual({error, {bad_payload, ?KADEMLIA2_BOOTSTRAP_RES}},
                  edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_BOOTSTRAP_RES, 1, 2, 3>>)),
     ?assertEqual({error, {bad_payload, ?KADEMLIA2_BOOTSTRAP_RES}},
-                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_BOOTSTRAP_RES, ?A/binary, 0:16, 8:8, 2:16,
+                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_BOOTSTRAP_RES, ?A/binary, 0:16, 8:8, 2:16/little,
                                        ?B/binary, 10, 0, 0, 5, 0:32, 0:8>>)),
+    %% bootstrap version 0 is rejected on decode, as on encode
+    ?assertEqual({error, {bad_payload, ?KADEMLIA2_BOOTSTRAP_RES}},
+                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_BOOTSTRAP_RES, ?A/binary, 0:16, 0:8, 0:16>>)),
     %% version 0 is rejected (aMule does the same)
     ?assertEqual({error, {bad_payload, ?KADEMLIA2_HELLO_REQ}},
                  edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_HELLO_REQ, ?A/binary, 4662:16/little, 0:8, 0:8>>)),
     ?assertEqual({error, {bad_payload, ?KADEMLIA2_HELLO_RES}},
                  edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_HELLO_RES, ?A/binary, 4662:16/little, 8:8>>)),
+    %% complete HELLO_RES (with tag count) but version 0
+    ?assertEqual({error, {bad_payload, ?KADEMLIA2_HELLO_RES}},
+                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_HELLO_RES, ?A/binary, 4662:16/little, 0:8, 0:8>>)),
     %% REQ type 0 (after masking) is invalid
     ?assertEqual({error, {bad_payload, ?KADEMLIA2_REQ}},
                  edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_REQ, 16#20, ?A/binary, ?B/binary>>)),
@@ -206,10 +235,29 @@ malformed_datagrams_test() ->
 
 too_large_datagram_test() ->
     Big = [{<<2>>, {blob, binary:copy(<<"a">>, 70000)}}],
-    ?assertError({ed2k_kad_datagram_too_large, _},
-                 edl_ed2k_kad:encode({publish_source_req, ?A, ?B, Big})),
+    Msg = {publish_source_req, ?A, ?B, Big},
+    ?assertError({ed2k_kad_datagram_too_large, _}, edl_ed2k_kad:encode(Msg)),
+    %% packing must not let an oversized payload through either
+    ?assertError({ed2k_kad_datagram_too_large, _}, edl_ed2k_kad:encode_packed(Msg)),
     Huge = binary:copy(<<0>>, ?ED2K_KAD_MAX_DATAGRAM + 1),
     ?assertEqual({error, datagram_too_large}, edl_ed2k_kad:decode(Huge)).
+
+datagram_cap_boundary_test() ->
+    %% publish_source_req payload = 16 + 16 + 1 + (1 + 2 + 1 + 4) + N = 41 + N;
+    %% the datagram adds 2 header bytes, so N = cap - 43 hits the cap exactly
+    N = ?ED2K_KAD_MAX_DATAGRAM - 43,
+    AtCap = {publish_source_req, ?A, ?B, [{<<"k">>, {blob, binary:copy(<<"a">>, N)}}]},
+    Dg = edl_ed2k_kad:encode(AtCap),
+    ?assertEqual(?ED2K_KAD_MAX_DATAGRAM, byte_size(Dg)),
+    ?assertEqual({ok, AtCap}, edl_ed2k_kad:decode(Dg)),
+    %% packed: the payload is cap - 2, which the inflate budget accepts
+    ?assertEqual({ok, AtCap}, edl_ed2k_kad:decode(edl_ed2k_kad:encode_packed(AtCap))),
+    Over = {publish_source_req, ?A, ?B, [{<<"k">>, {blob, binary:copy(<<"a">>, N + 1)}}]},
+    ?assertError({ed2k_kad_datagram_too_large, _}, edl_ed2k_kad:encode(Over)),
+    ?assertError({ed2k_kad_datagram_too_large, _}, edl_ed2k_kad:encode_packed(Over)).
+
+noise(N) ->
+    << <<(crypto:hash(sha256, <<I:32>>))/binary>> || I <- lists:seq(1, (N + 31) div 32) >>.
 
 within_range_test() ->
     Zero = <<0:128>>,

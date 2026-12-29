@@ -10,10 +10,11 @@
 %% opcode is never compressed: aMule CPacket::PackPacket compresses only
 %% the payload buffer and UnPackPacket restores the eMule namespace.
 %%
-%% Messages are tuples. encode/1 accepts every term decode_server/2 and
-%% decode_client/3 return; those decoders return {unknown, Opcode, Payload}
+%% Messages are tuples. encode/1 accepts every modelled term decode_server/2
+%% and decode_client/3 return; those decoders return {unknown, Opcode, Payload}
 %% for opcodes this codec does not model so callers can ignore them without
-%% failing the connection.
+%% failing the connection. {unknown, Opcode, Payload} is decode-only: it
+%% carries no protocol or direction, so it cannot be re-encoded here.
 %%
 %% Tag names are binaries: a one-byte name is a CT_*/ET_*/TAG_* id, longer
 %% names are strings. Tag values are tagged tuples: {str, Bin}, {u32, N},
@@ -23,10 +24,12 @@
 %%
 %% Addresses: IPv4 addresses travel as the 4 wire bytes in network order
 %% (aMule's WriteUInt32 of its network-order IP value); they are represented
-%% as 4-byte binaries so the octet order can never be confused. Ports and
-%% sizes are little-endian integers. The 32-bit source ids in found_sources
-%% are opaque values read little-endian; for a HighID source the four bytes
-%% are the peer's IPv4 address in network order.
+%% as 4-byte binaries so the octet order can never be confused (server_list,
+%% callback_requested, hello_answer server tail, change_client_id). Ports
+%% and sizes are little-endian integers. The 32-bit ids that are not typed as
+%% an address (the source ids in found_sources, a client id) are opaque
+%% little-endian values; for a HighID source the four bytes are the peer's
+%% IPv4 address in network order.
 %%
 %% A zlib stream inside a packed frame is inflated with a hard ?ED2K_MAX_FRAME
 %% budget (aMule's default cap is 50000; the design doc's 1 MiB wins).
@@ -127,13 +130,18 @@ inflate_bounded(Compressed, Budget) ->
     Z = zlib:open(),
     try
         ok = zlib:inflateInit(Z),
-        inflate_loop(Z, safe_inflate(Z, Compressed), Budget, [])
+        case safe_inflate(Z, Compressed) of
+            {error, _} = E -> E;
+            Res -> inflate_loop(Z, Res, Budget, [])
+        end
     catch
         error:_ -> {error, bad_compressed}
     after
         zlib:close(Z)
     end.
 
+inflate_loop(_Z, {error, _} = E, _Budget, _Acc) ->
+    E;
 inflate_loop(Z, {continue, Out}, Budget, Acc) ->
     Acc1 = [Acc, Out],
     case iolist_size(Acc1) > Budget of
@@ -141,6 +149,8 @@ inflate_loop(Z, {continue, Out}, Budget, Acc) ->
             {error, too_large};
         false ->
             case safe_inflate(Z, []) of
+                {error, _} = E ->
+                    E;
                 {continue, Out2} ->
                     case iolist_size(Out2) of
                         %% no progress on empty input: the stream is truncated
@@ -180,6 +190,9 @@ encode(Term) ->
 encode_packed(Term) ->
     case encode_message(Term) of
         {emule, Opcode, Payload} ->
+            %% the unpacked payload must fit the same cap as a plain frame:
+            %% the receiver refuses anything larger after inflating it
+            check_payload_size(Payload),
             Compressed = zlib:compress(Payload),
             case byte_size(Compressed) < byte_size(Payload) of
                 true ->
@@ -192,9 +205,14 @@ encode_packed(Term) ->
             error({not_packable, Term})
     end.
 
-make_frame(Protocol, Opcode, Payload) when is_integer(Opcode), Opcode >= 0, Opcode =< 255 ->
+check_payload_size(Payload) ->
     Size = byte_size(Payload),
-    Size < ?ED2K_MAX_FRAME orelse error({ed2k_frame_too_large, Size}),
+    Size =< ?ED2K_MAX_FRAME orelse error({ed2k_frame_too_large, Size}),
+    ok.
+
+make_frame(Protocol, Opcode, Payload) when is_integer(Opcode), Opcode >= 0, Opcode =< 255 ->
+    ok = check_payload_size(Payload),
+    Size = byte_size(Payload),
     <<(protocol_byte(Protocol)):8, (Size + 1):32/little, Opcode:8, Payload/binary>>.
 
 protocol_byte(edonkey) -> ?OP_EDONKEYHEADER;
@@ -209,6 +227,8 @@ encode_tags(Tags) when is_list(Tags) ->
 encode_tag({<<>>, {str, V}}) when is_binary(V), byte_size(V) >= 1, byte_size(V) =< 16 ->
     %% unnamed short string: type is the length plus 0x10
     <<(16#10 + byte_size(V)):8, V/binary>>;
+encode_tag({<<>>, {str, V}}) ->
+    error({bad_unnamed_tag, V});
 encode_tag({Name, {str, V}}) when is_binary(V), byte_size(V) =< 65535 ->
     <<?TAGTYPE_STRING, (name_bin(Name))/binary, (byte_size(V)):16/little, V/binary>>;
 encode_tag({Name, {u32, V}}) when is_integer(V), V >= 0, V =< 16#FFFFFFFF ->
@@ -229,7 +249,8 @@ encode_tag({Name, {blob, V}}) when is_binary(V), byte_size(V) =< 16#FFFFFFFF ->
     <<?TAGTYPE_BLOB, (name_bin(Name))/binary, (byte_size(V)):32/little, V/binary>>.
 
 name_bin(Name) when is_integer(Name), Name >= 0, Name =< 255 ->
-    <<Name:8>>;
+    %% a one-byte id name is a one-byte string: length prefix 1 then the id
+    <<1:16/little, Name:8>>;
 name_bin(Name) when is_binary(Name), byte_size(Name) >= 1, byte_size(Name) =< 65535 ->
     <<(byte_size(Name)):16/little, Name/binary>>.
 
@@ -363,7 +384,7 @@ encode_message({hello_answer, Hash, Id, Port, Tags, {ServerIp, ServerPort}})
        ServerIp/binary, ServerPort:16/little>>};
 encode_message({sending_part, Hash, Start, Data})
   when byte_size(Hash) =:= 16, is_binary(Data), byte_size(Data) > 0,
-       Start >= 0, Start + byte_size(Data) =< 16#100000000 ->
+       Start >= 0, Start + byte_size(Data) =< 16#FFFFFFFF ->
     End = Start + byte_size(Data),
     {edonkey, ?OP_SENDINGPART, <<Hash:16/binary, Start:32/little, End:32/little, Data/binary>>};
 encode_message({request_parts, Hash, Ranges}) when byte_size(Hash) =:= 16 ->
@@ -374,8 +395,9 @@ encode_message({end_of_download, Hash}) when byte_size(Hash) =:= 16 ->
     {edonkey, ?OP_END_OF_DOWNLOAD, Hash};
 encode_message(ask_shared_files) ->
     {edonkey, ?OP_ASKSHAREDFILES, <<>>};
-encode_message({change_client_id, NewId, ServerIp}) ->
-    {edonkey, ?OP_CHANGE_CLIENT_ID, <<NewId:32/little, ServerIp:32/little>>};
+encode_message({change_client_id, NewId, Ip})
+  when NewId >= 0, NewId =< 16#FFFFFFFF, byte_size(Ip) =:= 4 ->
+    {edonkey, ?OP_CHANGE_CLIENT_ID, <<NewId:32/little, Ip/binary>>};
 encode_message({message, Msg}) when is_binary(Msg), byte_size(Msg) =< 65535 ->
     {edonkey, ?OP_MESSAGE, <<(byte_size(Msg)):16/little, Msg/binary>>};
 encode_message({set_req_file_id, Hash}) when byte_size(Hash) =:= 16 ->
@@ -434,7 +456,8 @@ encode_message({compressed_part_i64, Hash, Start, Size, Data})
     {emule, ?OP_COMPRESSEDPART_I64,
      <<Hash:16/binary, Start:64/little, Size:32/little, Data/binary>>};
 encode_message({sending_part_i64, Hash, Start, Data})
-  when byte_size(Hash) =:= 16, is_binary(Data), byte_size(Data) > 0, Start >= 0 ->
+  when byte_size(Hash) =:= 16, is_binary(Data), byte_size(Data) > 0, Start >= 0,
+       Start + byte_size(Data) =< 16#FFFFFFFFFFFFFFFF ->
     End = Start + byte_size(Data),
     {emule, ?OP_SENDINGPART_I64, <<Hash:16/binary, Start:64/little, End:64/little, Data/binary>>};
 encode_message({request_parts_i64, Hash, Ranges}) when byte_size(Hash) =:= 16 ->
@@ -549,8 +572,8 @@ client_message(edonkey, ?OP_END_OF_DOWNLOAD, <<Hash:16/binary>>) ->
     {end_of_download, Hash};
 client_message(edonkey, ?OP_ASKSHAREDFILES, <<>>) ->
     ask_shared_files;
-client_message(edonkey, ?OP_CHANGE_CLIENT_ID, <<NewId:32/little, ServerIp:32/little>>) ->
-    {change_client_id, NewId, ServerIp};
+client_message(edonkey, ?OP_CHANGE_CLIENT_ID, <<NewId:32/little, Ip:4/binary>>) ->
+    {change_client_id, NewId, Ip};
 client_message(edonkey, ?OP_MESSAGE, <<Len:16/little, Msg:Len/binary>>) ->
     {message, Msg};
 client_message(edonkey, ?OP_SETREQFILEID, <<Hash:16/binary>>) ->

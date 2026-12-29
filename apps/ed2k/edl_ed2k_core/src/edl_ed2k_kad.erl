@@ -24,6 +24,8 @@
 %%   {firewalled2_req, TcpPort, UserHash, Options}
 %%   ping | {pong, Port} | {firewall_udp, ErrorCode, Port}
 %%   {unknown, Opcode, Payload}                  Kad1 and unmodelled opcodes
+%%                                               (encode/1 carries such a
+%%                                               tuple back as-is)
 %% Contact :: {Id, Ip, UdpPort, TcpPort, Version}
 %%
 %% Id is the 16-byte wire form of a Kad id (aMule writes four 32-bit chunks
@@ -56,16 +58,23 @@ encode(Message) ->
 -spec encode_packed(term()) -> binary().
 encode_packed(Message) ->
     {Opcode, Payload} = encode_message(Message),
+    %% the unpacked payload must fit the same cap as a plain datagram: the
+    %% receiver refuses anything larger after inflating it
+    ok = check_datagram_size(Payload),
     Compressed = zlib:compress(Payload),
     case byte_size(Compressed) < byte_size(Payload) of
         true -> datagram(?OP_KADEMLIAPACKEDPROT, Opcode, Compressed);
         false -> datagram(?OP_KADEMLIAHEADER, Opcode, Payload)
     end.
 
-datagram(Protocol, Opcode, Payload) when Opcode >= 0, Opcode =< 255 ->
+check_datagram_size(Payload) ->
     Total = 2 + byte_size(Payload),
     Total =< ?ED2K_KAD_MAX_DATAGRAM
         orelse error({ed2k_kad_datagram_too_large, Total}),
+    ok.
+
+datagram(Protocol, Opcode, Payload) when Opcode >= 0, Opcode =< 255 ->
+    ok = check_datagram_size(Payload),
     <<Protocol:8, Opcode:8, Payload/binary>>.
 
 -spec decode(binary()) -> {ok, term()} | {error, term()}.
@@ -75,7 +84,9 @@ decode(<<Protocol:8, Opcode:8, Payload/binary>> = Datagram)
         ?OP_KADEMLIAHEADER ->
             dispatch(Opcode, Payload);
         ?OP_KADEMLIAPACKEDPROT ->
-            case edl_ed2k_wire:inflate(Payload, ?ED2K_KAD_MAX_DATAGRAM) of
+            %% the 2 header bytes count towards the datagram cap, so the
+            %% inflated payload may be at most MAX - 2 bytes
+            case edl_ed2k_wire:inflate(Payload, ?ED2K_KAD_MAX_DATAGRAM - 2) of
                 {ok, Plain} -> dispatch(Opcode, Plain);
                 {error, too_large} -> {error, datagram_too_large};
                 {error, _} -> {error, bad_compressed}
@@ -108,7 +119,8 @@ within_range(Id, Target) when byte_size(Id) =:= 16, byte_size(Target) =:= 16 ->
 encode_message({bootstrap_req}) ->
     {?KADEMLIA2_BOOTSTRAP_REQ, <<>>};
 encode_message({bootstrap_res, Id, TcpPort, Version, Contacts})
-  when byte_size(Id) =:= 16, TcpPort >= 0, TcpPort =< 65535, Version >= 1,
+  when byte_size(Id) =:= 16, TcpPort >= 0, TcpPort =< 65535,
+       Version >= 1, Version =< 255,
        is_list(Contacts), length(Contacts) =< 65535 ->
     {?KADEMLIA2_BOOTSTRAP_RES,
      <<Id:16/binary, TcpPort:16/little, Version:8, (length(Contacts)):16/little,
@@ -157,7 +169,10 @@ encode_message({pong, Port}) when Port >= 0, Port =< 65535 ->
     {?KADEMLIA2_PONG, <<Port:16/little>>};
 encode_message({firewall_udp, ErrorCode, Port})
   when ErrorCode >= 0, ErrorCode =< 255, Port >= 0, Port =< 65535 ->
-    {?KADEMLIA2_FIREWALLUDP, <<ErrorCode:8, Port:16/little>>}.
+    {?KADEMLIA2_FIREWALLUDP, <<ErrorCode:8, Port:16/little>>};
+encode_message({unknown, Opcode, Payload})
+  when Opcode >= 0, Opcode =< 255, is_binary(Payload) ->
+    {Opcode, Payload}.
 
 hello(Id, TcpPort, Version, Tags)
   when byte_size(Id) =:= 16, TcpPort >= 0, TcpPort =< 65535,
@@ -183,7 +198,7 @@ kademlia_message(?KADEMLIA2_BOOTSTRAP_REQ, <<>>) ->
     {bootstrap_req};
 kademlia_message(?KADEMLIA2_BOOTSTRAP_RES,
                  <<Id:16/binary, TcpPort:16/little, Version:8, Count:16/little,
-                   Rest/binary>>) ->
+                   Rest/binary>>) when Version =/= 0 ->
     {bootstrap_res, Id, TcpPort, Version, take_contacts(Rest, Count, [])};
 kademlia_message(?KADEMLIA2_HELLO_REQ,
                  <<Id:16/binary, TcpPort:16/little, Version:8, TagCount:8,
@@ -230,6 +245,11 @@ kademlia_message(Opcode, Payload) ->
         false -> {unknown, Opcode, Payload}
     end.
 
+%% Opcodes this codec models. A known opcode whose payload does not fit is
+%% an error, not an unknown message. The Kad2 opcodes declared in the header
+%% but deliberately left unmodelled (SEARCH_KEY_REQ, SEARCH_NOTES_REQ,
+%% PUBLISH_KEY_REQ, PUBLISH_NOTES_REQ) and every Kad1 opcode decode as
+%% {unknown, Opcode, Payload} so the node can ignore them.
 known_kad2_opcodes() ->
     [?KADEMLIA2_BOOTSTRAP_REQ, ?KADEMLIA2_BOOTSTRAP_RES, ?KADEMLIA2_HELLO_REQ,
      ?KADEMLIA2_HELLO_RES, ?KADEMLIA2_HELLO_RES_ACK, ?KADEMLIA2_REQ,

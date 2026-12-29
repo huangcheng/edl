@@ -18,7 +18,9 @@
 -define(OP_KADEMLIAHEADER, 16#E4).
 -define(OP_KADEMLIAPACKEDPROT, 16#E5).
 
-%% Hard cap on a Kad datagram (design doc): larger datagrams are refused.
+%% Hard cap on a Kad datagram (design doc "64 KiB"): larger datagrams are
+%% refused before allocation. This bounds memory; the IPv4 UDP payload maximum
+%% (65507) is smaller, so a datagram between the two fails at send time.
 -define(ED2K_KAD_MAX_DATAGRAM, 65536).
 
 %% Kad2 opcodes (protocol/kad2/Client2Client/UDP.h)
