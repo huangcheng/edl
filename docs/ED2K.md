@@ -183,7 +183,7 @@ parallel with M8.3/M8.4; M8.6 last.
       subset. Gate: login/high-ID/low-ID/rejection paths over loopback;
       sources parsed and deduplicated; a dead server reconnects with
       backoff and never fails a download.
-- [ ] **M8.3 Transfers.** `edl_ed2k_download`, `edl_ed2k_peer`,
+- [x] **M8.3 Transfers.** `edl_ed2k_download`, `edl_ed2k_peer`,
       `edl_ed2k_store`: the state machine, hashset acceptance, block
       requests, part verification, queue handling, resume check. Gate:
       an in-test peer serves a small multi-part file end to end; a
