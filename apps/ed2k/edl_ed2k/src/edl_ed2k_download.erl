@@ -41,6 +41,8 @@
 -define(DEFAULT_MAX_SOURCES, 500).
 -define(DEFAULT_MAX_INFLIGHT, 3).
 -define(DEFAULT_BAD_PART_LIMIT, 3).
+-define(DEFAULT_UPLOAD_TIMEOUT_MS, 30000).
+-define(PEER_MAX_PENDING_RANGES, 16).
 -define(DEFAULT_CONNECT_TIMEOUT_MS, 5000).
 -define(DEFAULT_HANDSHAKE_TIMEOUT_MS, 10000).
 -define(DEFAULT_BLOCK_TIMEOUT_MS, 60000).
@@ -61,8 +63,9 @@
     total_blocks :: non_neg_integer(),
     state = checking :: checking | downloading | seeding | paused | error,
     paused_state = undefined :: checking | downloading | undefined,
-    hashset = undefined :: [binary()] | undefined,
+    hashset = undefined :: tuple() | undefined,
     hashing = false :: boolean(),
+    verifying = #{} :: #{non_neg_integer() => true},
     store :: pid(),
     store_ref :: reference(),
     have = #{} :: #{non_neg_integer() => true},
@@ -128,17 +131,21 @@ init(Opts) ->
     Dir = iolist_to_binary(maps:get(dir, Opts)),
     StateDir = iolist_to_binary(maps:get(state_dir, Opts,
                                          application:get_env(edl_engine, state_dir, <<"./state">>))),
+    Id = case maps:get(id, Opts, undefined) of
+             undefined -> edl_hex:encode(Hash);
+             IdBin when is_binary(IdBin) -> IdBin;
+             _ -> invalid
+         end,
     Cases = [{byte_size(Hash) =:= 16, bad_hash},
              {is_integer(Size) andalso Size > 0, bad_size},
-             {edl_path:safe_name(Name) =:= {ok, Name}, bad_name}],
+             {edl_path:safe_name(Name) =:= {ok, Name}, bad_name},
+             %% the id becomes the resume record's file name: it must be a
+             %% single safe path component
+             {is_binary(Id) andalso edl_path:valid_component(Id), bad_id}],
     case [R || {false, R} <- Cases] of
         [Reason | _] ->
             {stop, Reason};
         [] ->
-            Id = case maps:get(id, Opts, undefined) of
-                     undefined -> edl_hex:encode(Hash);
-                     IdBin -> IdBin
-                 end,
             {ok, Store} = edl_ed2k_store:start_link(#{dir => Dir, name => Name, size => Size}),
             StoreRef = erlang:monitor(process, Store),
             {PartPath, _FinalPath} = edl_ed2k_store:paths(Store),
@@ -155,8 +162,10 @@ init(Opts) ->
                 fail_backoff_max_ms => maps:get(fail_backoff_max_ms, Opts, ?DEFAULT_FAIL_BACKOFF_MAX_MS),
                 max_connected => maps:get(max_connected, Opts, ?DEFAULT_MAX_CONNECTED),
                 max_sources => maps:get(max_sources, Opts, ?DEFAULT_MAX_SOURCES),
-                max_inflight_blocks => maps:get(max_inflight_blocks, Opts, ?DEFAULT_MAX_INFLIGHT),
+                max_inflight_blocks => clamp_inflight(maps:get(max_inflight_blocks, Opts,
+                                                                ?DEFAULT_MAX_INFLIGHT)),
                 bad_part_limit => maps:get(bad_part_limit, Opts, ?DEFAULT_BAD_PART_LIMIT),
+                upload_timeout_ms => maps:get(upload_timeout_ms, Opts, ?DEFAULT_UPLOAD_TIMEOUT_MS),
                 connect_timeout_ms => maps:get(connect_timeout_ms, Opts, ?DEFAULT_CONNECT_TIMEOUT_MS),
                 handshake_timeout_ms => maps:get(handshake_timeout_ms, Opts, ?DEFAULT_HANDSHAKE_TIMEOUT_MS),
                 block_timeout_ms => maps:get(block_timeout_ms, Opts, ?DEFAULT_BLOCK_TIMEOUT_MS),
@@ -232,8 +241,18 @@ handle_info({ed2k_sources, Hash, Sources}, S = #state{hash = Hash}) ->
     {noreply, maybe_schedule(S1)};
 handle_info({ed2k_sources, _OtherHash, _Sources}, S) ->
     {noreply, S};
+handle_info({ed2k_callback_requested, Ip, Port}, S) ->
+    %% a low-ID client wants our file: its callback is a new source to dial
+    S1 = case normalize_source({Ip, Port}) of
+             {ok, SrcKey} -> add_source_key(SrcKey, S);
+             error -> S
+         end,
+    {noreply, maybe_schedule(S1)};
 handle_info({edl_ed2k_hashed, Store, Hashes}, S = #state{store = Store, hashing = true}) ->
     {noreply, apply_hashed(Hashes, S#state{hashing = false})};
+handle_info({edl_ed2k_verified, Store, Part, Result}, S = #state{store = Store}) ->
+    S1 = S#state{verifying = maps:remove(Part, S#state.verifying)},
+    {noreply, maybe_schedule(part_verified(Part, Result, S1))};
 handle_info(_Info, S) ->
     {noreply, S}.
 
@@ -300,15 +319,38 @@ retry_source(SrcKey, Src = #{retry_at := At}, Now, S)
                             S#state{sources = (S#state.sources)#{SrcKey => Src1}}
                     end;
                 _ ->
-                    Src1 = Src#{state => failed, peer => undefined,
-                               retry_at => Now + fail_delay(maps:get(fails, Src) + 1, S)},
-                    S#state{sources = (S#state.sources)#{SrcKey => Src1}}
+                    fail_source(SrcKey, Src, Now, S)
+            end;
+        upload ->
+            case maps:get(peer, Src, undefined) of
+                Peer when is_pid(Peer) ->
+                    case edl_ed2k_peer:retry_upload(Peer) of
+                        ok ->
+                            Src1 = Src#{retry_at => Now + upload_timeout(S)},
+                            S#state{sources = (S#state.sources)#{SrcKey => Src1}};
+                        {error, _} ->
+                            fail_source(SrcKey, Src, Now, S)
+                    end;
+                _ ->
+                    fail_source(SrcKey, Src, Now, S)
             end;
         _ ->
             S
     end;
 retry_source(_SrcKey, _Src, _Now, S) ->
     S.
+
+fail_source(SrcKey, Src, Now, S) ->
+    Fails = maps:get(fails, Src, 0) + 1,
+    Src1 = Src#{state => failed, peer => undefined, rank => undefined,
+               fails => Fails, retry_at => Now + fail_delay(Fails, S)},
+    S#state{sources = (S#state.sources)#{SrcKey => Src1}}.
+
+upload_timeout(S) ->
+    maps:get(upload_timeout_ms, S#state.config).
+
+clamp_inflight(N) when is_integer(N), N >= 1 -> min(N, ?PEER_MAX_PENDING_RANGES);
+clamp_inflight(_) -> ?DEFAULT_MAX_INFLIGHT.
 
 connect_new_sources(S) ->
     Max = maps:get(max_connected, S#state.config),
@@ -389,9 +431,12 @@ fill_source(SrcKey, S) ->
                                                                             block => BlockIdx}}
                                                  end, S1#state.pending, Blocks),
                                     S1#state{pending = Pending1};
+                                {error, too_many_pending} ->
+                                    %% not a peer failure: retry on a later tick
+                                    S1;
                                 {error, _} ->
                                     %% the DOWN of the stop marks the source failed
-                                    _ = edl_ed2k_peer:stop(Peer),
+                                    _ = gen_server:cast(Peer, stop),
                                     S1
                             end
                     end
@@ -475,13 +520,14 @@ handle_peer_event(SrcKey, Peer, {hashset, Hashes}, S) ->
         {error, _} ->
             drop_source(SrcKey, wrong_hashset, S);
         {ok, Expected} ->
+            ExpectedT = list_to_tuple(Expected),
             case S#state.hashset of
                 undefined ->
-                    S1 = S#state{hashset = Expected},
+                    S1 = S#state{hashset = ExpectedT},
                     _ = write_resume(S1),
                     S2 = maybe_start_hashing(S1),
                     proceed_peer(SrcKey, Peer, S2);
-                Expected ->
+                ExpectedT ->
                     proceed_peer(SrcKey, Peer, S);
                 _Different ->
                     drop_source(SrcKey, different_hashset, S)
@@ -523,8 +569,13 @@ handle_peer_event(_SrcKey, _Peer, _Other, S) ->
 
 proceed_peer(SrcKey, Peer, S) ->
     case edl_ed2k_peer:proceed(Peer) of
-        ok -> update_source(SrcKey, fun(Src) -> Src#{state => upload} end, S);
-        {error, _} -> S
+        ok ->
+            update_source(SrcKey, fun(Src) ->
+                                          Src#{state => upload,
+                                               retry_at => now_ms() + upload_timeout(S)}
+                                  end, S);
+        {error, _} ->
+            S
     end.
 
 block_arrived(SrcKey, Start, Data, S) ->
@@ -561,23 +612,31 @@ part_blocks_done(S, Part) ->
 done_map(N) ->
     maps:from_list([{I, true} || I <- lists:seq(0, N - 1)]).
 
-verify_part(Part, S) ->
-    Expected = lists:nth(Part + 1, S#state.hashset),
-    case edl_ed2k_store:verify_part(S#state.store, Part, Expected) of
-        {ok, match} ->
-            S1 = S#state{have = (S#state.have)#{Part => true},
-                         part_done_blocks = maps:remove(Part, S#state.part_done_blocks),
-                         part_sources = maps:remove(Part, S#state.part_sources)},
-            _ = write_resume(S1),
-            case map_size(S1#state.have) =:= S1#state.part_count of
-                true -> complete(S1);
-                false -> S1
-            end;
-        {ok, mismatch} ->
-            part_failed(Part, S);
-        {error, Reason} ->
-            error_state(S, {store, Reason})
+%% Part verification runs in the storage worker (the coordinator never
+%% hashes): the result comes back as {edl_ed2k_verified, Store, Part, Result}.
+verify_part(Part, S = #state{hashset = Hashset}) when is_tuple(Hashset) ->
+    case maps:is_key(Part, S#state.verifying) of
+        true ->
+            S;
+        false ->
+            Expected = element(Part + 1, Hashset),
+            edl_ed2k_store:verify_part_async(S#state.store, Part, Expected, self()),
+            S#state{verifying = (S#state.verifying)#{Part => true}}
     end.
+
+part_verified(Part, {ok, match}, S) ->
+    S1 = S#state{have = (S#state.have)#{Part => true},
+                 part_done_blocks = maps:remove(Part, S#state.part_done_blocks),
+                 part_sources = maps:remove(Part, S#state.part_sources)},
+    _ = write_resume(S1),
+    case map_size(S1#state.have) =:= S1#state.part_count of
+        true -> complete(S1);
+        false -> S1
+    end;
+part_verified(Part, {ok, mismatch}, S) ->
+    part_failed(Part, S);
+part_verified(_Part, {error, Reason}, S) ->
+    error_state(S, {store, Reason}).
 
 %% A part whose MD4 does not match: charge every source that contributed a
 %% block to it, drop those at the limit, and clear the part so all its blocks
@@ -613,7 +672,7 @@ drop_source(SrcKey, Reason, S) ->
         {ok, Src} ->
             Peer = maps:get(peer, Src, undefined),
             case is_pid(Peer) of
-                true -> _ = edl_ed2k_peer:stop(Peer);
+                true -> gen_server:cast(Peer, stop);
                 false -> ok
             end,
             Pending1 = maps:filter(fun(_Range, #{source := K}) -> K =/= SrcKey end, S#state.pending),
@@ -657,12 +716,11 @@ maybe_start_hashing(S = #state{state = checking, hashing = false}) ->
 maybe_start_hashing(S) ->
     S.
 
-apply_hashed(Hashes, S = #state{hashset = Hashset}) when Hashset =/= undefined ->
-    Expected = Hashset,
+apply_hashed(Hashes, S = #state{hashset = Expected}) when Expected =/= undefined ->
     Have = maps:from_list(
              [{Idx, true} || {Idx, Md4} <- Hashes,
-                             Idx < length(Expected),
-                             lists:nth(Idx + 1, Expected) =:= Md4]),
+                             Idx < tuple_size(Expected),
+                             element(Idx + 1, Expected) =:= Md4]),
     S1 = S#state{have = Have},
     _ = write_resume(S1),
     case map_size(Have) =:= S1#state.part_count of
@@ -683,9 +741,9 @@ complete(S = #state{state = State}) when State =/= error ->
     case edl_ed2k_store:finalize(S#state.store) of
         ok ->
             S1 = disconnect_all(S),
-            detach_server(S1),
-            _ = write_resume(S1),
-            S1#state{state = seeding, paused_state = undefined, last_error = undefined};
+            S2 = detach_server(S1),
+            _ = write_resume(S2),
+            S2#state{state = seeding, paused_state = undefined, last_error = undefined};
         {error, Reason} ->
             error_state(S, {finalize, Reason})
     end;
@@ -713,7 +771,7 @@ disconnect_all(S) ->
 
 stop_all_peers(S) ->
     Peers = [P || #{peer := P} <- maps:values(S#state.sources), is_pid(P)],
-    lists:foreach(fun(P) -> _ = edl_ed2k_peer:stop(P) end, Peers),
+    lists:foreach(fun(P) -> gen_server:cast(P, stop) end, Peers),
     Refs = maps:keys(S#state.peer_refs),
     lists:foreach(fun(R) -> erlang:demonitor(R, [flush]) end, Refs),
     S#state{peer_refs = #{}}.
@@ -741,12 +799,26 @@ add_source_key(SrcKey, S) ->
     case maps:is_key(SrcKey, Sources) of
         true ->
             S;
-        false when map_size(Sources) >= Max ->
-            S;
         false ->
-            Src = #{state => new, peer => undefined, retry_at => undefined,
-                    fails => 0, bad_parts => 0, rank => undefined},
-            S#state{sources = Sources#{SrcKey => Src}}
+            Sources1 = case map_size(Sources) < Max of
+                           true ->
+                               Sources;
+                           false ->
+                               %% dropped sources must not pin the cap: evict
+                               %% one to make room
+                               case [K || {K, #{state := dropped}} <- maps:to_list(Sources)] of
+                                   [Dropped | _] -> maps:remove(Dropped, Sources);
+                                   [] -> Sources
+                               end
+                       end,
+            case map_size(Sources1) < Max of
+                true ->
+                    Src = #{state => new, peer => undefined, retry_at => undefined,
+                            fails => 0, bad_parts => 0, rank => undefined},
+                    S#state{sources = Sources1#{SrcKey => Src}};
+                false ->
+                    S
+            end
     end.
 
 add_server_sources(Sources, S) when is_list(Sources) ->
@@ -808,7 +880,10 @@ write_resume(S) ->
             <<"name">> => S#state.name,
             <<"size">> => S#state.size,
             <<"hash">> => edl_hex:encode(S#state.hash),
-            <<"aich">> => case S#state.aich of undefined -> null; A -> A end,
+            <<"aich">> => case S#state.aich of
+                              undefined -> null;
+                              A when is_binary(A) -> edl_hex:encode(A)
+                          end,
             <<"parts">> => Parts,
             <<"bytes">> => downloaded_bytes(S)},
     Path = S#state.resume_file,
@@ -852,10 +927,15 @@ checks(S, Doc) ->
     ExpectedName = S#state.name,
     ExpectedSize = S#state.size,
     ExpectedHash = edl_hex:encode(S#state.hash),
+    ExpectedAich = case S#state.aich of
+                       undefined -> null;
+                       A when is_binary(A) -> edl_hex:encode(A)
+                   end,
     Valid = maps:get(<<"id">>, Doc, undefined) =:= ExpectedId
         andalso maps:get(<<"name">>, Doc, undefined) =:= ExpectedName
         andalso maps:get(<<"size">>, Doc, undefined) =:= ExpectedSize
         andalso maps:get(<<"hash">>, Doc, undefined) =:= ExpectedHash
+        andalso maps:get(<<"aich">>, Doc, undefined) =:= ExpectedAich
         andalso valid_parts(Parts, S#state.part_count),
     case Valid of
         true -> S;

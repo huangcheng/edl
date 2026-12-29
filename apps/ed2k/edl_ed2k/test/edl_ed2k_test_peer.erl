@@ -62,8 +62,14 @@ connections(Pid) ->
 init(Opts) ->
     process_flag(trap_exit, true),
     File = maps:get(file, Opts),
-    Hash = maps:get(hash, Opts, edl_ed2k_hash:root_hash(File)),
-    Hashset = maps:get(hashset, Opts, default_hashset(File)),
+    Hash = case maps:find(hash, Opts) of
+               {ok, ConfiguredHash} -> ConfiguredHash;
+               error -> edl_ed2k_hash:root_hash(File)
+           end,
+    Hashset = case maps:find(hashset, Opts) of
+                  {ok, Configured} -> Configured;
+                  error -> default_hashset(File)
+              end,
     {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {packet, raw},
                                       {reuseaddr, true}, {ip, {127, 0, 0, 1}}]),
     {ok, Port} = inet:port(Listen),
@@ -88,8 +94,13 @@ accept_loop(Listen, Owner) ->
                 {error, _} -> _ = try gen_tcp:close(Sock) catch _:_ -> ok end
             end,
             accept_loop(Listen, Owner);
-        {error, _} ->
-            ok
+        {error, closed} ->
+            ok;
+        {error, einval} ->
+            ok;
+        {error, _Transient} ->
+            timer:sleep(10),
+            accept_loop(Listen, Owner)
     end.
 
 handle_call(port, _From, S) ->
@@ -107,11 +118,15 @@ handle_cast(_Msg, S) ->
     {noreply, S}.
 
 handle_info({accepted, Sock}, S) ->
-    ok = inet:setopts(Sock, [{active, once}]),
-    {noreply, S#state{conns = [Sock | S#state.conns],
-                      buffers = (S#state.buffers)#{Sock => <<>>},
-                      uploads = (S#state.uploads)#{Sock => #{start_uploads => 0, accepted => false}},
-                      connections = S#state.connections + 1}};
+    case inet:setopts(Sock, [{active, once}]) of
+        ok ->
+            {noreply, S#state{conns = [Sock | S#state.conns],
+                              buffers = (S#state.buffers)#{Sock => <<>>},
+                              uploads = (S#state.uploads)#{Sock => #{start_uploads => 0, accepted => false}},
+                              connections = S#state.connections + 1}};
+        {error, _} ->
+            {noreply, drop_conn(Sock, S)}
+    end;
 handle_info({tcp, Sock, Data}, S) ->
     Buffer = <<(maps:get(Sock, S#state.buffers, <<>>))/binary, Data/binary>>,
     S1 = drain(Sock, Buffer, S),
@@ -183,6 +198,7 @@ respond(Sock, {set_req_file_id, Hash}, S) ->
         true ->
             send(Sock, {file_req_ans_no_fil, Hash});
         false ->
+            %% 0 is aMule's OP_FILESTATUS count for a complete shared file
             Count = maps:get(status_count, S#state.mode, 0),
             send(Sock, {file_status, Hash, Count, <<>>})
     end,

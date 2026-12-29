@@ -61,6 +61,7 @@
 -define(DEFAULT_BACKOFF_MS, 1000).
 -define(DEFAULT_BACKOFF_MAX_MS, 60000).
 -define(DEFAULT_CONNECT_TIMEOUT_MS, 5000).
+-define(DEFAULT_SEND_TIMEOUT_MS, 5000).
 -define(DEFAULT_LOGIN_TIMEOUT_MS, 10000).
 -define(DEFAULT_KEEPALIVE_MS, 60000).
 -define(DEFAULT_ASK_INTERVAL_MS, 600000).
@@ -88,6 +89,7 @@
     backoff_ms :: pos_integer(),
     backoff_max_ms :: pos_integer(),
     connect_timeout_ms :: pos_integer(),
+    send_timeout_ms :: pos_integer(),
     login_timeout_ms :: pos_integer(),
     keepalive_ms :: pos_integer(),
     ask_interval_ms :: pos_integer(),
@@ -191,15 +193,16 @@ init(Opts) ->
 init_config(Opts, StateDir) ->
     Port = opt(port, Opts, edl_ed2k, listen_port, 4662),
     case {valid_port(Port),
-          to_binary(opt(nickname, Opts, edl_ed2k, nickname, <<"edl">>)),
-          client_hash(Opts, StateDir)} of
-        {true, {ok, Nick}, {ok, Hash}} ->
-            {ok, Port, Nick, Hash};
-        {false, _, _} ->
+          to_binary(opt(nickname, Opts, edl_ed2k, nickname, <<"edl">>))} of
+        {true, {ok, Nick}} ->
+            %% only touch (or create) the client hash once the cheap options pass
+            case client_hash(Opts, StateDir) of
+                {ok, Hash} -> {ok, Port, Nick, Hash};
+                {error, _} = E -> E
+            end;
+        {false, _} ->
             {error, bad_port};
-        {true, {error, _} = E, _} ->
-            E;
-        {true, _, {error, _} = E} ->
+        {true, {error, _} = E} ->
             E
     end.
 
@@ -214,6 +217,8 @@ init_state(Opts, Servers, StateDir, Port, Nickname, ClientHash) ->
         backoff_max_ms = opt(backoff_max_ms, Opts, edl_ed2k, backoff_max_ms, ?DEFAULT_BACKOFF_MAX_MS),
         connect_timeout_ms = opt(connect_timeout_ms, Opts, edl_ed2k, connect_timeout_ms,
                                  ?DEFAULT_CONNECT_TIMEOUT_MS),
+        send_timeout_ms = opt(send_timeout_ms, Opts, edl_ed2k, send_timeout_ms,
+                              ?DEFAULT_SEND_TIMEOUT_MS),
         login_timeout_ms = opt(login_timeout_ms, Opts, edl_ed2k, login_timeout_ms,
                                ?DEFAULT_LOGIN_TIMEOUT_MS),
         keepalive_ms = opt(keepalive_ms, Opts, edl_ed2k, keepalive_ms, ?DEFAULT_KEEPALIVE_MS),
@@ -236,7 +241,7 @@ handle_call({want, Hash, Size, Name}, _From, S)
     Wanted = S#state.wanted,
     case maps:find(Hash, Wanted) of
         {ok, Info} ->
-            Info1 = Info#{size => Size, name => Name},
+            Info1 = Info#{size => Size, name => Name, last_ask => undefined},
             S1 = S#state{wanted = Wanted#{Hash => Info1}},
             S2 = case S1#state.phase of
                      connected ->
@@ -274,7 +279,7 @@ handle_call({unwant, Hash}, _From, S) when is_binary(Hash) ->
                  end,
             {reply, ok, S2}
     end;
-handle_call({subscribe, Pid}, _From, S) when is_pid(Pid) ->
+handle_call({subscribe, Pid}, _From, S) when is_pid(Pid), node(Pid) =:= node() ->
     Subscribers = S#state.subscribers,
     case maps:is_key(Pid, Subscribers) of
         true ->
@@ -285,6 +290,8 @@ handle_call({subscribe, Pid}, _From, S) when is_pid(Pid) ->
             Ref = erlang:monitor(process, Pid),
             {reply, ok, S#state{subscribers = Subscribers#{Pid => Ref}}}
     end;
+handle_call({subscribe, _Pid}, _From, S) ->
+    {reply, {error, badarg}, S};
 handle_call({unsubscribe, Pid}, _From, S) when is_pid(Pid) ->
     Subscribers = S#state.subscribers,
     case maps:take(Pid, Subscribers) of
@@ -324,7 +331,7 @@ handle_info(connect, S = #state{phase = disconnected, servers = Servers}) when S
     Self = self(),
     Ref = make_ref(),
     Opts = [binary, {active, false}, {packet, raw}, {nodelay, true},
-            {send_timeout, S#state.connect_timeout_ms}, {send_timeout_close, true}],
+            {send_timeout, S#state.send_timeout_ms}, {send_timeout_close, true}],
     Timeout = S#state.connect_timeout_ms,
     %% connecting in a helper process keeps the link responsive to status
     %% and want calls while a slow server is being dialled
@@ -347,9 +354,16 @@ handle_info(connect, S = #state{phase = disconnected, servers = Servers}) when S
                           {failed, R1} -> Self ! {connect_failed, Ref, R1}
                       end
               end),
+    %% the helper is unlinked: a safety timer keeps a hung connect (e.g. slow
+    %% name resolution) from freezing the link in the connecting phase
+    erlang:send_after(Timeout + 1000, self(), {connect_timeout, Ref}),
     {noreply, S#state{current = {Host, Port}, next_index = NextIndex,
                       phase = connecting, connect_ref = Ref}};
 handle_info(connect, S) ->
+    {noreply, S};
+handle_info({connect_timeout, Ref}, S = #state{phase = connecting, connect_ref = Ref}) ->
+    {noreply, fail(S#state{connect_ref = undefined}, {connect, timeout})};
+handle_info({connect_timeout, _}, S) ->
     {noreply, S};
 handle_info({connected, Ref, Sock}, S = #state{phase = connecting, connect_ref = Ref}) ->
     case inet:setopts(Sock, [{active, once}]) of
@@ -631,10 +645,12 @@ notify(S, Msg) ->
     ok.
 
 deliver(Pid, Msg) ->
-    case process_info(Pid, message_queue_len) of
+    try process_info(Pid, message_queue_len) of
         {message_queue_len, Len} when Len >= ?MAX_SUBSCRIBER_QUEUE -> ok;
         {message_queue_len, _} -> Pid ! Msg;
         undefined -> ok
+    catch
+        _:_ -> ok
     end.
 
 %% --- helpers -----------------------------------------------------------------
@@ -684,8 +700,10 @@ client_hash(Opts, StateDir) ->
             {error, bad_client_hash}
     end.
 
-to_binary(V) when is_binary(V) ->
+to_binary(V) when is_binary(V), byte_size(V) =< 65535 ->
     {ok, V};
+to_binary(V) when is_binary(V) ->
+    {error, bad_nickname};
 to_binary(V) when is_list(V) ->
     try unicode:characters_to_binary(V) of
         B when is_binary(B) -> {ok, B};

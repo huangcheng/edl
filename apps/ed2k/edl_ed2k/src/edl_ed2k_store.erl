@@ -12,8 +12,8 @@
 -module(edl_ed2k_store).
 -behaviour(gen_server).
 
--export([start_link/1, write/3, verify_part/3, hash_existing/2, finalize/1,
-         close/1, paths/1]).
+-export([start_link/1, write/3, verify_part/3, verify_part_async/4, hash_existing/2,
+         finalize/1, close/1, paths/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -record(state, {
@@ -21,7 +21,7 @@
     part_path :: binary(),
     final_path :: binary(),
     size :: non_neg_integer(),
-    existed :: boolean()
+    finalized = false :: boolean()
 }).
 
 %% Opts: #{dir => binary(), name => binary(), size => non_neg_integer()}
@@ -40,6 +40,12 @@ write(Store, Offset, Data) ->
 verify_part(Store, Index, ExpectedMd4) ->
     gen_server:call(Store, {verify_part, Index, ExpectedMd4}, 60000).
 
+%% Verify a part in the worker without blocking the caller: the result
+%% arrives as {edl_ed2k_verified, Store, Index, Result}.
+-spec verify_part_async(pid(), non_neg_integer(), binary(), pid()) -> ok.
+verify_part_async(Store, Index, ExpectedMd4, Notify) ->
+    gen_server:cast(Store, {verify_part_async, Index, ExpectedMd4, Notify}).
+
 %% Start hashing the complete parts currently on disk; the result arrives as
 %% `{edl_ed2k_hashed, Store, [{Index, Md4}]}`.
 -spec hash_existing(pid(), pid()) -> ok.
@@ -53,7 +59,14 @@ finalize(Store) ->
 
 -spec close(pid()) -> ok.
 close(Store) ->
-    gen_server:stop(Store).
+    %% bounded: a store stuck hashing an existing .part is killed rather than
+    %% blocking the caller forever
+    try gen_server:stop(Store, normal, 5000) of
+        _ -> ok
+    catch
+        exit:{timeout, _} -> exit(Store, kill), ok;
+        _:_ -> ok
+    end.
 
 -spec paths(pid()) -> {binary(), binary()}.
 paths(Store) ->
@@ -66,10 +79,16 @@ init(Opts) ->
     Size = maps:get(size, Opts),
     case edl_path:safe_name(maps:get(name, Opts)) of
         {ok, Name} ->
-            PartPath = filename:join(Dir, <<Name/binary, ".part">>),
-            FinalPath = filename:join(Dir, Name),
-            {ok, #state{part_path = PartPath, final_path = FinalPath, size = Size,
-                        existed = filelib:is_regular(PartPath)}};
+            %% the suffixed .part component must fit NAME_MAX as well
+            PartName = <<Name/binary, ".part">>,
+            case edl_path:valid_component(PartName) of
+                true ->
+                    PartPath = filename:join(Dir, PartName),
+                    FinalPath = filename:join(Dir, Name),
+                    {ok, #state{part_path = PartPath, final_path = FinalPath, size = Size}};
+                false ->
+                    {stop, invalid_name}
+            end;
         {error, _} ->
             {stop, invalid_name}
     end.
@@ -101,19 +120,40 @@ handle_call({verify_part, Index, Expected}, _From, S)
             end
     end;
 handle_call(finalize, _From, S) ->
-    close_fd(S#state.fd),
-    S1 = S#state{fd = undefined},
+    %% every part was verified: trim any stale bytes past the file size
+    %% before the file takes its final name
+    S1 = case S#state.fd of
+             undefined -> S;
+             Fd -> truncate_fd(Fd, S#state.size), close_fd(Fd), S#state{fd = undefined}
+         end,
+    S2 = S1#state{finalized = true},
     case filelib:is_regular(S#state.final_path) of
         true ->
-            {reply, {error, already_exists}, S1};
+            {reply, {error, already_exists}, S2};
         false ->
-            {reply, file:rename(S#state.part_path, S#state.final_path), S1}
+            {reply, file:rename(S#state.part_path, S#state.final_path), S2}
     end;
 handle_call(paths, _From, S) ->
     {reply, {S#state.part_path, S#state.final_path}, S};
 handle_call(_Req, _From, S) ->
     {reply, {error, unknown_call}, S}.
 
+handle_cast({verify_part_async, Index, Expected, Notify}, S) ->
+    case part_bounds(Index, S#state.size) of
+        error ->
+            Notify ! {edl_ed2k_verified, self(), Index, {error, bad_part}},
+            {noreply, S};
+        {ok, Offset, Len} ->
+            case ensure_open(S) of
+                {ok, Fd} ->
+                    S1 = S#state{fd = Fd},
+                    Notify ! {edl_ed2k_verified, self(), Index, verify(Fd, Offset, Len, Expected)},
+                    {noreply, S1};
+                {error, _} = E ->
+                    Notify ! {edl_ed2k_verified, self(), Index, E},
+                    {noreply, S}
+            end
+    end;
 handle_cast({hash_existing, Notify}, S) ->
     case ensure_open(S) of
         {ok, Fd} ->
@@ -139,7 +179,10 @@ code_change(_OldVsn, S, _Extra) ->
 
 %% --- helpers -----------------------------------------------------------------
 
+ensure_open(#state{finalized = true}) ->
+    {error, finalized};
 ensure_open(S = #state{fd = undefined}) ->
+    _ = filelib:ensure_dir(S#state.part_path),
     try file:open(S#state.part_path, [raw, binary, read, write]) of
         {ok, Fd} -> {ok, Fd};
         {error, Reason} -> {error, Reason}
@@ -148,6 +191,13 @@ ensure_open(S = #state{fd = undefined}) ->
     end;
 ensure_open(S) ->
     {ok, S#state.fd}.
+
+%% file:truncate/1 cuts at the current position, so seek first
+truncate_fd(Fd, Size) ->
+    case file:position(Fd, Size) of
+        {ok, _} -> _ = file:truncate(Fd), ok;
+        {error, _} -> ok
+    end.
 
 close_fd(undefined) ->
     ok;

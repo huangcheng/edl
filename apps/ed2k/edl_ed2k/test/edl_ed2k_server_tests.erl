@@ -59,23 +59,44 @@ subscription_lifecycle_test() ->
     Port = edl_ed2k_test_server:port(Ts),
     {ok, Srv} = edl_ed2k_server:start_link(base([{<<"127.0.0.1">>, Port}])),
     Subs = [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, 256)],
+    Extra = spawn(fun() -> receive stop -> ok end end),
     try
         %% not connected yet: callback requests are refused, not queued
         ?assertEqual({error, not_connected}, edl_ed2k_server:request_callback(Srv, 1)),
         lists:foreach(fun(P) -> ?assertEqual(ok, edl_ed2k_server:subscribe(Srv, P)) end, Subs),
-        Extra = spawn(fun() -> receive stop -> ok end end),
         ?assertEqual({error, too_many}, edl_ed2k_server:subscribe(Srv, Extra)),
         %% a dead subscriber is pruned by its monitor, freeing the slot
         [First | _] = Subs,
         First ! stop,
         ?assert(edl_ed2k_test_server:wait_for(
-                  fun() ->
-                      ok =:= edl_ed2k_server:subscribe(Srv, Extra)
-                  end, 2000))
+                  fun() -> ok =:= edl_ed2k_server:subscribe(Srv, Extra) end, 2000))
+    after
+        _ = try gen_server:stop(Srv) catch _:_ -> ok end,
+        edl_ed2k_test_server:stop(Ts),
+        lists:foreach(fun(P) -> exit(P, kill) end, [Extra | Subs])
+    end.
+
+want_update_connected_test() ->
+    {ok, Ts} = edl_ed2k_test_server:start(#{mode => accept, id => ?HIGH_ID}),
+    Port = edl_ed2k_test_server:port(Ts),
+    {ok, Srv} = edl_ed2k_server:start_link(base([{<<"127.0.0.1">>, Port}])),
+    try
+        ?assert(wait_connected(Srv)),
+        ok = edl_ed2k_server:want(Srv, ?HASH, 100, <<"old.bin">>),
+        ?assertMatch({get_sources, ?HASH, 100},
+                     wait_msg(Ts, fun({get_sources, ?HASH, 100}) -> true; (_) -> false end)),
+        ok = edl_ed2k_test_server:clear(Ts),
+        %% updating a wanted file re-offers it and re-asks with the new size
+        ok = edl_ed2k_server:want(Srv, ?HASH, 200, <<"new.bin">>),
+        {offer_files, [{?HASH, _, _, Tags}]} =
+            wait_msg(Ts, fun({offer_files, [{?HASH, _, _, _}]}) -> true; (_) -> false end),
+        ?assertEqual({ok, {str, <<"new.bin">>}}, edl_ed2k_wire:tag(?TAG_FILENAME, Tags)),
+        ?assertEqual({ok, {u32, 200}}, edl_ed2k_wire:tag(?TAG_FILESIZE, Tags)),
+        ?assertMatch({get_sources, ?HASH, 200},
+                     wait_msg(Ts, fun({get_sources, ?HASH, 200}) -> true; (_) -> false end))
     after
         gen_server:stop(Srv),
-        edl_ed2k_test_server:stop(Ts),
-        lists:foreach(fun(P) -> exit(P, kill) end, Subs)
+        edl_ed2k_test_server:stop(Ts)
     end.
 
 invalid_options_test() ->

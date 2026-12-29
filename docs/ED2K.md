@@ -190,7 +190,7 @@ parallel with M8.3/M8.4; M8.6 last.
       corrupted part is rejected and re-requested; a wrong hashset drops
       the peer; a queued source is retried by rank; a restart keeps
       verified parts.
-- [ ] **M8.4 Upload and sharing.** `edl_ed2k_share`, `edl_ed2k_listen`,
+- [x] **M8.4 Upload and sharing.** `edl_ed2k_share`, `edl_ed2k_listen`,
       the upload side of `edl_ed2k_peer`: index, slots, bounds-checked
       serving, callback acceptance. Gate: a second in-test client
       downloads from edl; a request beyond the indexed size is refused;

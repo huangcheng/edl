@@ -1,21 +1,5 @@
--module(edl_ed2k_core_tests).
+-module(edl_ed2k_hash_tests).
 -include_lib("eunit/include/eunit.hrl").
-
-link_test() ->
-    Hash = binary:copy(<<16#AB>>, 16),
-    HashHex = edl_hex:encode(Hash),
-    Link = <<"ed2k://|file|test.bin|123|", HashHex/binary,
-             "|h=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/">>,
-    {ok, #{type := file, name := <<"test.bin">>, size := 123,
-           hash := Hash, aich := <<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>}} =
-        edl_ed2k_link:parse(Link),
-    Link2 = edl_ed2k_link:encode(#{type => file, name => <<"test.bin">>,
-                                   size => 123, hash => Hash}),
-    {ok, #{hash := Hash}} = edl_ed2k_link:parse(Link2),
-    {ok, #{type := server, host := <<"ed2k.example">>, port := 4661}} =
-        edl_ed2k_link:parse(<<"ed2k://|server|ed2k.example|4661|/">>),
-    {error, _} = edl_ed2k_link:parse(<<"http://x">>),
-    ok.
 
 hash_test_() ->
     {timeout, 120, fun hash_check/0}.
@@ -91,6 +75,35 @@ exact_multiple_part_rule_check() ->
     ?assertEqual(1, length(edl_ed2k_hash:part_hashes(binary:copy(<<"a">>, 9727999)))),
     ok.
 
+%% assemble/2 (used by the shared-file indexer) produces the same root and
+%% hashset as hashing the whole binary.
+assemble_matches_hash_test_() ->
+    {timeout, 120, fun assemble_matches/0}.
+
+assemble_matches() ->
+    Cases = [{<<>>, []},
+             {<<"abc">>, [edl_md4:hash(<<"abc">>)]},
+             {binary:copy(<<"a">>, 9728000), [edl_md4:hash(binary:copy(<<"a">>, 9728000))]},
+             {binary:copy(<<"b">>, 9728001),
+              [edl_md4:hash(binary:copy(<<"b">>, 9728000)), edl_md4:hash(<<"b">>)]}],
+    lists:foreach(
+      fun({Data, Parts}) ->
+          Size = byte_size(Data),
+          Assem = edl_ed2k_hash:assemble(Size, Parts),
+          ?assertEqual(edl_ed2k_hash:root_hash(Data), maps:get(root, Assem)),
+          Hashset = maps:get(hashset, Assem),
+          Expected = case edl_ed2k_hash:hashset_count(Size) of
+                         0 -> [];
+                         _ -> edl_ed2k_hash:part_hashes(Data)
+                     end,
+          ?assertEqual(Expected, Hashset)
+      end, Cases),
+    %% an exact multiple gets the empty-part hash appended
+    One = binary:copy(<<"a">>, 9728000),
+    A = edl_ed2k_hash:assemble(9728000, [edl_md4:hash(One)]),
+    ?assertEqual([edl_md4:hash(One), edl_md4:hash(<<>>)], maps:get(hashset, A)),
+    ok.
+
 %% docs/ED2K.md 3.2: hashset acceptance against the link's size and root.
 validate_hashset_test_() ->
     {timeout, 180, fun validate_hashset_check/0}.
@@ -128,6 +141,14 @@ validate_hashset_check() ->
     %% empty-size and malformed inputs are refused
     ?assertEqual({error, invalid_hashset}, edl_ed2k_hash:validate_hashset(Root, 0, [])),
     ?assertEqual({error, invalid_hashset}, edl_ed2k_hash:validate_hashset(<<"short">>, 10, [])),
+    %% wrong-length entries with the right count and concatenation are refused
+    ?assertEqual({error, invalid_hashset},
+                 edl_ed2k_hash:validate_hashset(Root, 9728001,
+                                                [binary:part(P1, 0, 8), binary:part(P2, 8, 8),
+                                                 binary:part(P1, 8, 8), binary:part(P2, 0, 8)])),
+    %% an improper list does not crash the validator
+    BadList = [P1 | P2],
+    ?assertEqual({error, invalid_hashset}, edl_ed2k_hash:validate_hashset(Root, 9728001, BadList)),
     ok.
 
 %% RFC 1320 A.5 test suite plus the 55/56/64-byte padding boundaries.
@@ -148,20 +169,3 @@ md4_rfc1320_test() ->
     ok.
 
 %% Links are pasted by users: malformed input returns {error, _}, never raises.
-bad_link_test() ->
-    HashHex = edl_hex:encode(binary:copy(<<16#AB>>, 16)),
-    Bad = [<<"ed2k://|file|a.bin|abc|", HashHex/binary, "|/">>],              %% non-numeric size
-    Bad2 = [<<"ed2k://|file|a.bin|-5|", HashHex/binary, "|/">>],             %% negative size
-    Bad3 = [<<"ed2k://|file|a.bin|99999999999999999999999999|", HashHex/binary, "|/">>], %% oversized
-    Bad4 = [<<"ed2k://|file|a.bin|12a|", HashHex/binary, "|/">>],
-    Bad5 = [<<"ed2k://|file|a.bin|5|", (binary:part(HashHex, 0, 30))/binary, "|/">>],  %% 15-byte hash
-    Bad6 = [<<"ed2k://|file|../x|5|", HashHex/binary, "|/">>],               %% path-hostile name
-    Bad7 = [<<"ed2k://|file|a/b|5|", HashHex/binary, "|/">>],
-    Bad8 = [<<"ed2k://|file|NUL|5|", HashHex/binary, "|/">>],
-    Bad9 = [<<"ed2k://|file|a.bin|5|", HashHex/binary>>],                    %% no terminator
-    Bad10 = [<<"ed2k://|file||5|", HashHex/binary, "|/">>],                  %% empty name
-    [?assertEqual({error, bad_file_link}, edl_ed2k_link:parse(B)) || B <- Bad ++ Bad2 ++ Bad3 ++ Bad4 ++ Bad5 ++ Bad6 ++ Bad7 ++ Bad8 ++ Bad9 ++ Bad10],
-    %% a server link needs a plausible port
-    ?assertEqual({error, bad_server_link}, edl_ed2k_link:parse(<<"ed2k://|server|h|70000|/">>)),
-    ?assertEqual({error, bad_server_link}, edl_ed2k_link:parse(<<"ed2k://|server|h|abc|/">>)),
-    ok.

@@ -16,7 +16,7 @@
 %% hashset.
 -module(edl_ed2k_hash).
 -export([part_size/0, block_size/0, part_count/1, status_part_count/1,
-         hashset_count/1, part_hashes/1, root_hash/1, validate_hashset/3,
+         hashset_count/1, part_hashes/1, root_hash/1, assemble/2, validate_hashset/3,
          aich_part_hashes/1, aich_root/1, aich_blocks/1]).
 
 -define(PART_SIZE, 9728000).
@@ -43,8 +43,10 @@ hashset_count(Size) when is_integer(Size), Size >= 0, Size < ?PART_SIZE -> 0;
 hashset_count(Size) when is_integer(Size), Size >= ?PART_SIZE ->
     Size div ?PART_SIZE + 1.
 
-%% The hashset as computed from file content: one MD4 per data part, plus
-%% the empty-part hash when the size is an exact multiple of the part size.
+%% The hashset entries as computed from file content (length = hashset_count
+%% of the size, which is part_count + 1 for an exact multiple of the part
+%% size and 1 for a file shorter than one part -- callers indexing data
+%% parts by number should use the list returned by validate_hashset/3).
 -spec part_hashes(binary()) -> [binary()].
 part_hashes(Data) ->
     Parts = [edl_md4:hash(Part) || Part <- chunks(Data, ?PART_SIZE)],
@@ -57,10 +59,35 @@ part_hashes(Data) ->
 %% part, otherwise the MD4 over the concatenated hashset entries.
 -spec root_hash(binary()) -> binary().
 root_hash(Data) ->
-    case part_hashes(Data) of
-        [Single] -> Single;
-        Parts -> edl_md4:hash(iolist_to_binary(Parts))
-    end.
+    maps:get(root, assemble(byte_size(Data), data_part_hashes(Data))).
+
+data_part_hashes(Data) ->
+    [edl_md4:hash(Part) || Part <- chunks(Data, ?PART_SIZE)].
+
+%% Assemble the file hash and the OP_HASHSETANSWER entries from the MD4 of
+%% each data part (streaming callers hash the parts themselves, e.g. a
+%% shared-file indexer). The trailing empty-part hash of an exact multiple
+%% of the part size is appended here, and a single-part file (less than one
+%% part) answers with no hashset entries at all.
+-spec assemble(non_neg_integer(), [binary()]) -> #{root := binary(), hashset := [binary()]}.
+assemble(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataParts) ->
+    Parts = case Size of
+                0 -> [];
+                _ ->
+                    case Size rem ?PART_SIZE =:= 0 of
+                        true -> DataParts ++ [edl_md4:hash(<<>>)];
+                        false -> DataParts
+                    end
+            end,
+    Root = case Parts of
+               [Single] -> Single;
+               _ -> edl_md4:hash(iolist_to_binary(Parts))
+           end,
+    Hashset = case hashset_count(Size) of
+                  0 -> [];
+                  _ -> Parts
+              end,
+    #{root => Root, hashset => Hashset}.
 
 %% Trust rule for a peer's hashset (docs/ED2K.md 3.2): the count must match
 %% the link's size and MD4 over the entries must equal the root hash; the
@@ -70,34 +97,43 @@ root_hash(Data) ->
 -spec validate_hashset(binary(), non_neg_integer(), [binary()]) ->
           {ok, [binary()]} | {error, invalid_hashset}.
 validate_hashset(Root, Size, Hashes)
-  when is_binary(Root), byte_size(Root) =:= 16,
-       is_integer(Size), Size > 0, is_list(Hashes) ->
+  when is_binary(Root), byte_size(Root) =:= 16, is_integer(Size), Size > 0 ->
     Parts = part_count(Size),
-    case length(Hashes) =:= hashset_count(Size) of
+    Count = hashset_count(Size),
+    case valid_hash_list(Hashes, Count) of
         false ->
             {error, invalid_hashset};
+        true when Count =:= 0 ->
+            {ok, [Root]};
         true ->
-            case hashset_count(Size) of
-                0 ->
-                    {ok, [Root]};
-                _ ->
-                    Concat = iolist_to_binary(Hashes),
-                    case edl_md4:hash(Concat) =:= Root of
-                        false ->
-                            {error, invalid_hashset};
-                        true when Size rem ?PART_SIZE =:= 0 ->
-                            Empty = edl_md4:hash(<<>>),
-                            case lists:nth(Parts + 1, Hashes) =:= Empty of
-                                true -> {ok, lists:sublist(Hashes, Parts)};
-                                false -> {error, invalid_hashset}
-                            end;
-                        true ->
-                            {ok, Hashes}
-                    end
+            Concat = iolist_to_binary(Hashes),
+            case edl_md4:hash(Concat) =:= Root of
+                false ->
+                    {error, invalid_hashset};
+                true when Size rem ?PART_SIZE =:= 0 ->
+                    Empty = edl_md4:hash(<<>>),
+                    case lists:nth(Parts + 1, Hashes) =:= Empty of
+                        true -> {ok, lists:sublist(Hashes, Parts)};
+                        false -> {error, invalid_hashset}
+                    end;
+                true ->
+                    {ok, Hashes}
             end
     end;
 validate_hashset(_, _, _) ->
     {error, invalid_hashset}.
+
+%% Proper list of exactly Count 16-byte binaries; malformed input (an
+%% improper list, non-binary entries) is simply not a valid hashset.
+valid_hash_list(Hashes, Count) when is_list(Hashes) ->
+    try
+        length(Hashes) =:= Count andalso
+            lists:all(fun(H) -> is_binary(H) andalso byte_size(H) =:= 16 end, Hashes)
+    catch
+        _:_ -> false
+    end;
+valid_hash_list(_, _) ->
+    false.
 
 -spec aich_part_hashes(binary()) -> [binary()].
 aich_part_hashes(Data) ->

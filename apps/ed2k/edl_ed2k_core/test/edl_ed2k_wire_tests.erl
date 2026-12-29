@@ -183,7 +183,21 @@ found_sources_bounds_test() ->
                  edl_ed2k_wire:encode({offer_files, [{?HASH, 1, 70000, []}]})),
     %% the largest source values are accepted and round-trip
     Max = {found_sources, ?HASH, [{16#FFFFFFFF, 65535}]},
-    ?assertEqual({ok, Max}, decode_server_frame(edl_ed2k_wire:encode(Max))).
+    ?assertEqual({ok, Max}, decode_server_frame(edl_ed2k_wire:encode(Max))),
+    %% address fields are validated the same way
+    ?assertError({bad_ip_port, _},
+                 edl_ed2k_wire:encode({callback_requested, <<1, 2, 3, 4>>, 70000})),
+    ?assertError({bad_ip_port, _},
+                 edl_ed2k_wire:encode({server_list, [{<<1, 2>>, 4661}]})),
+    ?assertError({bad_file_entry, _}, edl_ed2k_wire:encode({offer_files, [not_an_entry]})).
+
+filename_answer_bounds_test() ->
+    %% the 16-bit string length caps the name at 65535 bytes
+    Max = binary:copy(<<"n">>, 65535),
+    Msg = {req_filename_answer, ?HASH, Max},
+    ?assertEqual({ok, Msg}, decode_client_frame(edl_ed2k_wire:encode(Msg))),
+    ?assertError(function_clause,
+                 edl_ed2k_wire:encode({req_filename_answer, ?HASH, binary:copy(<<"n">>, 65536)})).
 
 golden_callback_requested_test() ->
     Expected = <<16#E3, 16#07, 16#00, 16#00, 16#00, 16#35, 16#0A, 16#00, 16#00, 16#05, 16#36, 16#12>>,

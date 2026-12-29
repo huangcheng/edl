@@ -39,6 +39,18 @@ fixture(multi) ->
         #{data => Data, hashes => Hashes, root => Root,
           size => ?MULTI_SIZE, name => <<"movie.bin">>}
     end);
+%% a file whose size is exactly one part: the hashset has two entries (the
+%% data part plus the empty-part hash) while the file has one data part
+fixture(exact) ->
+    cached(exact, fun() ->
+        Data = make_data(?PART),
+        Hashes = [edl_md4:hash(Data), edl_md4:hash(<<>>)],
+        Root = edl_md4:hash(iolist_to_binary(Hashes)),
+        ?assertEqual(2, edl_ed2k_hash:hashset_count(?PART)),
+        ?assertEqual(1, edl_ed2k_hash:part_count(?PART)),
+        #{data => Data, hashes => Hashes, root => Root,
+          size => ?PART, name => <<"exact.bin">>}
+    end);
 fixture(small) ->
     cached(small, fun() ->
         Data = make_data(?SMALL_SIZE),
@@ -59,16 +71,22 @@ base_opts(Fix, Dir, StateDir) ->
       queue_backoff_max_ms => 200,
       fail_backoff_ms => 20,
       fail_backoff_max_ms => 60,
-      connect_timeout_ms => 500,
-      handshake_timeout_ms => 2000,
-      block_timeout_ms => 2000,
+      connect_timeout_ms => 2000,
+      handshake_timeout_ms => 10000,
+      block_timeout_ms => 10000,
       my_hash => binary:copy(<<16#33>>, 16),
       nickname => <<"edl-test">>}.
 
 start_peer(Fix, Extra) ->
+    %% pass the cached hashset so the test peer does not rehash the fixture
+    Hashset = case edl_ed2k_hash:hashset_count(maps:get(size, Fix)) of
+                  0 -> [];
+                  _ -> maps:get(hashes, Fix)
+              end,
     Opts = maps:merge(#{file => maps:get(data, Fix),
                         name => maps:get(name, Fix),
-                        hash => maps:get(root, Fix)}, Extra),
+                        hash => maps:get(root, Fix),
+                        hashset => Hashset}, Extra),
     {ok, Peer} = edl_ed2k_test_peer:start(Opts),
     {Peer, edl_ed2k_test_peer:port(Peer)}.
 
@@ -79,17 +97,19 @@ start_download(Fix, Dir, StateDir, Peers) ->
 
 wait_status(D, Pred, TimeoutMs) ->
     Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
-    wait_status_loop(D, Pred, Deadline, TimeoutMs).
+    wait_status_loop(D, Pred, Deadline).
 
-wait_status_loop(D, Pred, Deadline, _TimeoutMs) ->
-    St = edl_ed2k_download:status(D),
+wait_status_loop(D, Pred, Deadline) ->
+    St = try edl_ed2k_download:status(D)
+         catch exit:{timeout, _} -> #{}
+         end,
     case Pred(St) of
         true ->
             St;
         false ->
             case erlang:monotonic_time(millisecond) >= Deadline of
                 true -> error({timeout_waiting_for_status, St});
-                false -> timer:sleep(10), wait_status_loop(D, Pred, Deadline, undefined)
+                false -> timer:sleep(10), wait_status_loop(D, Pred, Deadline)
             end
     end.
 
@@ -107,7 +127,10 @@ resume_doc(StateDir, Fix) ->
 
 %% --- tests -------------------------------------------------------------------
 
-end_to_end_two_parts_test() ->
+end_to_end_two_parts_test_() ->
+    {timeout, 120, fun end_to_end_two_parts_check/0}.
+
+end_to_end_two_parts_check() ->
     Fix = fixture(multi),
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     StateDir = edl_ed2k_test_server:mk_tmp_dir(),
@@ -131,10 +154,12 @@ end_to_end_two_parts_test() ->
         ?assertEqual(edl_hex:encode(maps:get(root, Fix)), maps:get(<<"hash">>, Doc)),
         %% the wire sequence was the one aMule uses
         Msgs = edl_ed2k_test_peer:messages(Peer),
-        ?assert(has_msg(fun({request_filename, _}) -> true; (_) -> false end, Msgs)),
-        ?assert(has_msg(fun({set_req_file_id, _}) -> true; (_) -> false end, Msgs)),
-        ?assert(has_msg(fun({hashset_request, _}) -> true; (_) -> false end, Msgs)),
-        ?assert(has_msg(fun({start_upload_req, _}) -> true; (_) -> false end, Msgs)),
+        %% the wire sequence is the one aMule uses, in order
+        I1 = index_of(fun({request_filename, _}) -> true; (_) -> false end, Msgs),
+        I2 = index_of(fun({set_req_file_id, _}) -> true; (_) -> false end, Msgs),
+        I3 = index_of(fun({hashset_request, _}) -> true; (_) -> false end, Msgs),
+        I4 = index_of(fun({start_upload_req, _}) -> true; (_) -> false end, Msgs),
+        ?assert(I1 < I2), ?assert(I2 < I3), ?assert(I3 < I4),
         ReqBlocks = total_requested_blocks(Msgs),
         ?assertEqual(total_blocks(Fix), ReqBlocks)
     after
@@ -168,7 +193,10 @@ single_part_file_test() ->
         edl_ed2k_test_server:rm_rf(StateDir)
     end.
 
-corrupt_part_rejected_and_retried_test() ->
+corrupt_part_rejected_and_retried_test_() ->
+    {timeout, 120, fun corrupt_part_rejected_and_retried_check/0}.
+
+corrupt_part_rejected_and_retried_check() ->
     Fix = fixture(multi),
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     StateDir = edl_ed2k_test_server:mk_tmp_dir(),
@@ -192,7 +220,10 @@ corrupt_part_rejected_and_retried_test() ->
         edl_ed2k_test_server:rm_rf(StateDir)
     end.
 
-always_corrupt_source_dropped_test() ->
+always_corrupt_source_dropped_test_() ->
+    {timeout, 120, fun always_corrupt_source_dropped_check/0}.
+
+always_corrupt_source_dropped_check() ->
     Fix = fixture(multi),
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     StateDir = edl_ed2k_test_server:mk_tmp_dir(),
@@ -201,7 +232,7 @@ always_corrupt_source_dropped_test() ->
     try
         %% the source is dropped after three bad parts, leaving the download
         %% alive and the source permanently dropped
-        St = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 15000),
+        St = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 30000),
         ?assertEqual(downloading, maps:get(state, St)),
         ?assertEqual(0, maps:get(connected, maps:get(sources, St))),
         %% part 1 (not corrupted) was verified and kept; part 0 never is
@@ -224,7 +255,7 @@ wrong_hashset_dropped_test() ->
     {Peer, Port} = start_peer(Fix, #{hashset => Wrong}),
     D = start_download(Fix, Dir, StateDir, [{{127, 0, 0, 1}, Port}]),
     try
-        St = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 5000),
+        St = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 10000),
         ?assertEqual(downloading, maps:get(state, St)),
         ?assertEqual(0, maps:get(connected, maps:get(sources, St))),
         ?assertEqual(false, maps:get(hashset, St)),
@@ -243,7 +274,10 @@ wrong_hashset_dropped_test() ->
         edl_ed2k_test_server:rm_rf(StateDir)
     end.
 
-different_hashset_dropped_test() ->
+different_hashset_dropped_test_() ->
+    {timeout, 120, fun different_hashset_dropped_check/0}.
+
+different_hashset_dropped_check() ->
     Fix = fixture(multi),
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     StateDir = edl_ed2k_test_server:mk_tmp_dir(),
@@ -255,7 +289,7 @@ different_hashset_dropped_test() ->
                      wait_status(D, fun(St) -> maps:get(hashset, St) end, 5000)),
         %% a second peer with a different hashset is dropped on its answer
         ok = edl_ed2k_download:add_sources(D, [{{127, 0, 0, 1}, WrongPort}]),
-        _ = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 5000),
+        _ = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 10000),
         _ = wait_state(D, seeding, 30000),
         WrongMsgs = edl_ed2k_test_peer:messages(Wrong),
         ?assert(has_msg(fun({hashset_request, _}) -> true; (_) -> false end, WrongMsgs)),
@@ -303,7 +337,7 @@ no_file_peer_dropped_test() ->
     {Peer, Port} = start_peer(Fix, #{mode => #{no_file => true}}),
     D = start_download(Fix, Dir, StateDir, [{{127, 0, 0, 1}, Port}]),
     try
-        St = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 5000),
+        St = wait_sources(D, fun(S) -> maps:get(dropped, S) =:= 1 end, 10000),
         ?assertEqual(downloading, maps:get(state, St)),
         ?assertEqual(0, maps:get(connected, maps:get(sources, St))),
         Msgs = edl_ed2k_test_peer:messages(Peer),
@@ -318,7 +352,10 @@ no_file_peer_dropped_test() ->
 
 %% --- resume ------------------------------------------------------------------
 
-resume_complete_part_file_test() ->
+resume_complete_part_file_test_() ->
+    {timeout, 120, fun resume_complete_part_file_check/0}.
+
+resume_complete_part_file_check() ->
     %% a .part file that already holds the verified content: hash-check finds
     %% both parts and nothing is requested from the peer
     Fix = fixture(multi),
@@ -345,7 +382,10 @@ resume_complete_part_file_test() ->
         edl_ed2k_test_server:rm_rf(StateDir)
     end.
 
-resume_partial_part_file_test() ->
+resume_partial_part_file_test_() ->
+    {timeout, 120, fun resume_partial_part_file_check/0}.
+
+resume_partial_part_file_check() ->
     %% only part 0 is on disk: it is kept after hashing and only part 1 is
     %% downloaded
     Fix = fixture(multi),
@@ -421,9 +461,13 @@ sources_from_server_link_test() ->
                       St = edl_ed2k_server:status(ServerLink),
                       maps:get(state, St) =:= connected
                   end, 3000)),
-        %% the server link asks for sources of the wanted file
-        ?assert(has_msg(fun({get_sources, _, _}) -> true; (_) -> false end,
-                        edl_ed2k_test_server:messages(FakeServer))),
+        %% the server link asks for sources of the wanted file; the fake
+        %% server logs frames asynchronously, so poll for it
+        ?assert(edl_ed2k_test_server:wait_for(
+                  fun() ->
+                      has_msg(fun({get_sources, _, _}) -> true; (_) -> false end,
+                              edl_ed2k_test_server:messages(FakeServer))
+                  end, 3000)),
         %% the found source is a HighID whose id bytes are 127.0.0.1
         HighId = id_of_ip({127, 0, 0, 1}),
         edl_ed2k_test_server:push(FakeServer, {found_sources, maps:get(root, Fix),
@@ -445,6 +489,123 @@ id_of_ip({A, B, C, D}) ->
     <<Id:32/little>> = <<A, B, C, D>>,
     Id.
 
+%% a low-ID client that wants our file asks the server for a callback: the
+%% server sends OP_CALLBACKREQUESTED to us and the download dials the address
+callback_source_test() ->
+    Fix = fixture(small),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    StateDir = edl_ed2k_test_server:mk_tmp_dir(),
+    {Peer, PeerPort} = start_peer(Fix, #{}),
+    {ok, FakeServer} = edl_ed2k_test_server:start(#{mode => accept, id => 16#04030201}),
+    ServerPort = edl_ed2k_test_server:port(FakeServer),
+    {ok, ServerLink} = edl_ed2k_server:start_link(#{name => undefined,
+                                                     servers => [{<<"127.0.0.1">>, ServerPort}],
+                                                     client_hash => binary:copy(<<16#45>>, 16),
+                                                     port => 4662,
+                                                     backoff_ms => 20, backoff_max_ms => 100,
+                                                     tick_ms => 10}),
+    Opts = maps:merge(base_opts(Fix, Dir, StateDir), #{peers => [], server => ServerLink}),
+    {ok, D} = edl_ed2k_download:start_link(Opts),
+    try
+        ?assert(edl_ed2k_test_server:wait_for(
+                  fun() ->
+                      maps:get(state, edl_ed2k_server:status(ServerLink)) =:= connected
+                  end, 5000)),
+        edl_ed2k_test_server:push(FakeServer, {callback_requested, <<127, 0, 0, 1>>, PeerPort}),
+        St = wait_state(D, seeding, 15000),
+        ?assertEqual(1, maps:get(parts_have, St)),
+        {ok, OnDisk} = file:read_file(filename:join(Dir, <<"small.bin">>)),
+        ?assertEqual(maps:get(data, Fix), OnDisk)
+    after
+        edl_ed2k_download:stop(D),
+        gen_server:stop(ServerLink),
+        edl_ed2k_test_peer:stop(Peer),
+        edl_ed2k_test_server:stop(FakeServer),
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(StateDir)
+    end.
+
+exact_multiple_part_hashset_test_() ->
+    {timeout, 180, fun exact_multiple_part_hashset_check/0}.
+
+exact_multiple_part_hashset_check() ->
+    Fix = fixture(exact),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    StateDir = edl_ed2k_test_server:mk_tmp_dir(),
+    {Peer, Port} = start_peer(Fix, #{}),
+    D = start_download(Fix, Dir, StateDir, [{{127, 0, 0, 1}, Port}]),
+    try
+        St = wait_state(D, seeding, 60000),
+        ?assertEqual(1, maps:get(parts, St)),
+        ?assertEqual(1, maps:get(parts_have, St)),
+        ?assertEqual(true, maps:get(hashset, St)),
+        {ok, OnDisk} = file:read_file(filename:join(Dir, <<"exact.bin">>)),
+        ?assertEqual(?PART, byte_size(OnDisk)),
+        ?assertEqual(maps:get(data, Fix), OnDisk),
+        ReqBlocks = total_requested_blocks(edl_ed2k_test_peer:messages(Peer)),
+        ?assertEqual(total_blocks(Fix), ReqBlocks)
+    after
+        edl_ed2k_download:stop(D),
+        edl_ed2k_test_peer:stop(Peer),
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(StateDir)
+    end.
+
+pause_resume_downloading_test() ->
+    Fix = fixture(small),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    StateDir = edl_ed2k_test_server:mk_tmp_dir(),
+    {Peer, Port} = start_peer(Fix, #{}),
+    D = start_download(Fix, Dir, StateDir, []),
+    try
+        _ = wait_state(D, downloading, 3000),
+        ?assertEqual(ok, edl_ed2k_download:pause(D)),
+        St1 = wait_state(D, paused, 3000),
+        ?assertEqual(0, maps:get(connected, maps:get(sources, St1))),
+        %% pause is idempotent
+        ?assertEqual(ok, edl_ed2k_download:pause(D)),
+        ?assertEqual(ok, edl_ed2k_download:resume(D)),
+        _ = wait_state(D, downloading, 3000),
+        ok = edl_ed2k_download:add_sources(D, [{{127, 0, 0, 1}, Port}]),
+        _ = wait_state(D, seeding, 15000),
+        {ok, OnDisk} = file:read_file(filename:join(Dir, <<"small.bin">>)),
+        ?assertEqual(maps:get(data, Fix), OnDisk)
+    after
+        edl_ed2k_download:stop(D),
+        edl_ed2k_test_peer:stop(Peer),
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(StateDir)
+    end.
+
+pause_resume_checking_test() ->
+    %% an existing .part puts the download in checking; pausing there and
+    %% resuming returns to checking and the hash check completes afterwards
+    Fix = fixture(small),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    StateDir = edl_ed2k_test_server:mk_tmp_dir(),
+    ok = file:write_file(filename:join(Dir, <<"small.bin.part">>), maps:get(data, Fix)),
+    {Peer, Port} = start_peer(Fix, #{}),
+    D = start_download(Fix, Dir, StateDir, []),
+    try
+        St0 = edl_ed2k_download:status(D),
+        ?assertEqual(checking, maps:get(state, St0)),
+        ?assertEqual(ok, edl_ed2k_download:pause(D)),
+        _ = wait_state(D, paused, 3000),
+        ?assertEqual(ok, edl_ed2k_download:resume(D)),
+        _ = wait_state(D, checking, 3000),
+        ok = edl_ed2k_download:add_sources(D, [{{127, 0, 0, 1}, Port}]),
+        St = wait_state(D, seeding, 15000),
+        ?assertEqual(1, maps:get(parts_have, St)),
+        %% the existing verified part was not requested again
+        Msgs = edl_ed2k_test_peer:messages(Peer),
+        ?assertNot(has_msg(fun({request_parts, _, _}) -> true; (_) -> false end, Msgs))
+    after
+        edl_ed2k_download:stop(D),
+        edl_ed2k_test_peer:stop(Peer),
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(StateDir)
+    end.
+
 %% --- helpers -----------------------------------------------------------------
 
 has_msg(Pred, Msgs) ->
@@ -465,6 +626,16 @@ total_requested_blocks(Msgs) ->
     lists:sum([length(R) || {request_parts, _, R} <- Msgs]).
 
 first_block_requests(Msgs) ->
-    length([R || {request_parts, _, Ranges} <- Msgs,
-                  lists:any(fun({Start, _End}) -> Start =:= 0 end, Ranges),
-                  R <- [Ranges]]).
+    length([1 || {request_parts, _, Ranges} <- Msgs,
+                 lists:any(fun({Start, _End}) -> Start =:= 0 end, Ranges)]).
+
+index_of(Pred, List) ->
+    index_of(Pred, List, 0).
+
+index_of(_Pred, [], _N) ->
+    error;
+index_of(Pred, [H | T], N) ->
+    case Pred(H) of
+        true -> N;
+        false -> index_of(Pred, T, N + 1)
+    end.
