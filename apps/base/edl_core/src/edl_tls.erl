@@ -62,7 +62,17 @@ cacerts_from_bundle(File, Bin) ->
                     %% keep the canonical encoding of what decoded: a file with
                     %% trailing bytes or several certs would not be a single
                     %% DER certificate for ssl
-                    [public_key:pkix_encode('OTPCertificate', Cert, otp)]
+                    try public_key:pkix_encode('OTPCertificate', Cert, otp) of
+                        Encoded when is_binary(Encoded) ->
+                            [Encoded];
+                        _ ->
+                            logger:warning("edl: https_ca_file ~ts holds no certificate", [File]),
+                            []
+                    catch
+                        _:_ ->
+                            logger:warning("edl: https_ca_file ~ts holds no certificate", [File]),
+                            []
+                    end
             end;
         Entries ->
             case [Der || {'Certificate', Der, _} <- Entries] of
