@@ -255,7 +255,7 @@ tls_verification(Dir) ->
     end.
 
 tls_accept_loop(LSock) ->
-    case ssl:transport_accept(LSock, 1000) of
+    case ssl:transport_accept(LSock, infinity) of
         {ok, Sock} ->
             _ = (try ssl:handshake(Sock) catch _:_ -> ok end),
             ssl:close(Sock),

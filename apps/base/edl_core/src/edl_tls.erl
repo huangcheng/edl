@@ -10,23 +10,54 @@
 
 -spec opts() -> {ok, [ssl:tls_option()]} | {error, no_ca_store}.
 opts() ->
-    opts(fun() ->
-                 %% the host's store, plus any bundle the operator named
-                 %% (edl_engine.https_ca_file: a private CA in PEM or DER)
-                 System = public_key:cacerts_get(),
-                 case application:get_env(edl_engine, https_ca_file, undefined) of
-                     undefined -> System;
-                     File -> System ++ extra_cacerts(unicode:characters_to_binary(File))
-                 end
-         end).
+    opts(fun trusted_cacerts/0).
 
-extra_cacerts(File) ->
-    {ok, Bin} = file:read_file(File),
+%% The host's store (optional: a minimal container may have none) plus the
+%% bundle edl_engine.https_ca_file names, if any. A bundle that cannot be
+%% read or holds no certificate is logged and skipped: it must not turn the
+%% host store into a failure. Only an empty result means no CA store.
+trusted_cacerts() ->
+    System = try public_key:cacerts_get() catch _:_ -> [] end,
+    System ++ extra_cacerts().
+
+extra_cacerts() ->
+    case application:get_env(edl_engine, https_ca_file, undefined) of
+        undefined -> [];
+        <<>> -> [];
+        "" -> [];
+        File -> read_extra_cacerts(unicode:characters_to_binary(File))
+    end.
+
+read_extra_cacerts(File) ->
+    case file:read_file(File) of
+        {ok, Bin} ->
+            cacerts_from_bundle(File, Bin);
+        {error, Reason} ->
+            logger:warning("edl: https_ca_file ~ts unreadable: ~0p", [File, Reason]),
+            []
+    end.
+
+cacerts_from_bundle(_File, <<>>) ->
+    [];
+cacerts_from_bundle(File, Bin) ->
     case public_key:pem_decode(Bin) of
         [] ->
-            [Bin];
+            %% not PEM: accept it only as a single DER certificate
+            case (try public_key:pkix_decode_cert(Bin, otp) catch _:_ -> error end) of
+                error ->
+                    logger:warning("edl: https_ca_file ~ts holds no certificate", [File]),
+                    [];
+                _ ->
+                    [Bin]
+            end;
         Entries ->
-            [Der || {'Certificate', Der, _} <- Entries]
+            case [Der || {'Certificate', Der, _} <- Entries] of
+                [] ->
+                    logger:warning("edl: https_ca_file ~ts holds PEM but no certificate", [File]),
+                    [];
+                Ders ->
+                    Ders
+            end
     end.
 
 %% The CA source is injected so the failure path is testable without
