@@ -63,6 +63,24 @@ pex_flags_per_peer_test() ->
     ?assertMatch({error, {bad_ext, <<"added.f">>, _}}, edl_bt_ext:decode_pex(Bad)),
     ok.
 
+%% The seed flag (0x02) is carried per added peer; an `added` string that
+%% is not whole peers, or a flags vector of the wrong length, is refused
+%% by the encoder too.
+pex_seed_flag_test() ->
+    Two = <<127, 0, 0, 1, 1:16, 127, 0, 0, 2, 2:16>>,
+    Dropped = <<127, 0, 0, 3, 3:16>>,
+    Bin = edl_bt_ext:encode_pex(#{added => Two, dropped => Dropped, flags => <<0, 16#02>>}),
+    {ok, #{added := Two, dropped := Dropped, flags := <<0, 16#02>>}} = edl_bt_ext:decode_pex(Bin),
+    ?assertError({bad_flags, <<0>>}, edl_bt_ext:encode_pex(#{added => Two, flags => <<0>>})),
+    ?assertError(function_clause, edl_bt_ext:encode_pex(#{added => <<127, 0>>})),
+    ?assertMatch({error, {bad_ext, compact_peers, _}},
+                 edl_bt_ext:decode_pex(edl_bt_bencode:encode_bin(#{<<"added">> => <<127, 0, 0>>}))),
+    %% a message naming nobody is tolerated by the codec; the torrent
+    %% simply has nobody to connect to
+    ?assertMatch({ok, #{added := <<>>}},
+                 edl_bt_ext:decode_pex(edl_bt_bencode:encode_bin(#{<<"added">> => <<>>, <<"dropped">> => <<>>}))),
+    ok.
+
 %% Peer payloads are untrusted: every malformed shape returns {error, _}.
 malformed_test() ->
     [?assertMatch({error, _}, edl_bt_ext:decode_handshake(B))

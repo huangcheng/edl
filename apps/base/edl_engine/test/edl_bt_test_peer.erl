@@ -37,34 +37,73 @@ accept_loop(LSock, InfoHash, Data, PieceLength, Opts) ->
 
 serve(Sock, InfoHash, Data, PieceLength, Opts) ->
     PeerId = <<"-EDLTESTSEED12345678">>,
-    %% extension-protocol bit when we can serve metadata (BEP-10)
-    Reserved = case maps:get(info_raw, Opts, undefined) of
-                   undefined -> <<0:64>>;
-                   _ -> <<0:40, 16#10:8, 0:8, 0:8>>
+    %% extension-protocol bit when we can serve metadata (BEP-10) or
+    %% announce peers (BEP-11)
+    Reserved = case maps:get(info_raw, Opts, undefined) =:= undefined andalso not is_map_key(pex, Opts) of
+                   true -> <<0:64>>;
+                   false -> <<0:40, 16#10:8, 0:8, 0:8>>
                end,
     gen_tcp:send(Sock, edl_bt_wire:encode_handshake(Reserved, InfoHash, PeerId)),
     case gen_tcp:recv(Sock, 68, 10000) of
         {ok, HsBin} ->
             case edl_bt_wire:decode_handshake(HsBin) of
                 {ok, #{info_hash := InfoHash}, _Rest} ->
-                    case maps:get(info_raw, Opts, undefined) of
-                        undefined -> ok;
-                        Raw ->
-                            Hs = edl_bt_ext:encode_handshake(#{m => #{<<"ut_metadata">> => 3},
-                                                                metadata_size => byte_size(Raw)}),
+                    %% our ids: ut_metadata 3, ut_pex 7 (both differ from edl's)
+                    Raw = maps:get(info_raw, Opts, undefined),
+                    M = maps:merge(case Raw of
+                                       undefined -> #{};
+                                       _ -> #{<<"ut_metadata">> => 3}
+                                   end,
+                                   case is_map_key(pex, Opts) of
+                                       true -> #{<<"ut_pex">> => 7};
+                                       false -> #{}
+                                   end),
+                    case maps:size(M) of
+                        0 -> ok;
+                        _ ->
+                            Extra = case Raw of
+                                        undefined -> #{};
+                                        _ -> #{metadata_size => byte_size(Raw)}
+                                    end,
+                            Hs = edl_bt_ext:encode_handshake(maps:merge(#{m => M}, Extra)),
                             ok = gen_tcp:send(Sock, edl_bt_wire:encode({extended, 0, Hs}))
                     end,
                     Count = edl_bt_piece:count(byte_size(Data), PieceLength),
-                    ok = gen_tcp:send(Sock,
-                        edl_bt_wire:encode({bitfield, edl_bt_piece:bitfield(all_on(Count), Count)})),
+                    %% an idle namer holds nothing and skips the bitfield
+                    %% (BEP-3), so edl never asks it for blocks
+                    case maps:get(pex_idle, Opts, false) of
+                        true -> ok;
+                        false ->
+                            ok = gen_tcp:send(Sock,
+                                edl_bt_wire:encode({bitfield, edl_bt_piece:bitfield(all_on(Count), Count)}))
+                    end,
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(unchoke)),
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(interested)),
-                    serve_loop(Sock, Data, PieceLength, Opts);
+                    case maps:get(pex, Opts, undefined) of
+                        undefined ->
+                            serve_loop(Sock, Data, PieceLength, Opts);
+                        Peers ->
+                            %% BEP-11: name peers for edl at the id it advertised (2)
+                            Added = << <<A:8, B:8, C:8, D:8, Port:16>> || {{A, B, C, D}, Port} <- Peers >>,
+                            ok = gen_tcp:send(Sock, edl_bt_wire:encode(
+                                                     {extended, 2, edl_bt_ext:encode_pex(#{added => Added})})),
+                            case maps:get(pex_idle, Opts, false) of
+                                true -> idle(Sock);
+                                false -> serve_loop(Sock, Data, PieceLength, Opts)
+                            end
+                    end;
                 _ ->
                     gen_tcp:close(Sock)
             end;
         _ ->
             gen_tcp:close(Sock)
+    end.
+
+%% Hold the connection open and answer nothing until edl closes it.
+idle(Sock) ->
+    case gen_tcp:recv(Sock, 0, infinity) of
+        {ok, _} -> idle(Sock);
+        {error, _} -> gen_tcp:close(Sock)
     end.
 
 serve_loop(Sock, Data, PieceLength, Opts) ->

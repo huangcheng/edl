@@ -273,6 +273,129 @@ magnet_download(Dir) ->
         edl_bt_test_peer:stop(Seeder)
     end.
 
+%% PEX (BEP-11, M7): the torrent is told only about seeder A, which holds
+%% nothing and names seeder B in a PEX message; the download can only
+%% complete through B.
+pex_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         ok = edl_bt_test_lib:start_engine(),
+         {StateDir, edl_bt_test_lib:mk_tmp_dir()}
+     end,
+     fun({StateDir, Dir}) ->
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({_StateDir, Dir}) ->
+         [{"PEX-named peer is connected and used",
+           {timeout, 90, fun() -> pex_download(Dir) end}}]
+     end}.
+
+pex_download(Dir) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    InfoHash = maps:get(info_hash, MI),
+    {ok, Named} = edl_bt_test_peer:start(InfoHash, Data, PieceLength, #{}),
+    try
+        %% A names B and serves nothing: everything must come from B
+        {ok, Namer} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
+                                             #{pex => [edl_bt_test_peer:addr(Named)], pex_idle => true}),
+        try
+            {ok, Id} = edl_engine:add(TorrentBin, #{dir => Dir, announce => false,
+                                                   seed_peers => [edl_bt_test_peer:addr(Namer)]}),
+            ok = wait_for_state(Id, seeding, 600),
+            ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
+            {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
+            ok = edl_engine:remove(Id)
+        after
+            edl_bt_test_peer:stop(Namer)
+        end
+    after
+        edl_bt_test_peer:stop(Named)
+    end.
+
+%% BEP-27: a private torrent exchanges no peers. The namer offers a peer
+%% over PEX and the engine's DHT node holds another for the hash; neither
+%% reaches the torrent, whose handshake carries no DHT bit.
+private_torrent_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         ok = edl_bt_test_lib:start_engine(),
+         Base = edl_bt_test_lib:mk_tmp_dir(),
+         {ok, Node} = dht_node(#{}, Base),
+         {Base, StateDir, edl_bt_test_lib:mk_tmp_dir(), Node}
+     end,
+     fun({Base, StateDir, Dir, Node}) ->
+         gen_server:stop(Node),
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Base),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({_Base, _StateDir, Dir, Node}) ->
+         [{"private torrent: no PEX, no DHT, no DHT bit",
+           {timeout, 60, fun() -> private_download(Dir, Node) end}}]
+     end}.
+
+private_download(Dir, Node) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data, #{<<"private">> => 1}),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    ?assert(maps:get(private, MI)),
+    InfoHash = maps:get(info_hash, MI),
+    {ok, Named} = edl_bt_test_peer:start(InfoHash, Data, PieceLength, #{}),
+    try
+        %% the DHT knows a peer for this hash...
+        NodePort = maps:get(port, edl_bt_dht_node:status(Node)),
+        Base = edl_bt_test_lib:mk_tmp_dir(),
+        {ok, Holder} = dht_node(#{name => edl_test_dht_private, bootstrap => [{{127, 0, 0, 1}, NodePort}]}, Base),
+        try
+            {_, NamedPort} = edl_bt_test_peer:addr(Named),
+            ok = edl_bt_dht_node:announce(Holder, InfoHash, NamedPort, self()),
+            receive {dht_peers, InfoHash, _} -> ok after 5000 -> ?assert(false) end,
+            ok = wait_until(fun() -> maps:get(InfoHash, maps:get(announced, edl_bt_dht_node:status(Node)), 0) =:= 1 end, 100),
+            %% ...and the namer offers the same peer over PEX
+            {ok, Namer} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
+                                                 #{pex => [edl_bt_test_peer:addr(Named)], pex_idle => true}),
+            try
+                {ok, Id} = edl_engine:add(TorrentBin, #{dir => Dir, announce => false,
+                                                       seed_peers => [edl_bt_test_peer:addr(Namer)]}),
+                timer:sleep(1500),
+                Status = edl_engine:status(Id),
+                ?assertEqual(downloading, maps:get(state, Status)),
+                ?assertEqual(0, maps:get(have, Status)),
+                ?assertEqual(1, maps:get(peers, Status)),
+                #{reserved := Reserved} = edl_bt_torrent:peer_spec(torrent_pid()),
+                ?assertEqual(<<0:40, 16#10:8, 0:8, 0:8>>, Reserved),
+                ?assertEqual([], maps:get(serving, edl_bt_dht_node:status(Node))),
+                ok = edl_engine:remove(Id)
+            after
+                edl_bt_test_peer:stop(Namer)
+            end
+        after
+            gen_server:stop(Holder),
+            edl_bt_test_lib:rm_rf(Base)
+        end
+    after
+        edl_bt_test_peer:stop(Named)
+    end.
+
+torrent_pid() ->
+    [Pid] = [P || {_, P, _, _} <- supervisor:which_children(whereis(edl_engine_torrent_sup)), is_pid(P)],
+    Pid.
+
 %% Trackerless magnet (M7): no tracker, no seed peer option. Three DHT
 %% nodes on loopback — the engine's own plus two more — carry the seeder's
 %% address: one announces it for the test peer (which has no DHT), the

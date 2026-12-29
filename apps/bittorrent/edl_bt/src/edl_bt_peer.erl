@@ -168,9 +168,15 @@ post_handshake(Handshake, #{sock := Sock, spec := Spec, pending := Pending} = S)
     end.
 
 finish_handshake(Handshake, #{sock := Sock, torrent := TorrentPid} = S) ->
-    {ok, Addr} = inet:peername(Sock),
-    TorrentPid ! {peer_ready, self(), Handshake, Addr},
-    {ok, S#{pending := []}}.
+    case inet:peername(Sock) of
+        {ok, Addr} ->
+            TorrentPid ! {peer_ready, self(), Handshake, Addr},
+            {ok, S#{pending := []}};
+        {error, Reason} ->
+            %% the peer went away between its handshake and now
+            notify(S, {peer_failed, self(), {peername, Reason}}),
+            {stop, S}
+    end.
 
 messages_data(#{buf_size := Size} = S) when Size < 4 ->
     {noreply, S};

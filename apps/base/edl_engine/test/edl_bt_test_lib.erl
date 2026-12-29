@@ -1,7 +1,7 @@
 %% Shared helpers for engine tests.
 -module(edl_bt_test_lib).
 -include_lib("kernel/include/file.hrl").
--export([mk_tmp_dir/0, rm_rf/1, make_torrent/2, start_engine/0, clear_dht_env/0]).
+-export([mk_tmp_dir/0, rm_rf/1, make_torrent/2, make_torrent/3, start_engine/0, clear_dht_env/0]).
 
 %% Start the engine the way tests need it: with the DHT node disabled so
 %% nothing bootstraps into the public network (the DHT test starts its own
@@ -49,12 +49,17 @@ rm_rf(Path) ->
 
 %% Build a valid single-file .torrent for the given payload.
 make_torrent(PieceLength, Data) ->
+    make_torrent(PieceLength, Data, #{}).
+
+%% Extra keys go into the info dictionary (e.g. <<"private">> => 1).
+make_torrent(PieceLength, Data, Extra) ->
     Count = edl_bt_piece:count(byte_size(Data), PieceLength),
     Hashes = << <<(crypto:hash(sha,
             binary:part(Data, I * PieceLength,
                         edl_bt_piece:size_at(PieceLength, byte_size(Data), I))))/binary>>
             || I <- lists:seq(0, Count - 1) >>,
-    Info = #{<<"name">> => <<"test.bin">>, <<"piece length">> => PieceLength,
-             <<"pieces">> => Hashes, <<"length">> => byte_size(Data)},
+    Info = maps:merge(#{<<"name">> => <<"test.bin">>, <<"piece length">> => PieceLength,
+                        <<"pieces">> => Hashes, <<"length">> => byte_size(Data)},
+                      Extra),
     edl_bt_bencode:encode_bin(#{<<"announce">> => <<"http://127.0.0.1:1/announce">>,
                              <<"info">> => Info}).

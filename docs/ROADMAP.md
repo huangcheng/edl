@@ -526,8 +526,10 @@ a BEP-42-compliant ID).
       download completes; cache reused after remove + re-add
       (`edl_engine_tests:magnet_test_`, API `review_followups/1`).
       [ ] Hash-mismatch rejection test (peers that serve wrong metadata).
-- [ ] PEX added/dropped exchange; private torrent sends no PEX and makes
-      no DHT queries.
+- [x] PEX added/dropped exchange (`edl_bt_ext` codecs, torrent-side
+      exchange at most once a minute, seed flag, 50-entry cap); a private
+      torrent sends no PEX, makes no DHT queries and advertises no DHT bit
+      (`edl_engine_tests:pex_test_`, `private_torrent_test_`).
 - [x] Magnet add via API (`{"magnet": ...}` or `"url": "magnet:..."`),
       `metadata` state with metadata progress fields. [ ] SSE transition
       assertions for metadata → checking → downloading.

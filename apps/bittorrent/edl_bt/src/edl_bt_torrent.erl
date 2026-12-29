@@ -28,6 +28,9 @@
 -define(MAX_SERVE_INFLIGHT, 64).
 -define(PEER_TRIED_TTL, 300000).
 -define(DHT_INTERVAL, 15 * 60 * 1000).   %% BEP-5: announce about every 15 minutes
+-define(UT_PEX, 2).                       %% our extension id for ut_pex (BEP-11)
+-define(PEX_INTERVAL, 60000).            %% BEP-11: at most one PEX message per minute
+-define(MAX_PEX, 50).                    %% BEP-11: at most 50 added or dropped per message
 -define(BLOCK_SIZE, 16384).
 -define(HASH_CHUNK, 1048576).   %% bytes read per step when hash-checking a piece
 -define(CHOKE_INTERVAL, 10000).
@@ -59,6 +62,10 @@
     %% announce option and a non-private torrent (BEP-27)
     dht = false :: boolean(),
     dht_timer :: reference() | undefined,
+    %% BEP-11 peer exchange with peers that advertised ut_pex; never for a
+    %% private torrent or before its private flag is known (BEP-27)
+    pex = false :: boolean(),
+    pex_last = undefined :: integer() | undefined,
     storage :: map(),
     hashes :: #{non_neg_integer() => binary()},
     piece_count :: non_neg_integer(),
@@ -192,12 +199,13 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
         piece_count = PieceCount,
         left = Total
     },
-    %% BEP-27: a private torrent never touches the DHT, not even a magnet
-    %% that turned out private once its metadata arrived
-    State1 = case maps:get(private, MI, false) of
-                 true -> dht_off(State0);
-                 false -> State0
-             end,
+    %% BEP-27: a private torrent never touches the DHT or PEX, not even a
+    %% magnet that turned out private once its metadata arrived
+    Private = maps:get(private, MI, false),
+    State1 = (case Private of
+                  true -> dht_off(State0);
+                  false -> State0
+              end)#state{pex = not Private},
     case edl_bt_storage:new(MI, State1#state.dir) of
         {ok, Storage} ->
             %% Creating thousands of files and hashing existing data is disk
@@ -771,7 +779,7 @@ handle_info(sweep, S) ->
     S1 = S#state{active = Active2},
     %% Released blocks may now be picked up by other peers.
     S2 = maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end, S1, S1#state.peers),
-    S3 = publish_status(dht_serving(S2)),
+    S3 = publish_status(maybe_pex(dht_serving(S2), Now)),
     {noreply, S3#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)}};
 handle_info(_Other, S) ->
     {noreply, S}.
@@ -876,14 +884,19 @@ maybe_send_dht_port(Pid, Handshake, #state{dht = true}) ->
 maybe_send_dht_port(_Pid, _Handshake, _S) ->
     ok.
 
-%% Our extension handshake (BEP-10): we speak ut_metadata (id 1) and tell
-%% the peer how large our metadata is when we have one.
-our_extended_handshake(S) ->
+%% Our extension handshake (BEP-10): we speak ut_metadata (id 1) and, for a
+%% torrent allowed to exchange peers, ut_pex (id 2); we tell the peer how
+%% large our metadata is when we have one.
+our_extended_handshake(#state{pex = Pex} = S) ->
     Size = case S#state.metainfo of
                #{info_raw := Raw} -> byte_size(Raw);
                _ -> 0
            end,
-    edl_bt_ext:encode_handshake(#{m => #{<<"ut_metadata">> => ?UT_METADATA},
+    M = case Pex of
+            true -> #{<<"ut_metadata">> => ?UT_METADATA, <<"ut_pex">> => ?UT_PEX};
+            false -> #{<<"ut_metadata">> => ?UT_METADATA}
+        end,
+    edl_bt_ext:encode_handshake(#{m => M,
                                   metadata_size => Size,
                                   reqq => ?MAX_OUTSTANDING,
                                   v => <<"edl 0.1.0">>}).
@@ -1128,6 +1141,83 @@ dht_serving(S) ->
     S.
 
 %%-----------------------------------------------------------------------------
+%% PEX (BEP-11)
+%%-----------------------------------------------------------------------------
+
+%% At most one message per minute to every peer that advertised ut_pex:
+%% the peers connected since we last wrote to it, and those we named that
+%% have gone since. A peer is only ever named once connected and dropped
+%% once disconnected; the two lists never overlap.
+maybe_pex(#state{pex = true, peers = Peers} = S, Now) ->
+    %% monotonic time may be negative on a fresh VM: "never sent" is undefined
+    Due = S#state.pex_last =:= undefined orelse Now - S#state.pex_last >= ?PEX_INTERVAL,
+    case Due of
+        true ->
+            Peers2 = maps:map(fun(Pid, Peer) -> send_pex(Pid, Peer, Peers, S) end, Peers),
+            S#state{peers = Peers2, pex_last = Now};
+        false ->
+            S
+    end;
+maybe_pex(S, _Now) ->
+    S.
+
+send_pex(Pid, #{ext := M} = Peer, Peers, #state{piece_count = Count}) when is_map_key(<<"ut_pex">>, M) ->
+    Told = maps:get(pex_told, Peer, #{}),
+    Others = [{maps:get(addr, P), maps:get(bitfield, P, undefined)}
+              || {Other, P} <- maps:to_list(Peers), Other =/= Pid, is_map_key(addr, P)],
+    Live = [Addr || {Addr, _} <- Others],
+    Added = [{Addr, Bits} || {Addr, Bits} <- Others, not maps:is_key(Addr, Told)],
+    Dropped = [Addr || Addr <- maps:keys(Told), not lists:member(Addr, Live)],
+    case Added =:= [] andalso Dropped =:= [] of
+        true ->
+            Peer;
+        false ->
+            AddedPeers = lists:sublist(Added, ?MAX_PEX),
+            DroppedPeers = lists:sublist(Dropped, ?MAX_PEX),
+            Msg = edl_bt_ext:encode_pex(#{added => compact_peers([A || {A, _} <- AddedPeers]),
+                                          flags => << <<(pex_flags(Bits, Count)):8>> || {_, Bits} <- AddedPeers >>,
+                                          dropped => compact_peers(DroppedPeers)}),
+            %% the peer addresses ut_pex by the id it advertised in its handshake
+            edl_bt_peer:send(Pid, {extended, maps:get(<<"ut_pex">>, M), Msg}),
+            Told2 = maps:without(DroppedPeers, Told),
+            Peer#{pex_told => maps:merge(Told2, maps:from_list([{A, true} || {A, _} <- AddedPeers]))}
+    end;
+send_pex(_Pid, Peer, _Peers, _S) ->
+    Peer.
+
+%% 0x02: a peer holding every piece is a seed; the other bits describe
+%% features we do not track.
+pex_flags(undefined, _Count) ->
+    0;
+pex_flags(Bits, Count) ->
+    case lists:all(fun(I) -> edl_bt_piece:get(Bits, I) end, lists:seq(0, Count - 1)) of
+        true -> 16#02;
+        false -> 0
+    end.
+
+compact_peers(Peers) ->
+    << <<A:8, B:8, C:8, D:8, Port:16>> || {{A, B, C, D}, Port} <- Peers >>.
+
+%% Peers a peer named for us: connected like tracker peers (the usual
+%% caps and the tried set apply); only from a peer that advertised ut_pex
+%% and only while this torrent may exchange peers.
+handle_pex(Pid, Payload, #state{pex = true, peers = Peers} = S) ->
+    case maps:find(Pid, Peers) of
+        {ok, #{ext := M}} when is_map_key(<<"ut_pex">>, M) ->
+            case edl_bt_ext:decode_pex(Payload) of
+                {ok, #{added := Added}} ->
+                    Named = [{{A, B, C, D}, Port} || <<A:8, B:8, C:8, D:8, Port:16>> <= Added, Port > 0],
+                    maybe_connect(lists:sublist(lists:usort(Named), ?MAX_PEX), S);
+                {error, _} ->
+                    S
+            end;
+        _ ->
+            S
+    end;
+handle_pex(_Pid, _Payload, S) ->
+    S.
+
+%%-----------------------------------------------------------------------------
 %% Peer management
 %%-----------------------------------------------------------------------------
 
@@ -1328,6 +1418,8 @@ do_peer_msg(Pid, {extended, ExtId, Payload}, #state{peers = Peers} = S) ->
     case maps:find(Pid, Peers) of
         {ok, Peer} when is_map(Peer), ExtId =:= ?UT_METADATA ->
             handle_metadata_msg(Pid, Payload, S);
+        {ok, Peer} when is_map(Peer), ExtId =:= ?UT_PEX ->
+            handle_pex(Pid, Payload, S);
         _ ->
             S
     end;

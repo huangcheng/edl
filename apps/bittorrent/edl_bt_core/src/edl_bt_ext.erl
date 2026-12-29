@@ -91,11 +91,15 @@ decode_metadata(Bin) ->
             {error, {bad_ext, metadata, Bin}}
     end.
 
-%% BEP-11 PEX: one flag byte per 6-byte compact peer in `added`.
-encode_pex(#{added := Added} = Pex) ->
+%% BEP-11 PEX: one flag byte per 6-byte compact peer in `added` (flags
+%% default to 0: 0x01 prefers encryption, 0x02 is a seed, 0x04 uTP,
+%% 0x08 ut_holepunch, 0x10 reached by an outgoing connection).
+encode_pex(#{added := Added} = Pex) when byte_size(Added) rem 6 =:= 0 ->
+    Flags = maps:get(flags, Pex, binary:copy(<<0>>, byte_size(Added) div 6)),
+    byte_size(Flags) =:= byte_size(Added) div 6 orelse erlang:error({bad_flags, Flags}),
     Dict = #{<<"added">> => Added,
              <<"dropped">> => maps:get(dropped, Pex, <<>>),
-             <<"added.f">> => binary:copy(<<0>>, byte_size(Added) div 6)},
+             <<"added.f">> => Flags},
     edl_bt_bencode:encode_bin(Dict).
 
 -spec decode_pex(binary()) -> {ok, map()} | error().
