@@ -63,7 +63,13 @@ index_build_and_lookup_test() ->
         ok = edl_ed2k_share:rebuild(Share),
         ?assert(edl_ed2k_test_server:wait_for(
                   fun() -> maps:get(files, edl_ed2k_share:status(Share)) =:= 3 end, 3000)),
-        {ok, B} = edl_ed2k_share:lookup(Share, edl_md4:hash(Beta))
+        {ok, B} = edl_ed2k_share:lookup(Share, edl_md4:hash(Beta)),
+        %% deleting a shared file removes it on the next rebuild
+        ok = file:delete(filename:join(Shared, <<"beta.bin">>)),
+        ok = edl_ed2k_share:rebuild(Share),
+        ?assert(edl_ed2k_test_server:wait_for(
+                  fun() -> maps:get(files, edl_ed2k_share:status(Share)) =:= 2 end, 3000)),
+        ?assertEqual(error, edl_ed2k_share:lookup(Share, edl_md4:hash(Beta)))
     after
         edl_ed2k_share:stop(Share),
         edl_ed2k_test_server:rm_rf(Down),

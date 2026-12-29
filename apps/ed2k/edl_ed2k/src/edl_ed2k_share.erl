@@ -118,7 +118,7 @@ start_build(S = #state{dirs = Dirs}) ->
                                       Index = build_index(Dirs),
                                       Self ! {edl_ed2k_share_built, self(), Index}
                               end),
-    S#state{builder = Pid, builder_ref = Ref, ready = false}.
+    S#state{builder = Pid, builder_ref = Ref, ready = false, pending_added = #{}}.
 
 handle_call({lookup, Hash}, _From, S) when is_binary(Hash) ->
     case maps:find(Hash, S#state.index) of
@@ -177,7 +177,9 @@ handle_info({edl_ed2k_share_built, Builder, Index}, S = #state{builder = Builder
     %% entries added through add_file/2 while the builder ran are newer and
     %% stay; everything else in the fresh index replaces the old one so
     %% deleted or renamed files disappear on a rebuild
-    Kept = maps:with(maps:keys(S#state.pending_added), S#state.index),
+    Room = max(0, ?MAX_FILES - map_size(Index)),
+    KeptKeys = lists:sublist(maps:keys(S#state.pending_added), Room),
+    Kept = maps:with(KeptKeys, S#state.index),
     {noreply, S#state{index = maps:merge(Index, Kept), ready = true,
                       builder = undefined, builder_ref = undefined,
                       pending_added = #{}}};
@@ -188,7 +190,8 @@ handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
         Ref =:= S#state.builder_ref ->
             %% the builder died before delivering an index: keep going empty
             logger:warning("edl: ed2k share index build failed (~0p)", [Reason]),
-            {noreply, S#state{builder = undefined, builder_ref = undefined, ready = true}};
+            {noreply, S#state{builder = undefined, builder_ref = undefined, ready = true,
+                              pending_added = #{}}};
         true ->
             case maps:is_key(Pid, S#state.monitors) of
                 true ->

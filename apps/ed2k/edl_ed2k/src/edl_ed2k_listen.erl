@@ -55,7 +55,7 @@ stop(Server) ->
     try gen_server:stop(Server, normal, 5000) of
         _ -> ok
     catch
-        exit:_ -> exit(Server, kill), ok;
+        exit:_ when is_pid(Server) -> exit(Server, kill), ok;
         _:_ -> ok
     end.
 

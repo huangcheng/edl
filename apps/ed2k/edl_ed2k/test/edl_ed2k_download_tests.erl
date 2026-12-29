@@ -681,6 +681,25 @@ share_wiring_check() ->
         edl_ed2k_test_server:rm_rf(StateDir)
     end.
 
+bad_options_test() ->
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    StateDir = edl_ed2k_test_server:mk_tmp_dir(),
+    Base = #{dir => Dir, state_dir => StateDir, name => <<"x.bin">>, size => 10, hash => <<0:128>>},
+    try
+        %% unlinked starts so a rejected init cannot take the test down
+        ?assertEqual({error, bad_id},
+                     gen_server:start(edl_ed2k_download, Base#{id => <<>>}, [])),
+        ?assertEqual({error, bad_id},
+                     gen_server:start(edl_ed2k_download, Base#{id => <<"../x">>}, [])),
+        ?assertEqual({error, bad_id},
+                     gen_server:start(edl_ed2k_download, Base#{id => 12}, [])),
+        ?assertEqual({error, bad_aich},
+                     gen_server:start(edl_ed2k_download, Base#{aich => <<"short">>}, []))
+    after
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(StateDir)
+    end.
+
 %% --- helpers -----------------------------------------------------------------
 
 has_msg(Pred, Msgs) ->

@@ -77,7 +77,8 @@
     upload_entry = undefined :: map() | undefined,
     serve_queue = [] :: list(),
     serve_timer = undefined :: reference() | undefined,
-    idle_ref = undefined :: reference() | undefined,
+    idle_ref = undefined :: {reference(), reference()} | undefined,
+    share_ref = undefined :: reference() | undefined,
     idle_timeout_ms = 300000 :: pos_integer(),
     send_timeout_ms = 10000 :: pos_integer(),
     limiter = undefined :: term()
@@ -148,10 +149,16 @@ init(Opts) ->
 init_upload(Opts) ->
     AwaitTimeout = maps:get(handshake_timeout_ms, Opts, ?HANDSHAKE_TIMEOUT_MS),
     erlang:send_after(AwaitTimeout, self(), await_socket_timeout),
+    Share = maps:get(share, Opts),
+    ShareRef = case is_pid(Share) of
+                   true -> erlang:monitor(process, Share);
+                   false -> undefined
+               end,
     {ok, #state{mode = upload,
                 sock = undefined,
                 phase = await_socket,
-                share = maps:get(share, Opts),
+                share = Share,
+                share_ref = ShareRef,
                 my_hash = maps:get(my_hash, Opts, <<0:128>>),
                 my_id = maps:get(my_id, Opts, 0),
                 my_port = maps:get(my_port, Opts, 0),
@@ -328,6 +335,10 @@ handle_info({idle_timeout, Ref}, S = #state{idle_ref = {_, Ref}}) when Ref =/= u
     end;
 handle_info({idle_timeout, _}, S) ->
     {noreply, S};
+handle_info({'DOWN', Ref, process, _Pid, _Reason}, S = #state{share_ref = Ref})
+  when Ref =/= undefined ->
+    %% the share is gone: a queued or serving peer can never progress
+    {stop, normal, S};
 handle_info({tcp_closed, Sock}, S = #state{sock = Sock}) ->
     notify(S, {error, tcp_closed}),
     {stop, normal, S#state{sock = undefined}};

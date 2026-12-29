@@ -233,6 +233,48 @@ peer_close_promotes_queued_test() ->
         edl_ed2k_test_server:rm_rf(Dir)
     end.
 
+idle_timeout_test() ->
+    %% a silent connection is closed after the idle deadline; a queued client
+    %% is exempt and is promoted later
+    Fix = small_file(),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    ok = file:write_file(filename:join(Dir, <<"small.bin">>), maps:get(data, Fix)),
+    {Share, Listen, Port, _} = start_shop(Dir, Fix, #{upload_slots => 1, idle_timeout_ms => 120}),
+    Hash = maps:get(root, Fix),
+    {ok, Holder} = edl_ed2k_test_client:connect(Port),
+    {ok, Silent} = edl_ed2k_test_client:connect(Port),
+    {ok, Queued} = edl_ed2k_test_client:connect(Port),
+    try
+        lists:foreach(
+          fun(Sock) ->
+              {ok, _} = edl_ed2k_test_client:hello(Sock, binary:copy(<<16#77>>, 16)),
+              ok = edl_ed2k_test_client:send(Sock, {request_filename, Hash}),
+              {ok, _} = edl_ed2k_test_client:recv_match(
+                          Sock, fun({req_filename_answer, _, _}) -> true; (_) -> false end, 2000)
+          end, [Holder, Silent, Queued]),
+        %% Holder takes the only slot; Queued waits in the queue
+        ok = edl_ed2k_test_client:send(Holder, {start_upload_req, Hash}),
+        {ok, accept_upload_req} =
+            edl_ed2k_test_client:recv_match(Holder, fun(accept_upload_req) -> true; (_) -> false end, 2000),
+        ok = edl_ed2k_test_client:send(Queued, {start_upload_req, Hash}),
+        {ok, {queue_ranking, 1}} =
+            edl_ed2k_test_client:recv_match(Queued, fun({queue_ranking, _}) -> true; (_) -> false end, 2000),
+        %% Silent said hello and nothing else: closed once the deadline passes
+        ?assertEqual(closed, edl_ed2k_test_client:recv(Silent, 1000)),
+        %% Queued stays past several deadlines and is still promoted
+        timer:sleep(300),
+        ok = edl_ed2k_test_client:send(Holder, cancel_transfer),
+        ?assertEqual({ok, accept_upload_req},
+                     edl_ed2k_test_client:recv_match(Queued, fun(accept_upload_req) -> true; (_) -> false end, 3000))
+    after
+        edl_ed2k_test_client:close(Holder),
+        edl_ed2k_test_client:close(Silent),
+        edl_ed2k_test_client:close(Queued),
+        edl_ed2k_listen:stop(Listen),
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
 queue_fifo_upload_test() ->
     Fix = small_file(),
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
