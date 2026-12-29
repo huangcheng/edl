@@ -17,7 +17,11 @@ new_bucket_starts_full_test() ->
     ?assertMatch({1000, 4000, 4000, undefined}, edl_rate_limit:new(1000, 4000)),
     ?assertEqual(unlimited, edl_rate_limit:new(0, 4000)),
     %% a request larger than 4 * rate but within the raised capacity is grantable
-    {true, _} = edl_rate_limit:allow(edl_rate_limit:new(100, 4000), 4000, 0).
+    {true, _} = edl_rate_limit:allow(edl_rate_limit:new(100, 4000), 4000, 0),
+    %% a smaller minimum leaves the default four-second capacity alone, and
+    %% the raised capacity is still a ceiling
+    ?assertMatch({1000, 4000, 4000, undefined}, edl_rate_limit:new(1000, 500)),
+    {false, _} = edl_rate_limit:allow(edl_rate_limit:new(100, 4000), 4001, 0).
 
 first_allow_ignores_the_clock_sign_test() ->
     %% erlang:monotonic_time(millisecond) is negative on some platforms and

@@ -57,8 +57,8 @@ index_build_and_lookup_test() ->
         %% root hash), then genuinely new content adds one
         ok = file:write_file(filename:join(Shared, <<"alpha-copy.bin">>), Alpha),
         ok = edl_ed2k_share:rebuild(Share),
-        ?assert(edl_ed2k_test_server:wait_for(
-                  fun() -> maps:get(files, edl_ed2k_share:status(Share)) =:= 2 end, 3000)),
+        ?assert(wait_ready(Share)),
+        ?assertEqual(2, maps:get(files, edl_ed2k_share:status(Share))),
         ok = file:write_file(filename:join(Shared, <<"beta.bin">>), Beta),
         ok = edl_ed2k_share:rebuild(Share),
         ?assert(edl_ed2k_test_server:wait_for(
@@ -174,6 +174,32 @@ dead_peer_releases_slot_test() ->
         stop_relay(P1), stop_relay(P2),
         edl_ed2k_share:stop(Share),
         edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
+symlink_not_shared_test() ->
+    %% a symlink in a shared directory must not expose (or serve) a file
+    %% outside it, and add_file refuses a symlink path too
+    Outside = edl_ed2k_test_server:mk_tmp_dir(),
+    Shared = edl_ed2k_test_server:mk_tmp_dir(),
+    Secret = <<"secret outside the share">>,
+    Target = filename:join(Outside, <<"secret.bin">>),
+    ok = file:write_file(Target, Secret),
+    Link = filename:join(Shared, <<"link.bin">>),
+    ok = file:make_symlink(Target, Link),
+    {ok, Share} = edl_ed2k_share:start_link(#{name => undefined, shared_dir => Shared}),
+    try
+        ?assert(wait_ready(Share)),
+        ?assertEqual(0, maps:get(files, edl_ed2k_share:status(Share))),
+        ?assertEqual(error, edl_ed2k_share:lookup(Share, edl_md4:hash(Secret))),
+        ?assertEqual({error, bad_path},
+                     edl_ed2k_share:add_file(Share, #{path => Link, name => <<"link.bin">>,
+                                                      size => byte_size(Secret),
+                                                      hash => edl_md4:hash(Secret),
+                                                      hashset => []}))
+    after
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Shared),
+        edl_ed2k_test_server:rm_rf(Outside)
     end.
 
 bad_slots_option_test() ->

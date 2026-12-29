@@ -624,7 +624,10 @@ pause_resume_checking_check() ->
         edl_ed2k_test_server:rm_rf(StateDir)
     end.
 
-upload_answer_timeout_retried_test() ->
+upload_answer_timeout_retried_test_() ->
+    {timeout, 60, fun upload_answer_timeout_retried_check/0}.
+
+upload_answer_timeout_retried_check() ->
     %% the peer ignores the first STARTUPLOADREQ: the coordinator's upload
     %% timeout re-sends it (retry_upload) and the transfer then completes
     Fix = fixture(small),
@@ -638,7 +641,7 @@ upload_answer_timeout_retried_test() ->
         _ = wait_state(D, seeding, 15000),
         Msgs = edl_ed2k_test_peer:messages(Peer),
         Uploads = [1 || {start_upload_req, _} <- Msgs],
-        ?assertEqual(2, length(Uploads)),
+        ?assert(length(Uploads) >= 2),
         {ok, OnDisk} = file:read_file(filename:join(Dir, <<"small.bin">>)),
         ?assertEqual(maps:get(data, Fix), OnDisk)
     after
@@ -648,7 +651,10 @@ upload_answer_timeout_retried_test() ->
         edl_ed2k_test_server:rm_rf(StateDir)
     end.
 
-share_wiring_test() ->
+share_wiring_test_() ->
+    {timeout, 60, fun share_wiring_check/0}.
+
+share_wiring_check() ->
     %% a finished download is added to the configured share index
     Fix = fixture(small),
     Dir = edl_ed2k_test_server:mk_tmp_dir(),

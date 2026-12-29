@@ -24,7 +24,7 @@ new(_) -> unlimited.
 %% Like new/1 but with a capacity of at least MinCapacity bytes, so a single
 %% request larger than four seconds of rate can still be granted eventually
 %% (e.g. a 3-block eD2k upload range at a slow rate).
--spec new(integer(), pos_integer()) -> state().
+-spec new(non_neg_integer(), pos_integer()) -> state().
 new(Rate, MinCapacity) when is_integer(Rate), Rate > 0, is_integer(MinCapacity), MinCapacity > 0 ->
     Capacity = erlang:max(Rate * 4, MinCapacity),
     {Rate, Capacity, Capacity, undefined};

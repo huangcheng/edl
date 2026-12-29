@@ -52,8 +52,12 @@ status(Server) ->
 
 -spec stop(gen_server:server_ref()) -> ok.
 stop(Server) ->
-    _ = try gen_server:stop(Server, normal, 5000) catch _:_ -> ok end,
-    ok.
+    try gen_server:stop(Server, normal, 5000) of
+        _ -> ok
+    catch
+        exit:_ -> exit(Server, kill), ok;
+        _:_ -> ok
+    end.
 
 %% --- gen_server --------------------------------------------------------------
 
@@ -139,7 +143,9 @@ terminate(_Reason, S) ->
         undefined -> ok;
         Acc -> exit(Acc, kill)
     end,
-    lists:foreach(fun(Peer) -> edl_ed2k_peer:stop(Peer) end, maps:values(S#state.peers)),
+    %% peers stop themselves asynchronously (each releases its share slot);
+    %% waiting for them one by one could hold shutdown for a long time
+    lists:foreach(fun(Peer) -> gen_server:cast(Peer, stop) end, maps:values(S#state.peers)),
     ok.
 
 code_change(_OldVsn, S, _Extra) ->

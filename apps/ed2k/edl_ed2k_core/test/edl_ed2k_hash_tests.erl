@@ -112,6 +112,9 @@ assemble_matches() ->
     ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:assemble(9728000, [H, edl_md4:hash(<<>>)])),
     ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:assemble(9728001, [H])),
     ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:assemble(9728001, [H, <<"short">>])),
+    %% answer_hashset/2 applies the same validation
+    ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:answer_hashset(9728000, [])),
+    ?assertError({bad_data_part_hashes, _}, edl_ed2k_hash:answer_hashset(10, [H, H])),
     ok.
 
 %% docs/ED2K.md 3.2: hashset acceptance against the link's size and root.

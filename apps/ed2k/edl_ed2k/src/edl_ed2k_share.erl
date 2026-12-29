@@ -35,6 +35,9 @@
     ready :: boolean(),
     builder :: pid() | undefined,
     builder_ref :: reference() | undefined,
+    %% hashes added through add_file/2 while a builder was running: they are
+    %% newer than the scan and survive the merge
+    pending_added = #{} :: #{binary() => true},
     slots = #{} :: #{pid() => binary()},
     queue = [] :: [{pid(), binary()}],
     queue_len = 0 :: non_neg_integer(),
@@ -130,7 +133,12 @@ handle_call({add_file, Entry}, _From, S) ->
             case map_size(S#state.index) < ?MAX_FILES orelse maps:is_key(Hash, S#state.index) of
                 true ->
                     Entry1 = maps:with([path, name, size, hash, hashset], Entry),
-                    {reply, ok, S#state{index = (S#state.index)#{Hash => Entry1}}};
+                    Pending = case S#state.builder of
+                                  undefined -> S#state.pending_added;
+                                  _ -> (S#state.pending_added)#{Hash => true}
+                              end,
+                    {reply, ok, S#state{index = (S#state.index)#{Hash => Entry1},
+                                        pending_added = Pending}};
                 false ->
                     {reply, {error, too_many}, S}
             end;
@@ -157,7 +165,7 @@ handle_call(status, _From, S) ->
               files => map_size(S#state.index),
               slots => map_size(S#state.slots),
               slots_max => S#state.upload_slots,
-              queued => length(S#state.queue)}, S};
+              queued => S#state.queue_len}, S};
 handle_call(_Req, _From, S) ->
     {reply, {error, unknown_call}, S}.
 
@@ -167,9 +175,12 @@ handle_cast(_Msg, S) ->
 handle_info({edl_ed2k_share_built, Builder, Index}, S = #state{builder = Builder}) ->
     demonitor_builder(S),
     %% entries added through add_file/2 while the builder ran are newer and
-    %% stay: the builder's copy wins only where nothing was added yet
-    {noreply, S#state{index = maps:merge(Index, S#state.index), ready = true,
-                      builder = undefined, builder_ref = undefined}};
+    %% stay; everything else in the fresh index replaces the old one so
+    %% deleted or renamed files disappear on a rebuild
+    Kept = maps:with(maps:keys(S#state.pending_added), S#state.index),
+    {noreply, S#state{index = maps:merge(Index, Kept), ready = true,
+                      builder = undefined, builder_ref = undefined,
+                      pending_added = #{}}};
 handle_info({edl_ed2k_share_built, _Other, _Index}, S) ->
     {noreply, S};
 handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
@@ -179,11 +190,10 @@ handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
             logger:warning("edl: ed2k share index build failed (~0p)", [Reason]),
             {noreply, S#state{builder = undefined, builder_ref = undefined, ready = true}};
         true ->
-            case [P || {P, R} <- maps:to_list(S#state.monitors), R =:= Ref] of
-                [Peer] ->
-                    _ = Pid,
-                    {noreply, release_peer(Peer, S)};
-                _ ->
+            case maps:is_key(Pid, S#state.monitors) of
+                true ->
+                    {noreply, release_peer(Pid, S)};
+                false ->
                     {noreply, S}
             end
     end;
@@ -306,33 +316,34 @@ validate_entry(Entry) when is_map(Entry) ->
     Size = maps:get(size, Entry, undefined),
     Hash = maps:get(hash, Entry, undefined),
     Hashset = maps:get(hashset, Entry, undefined),
+    LinkInfo = link_info(Path),
     Checks = [
-        {is_binary(Path) andalso regular_nolink(Path), bad_path},
+        {LinkInfo =/= false, bad_path},
         {is_binary(Name) andalso edl_path:safe_name(Name) =:= {ok, Name}, bad_name},
         {is_integer(Size) andalso Size > 0, bad_size},
         {is_binary(Hash) andalso byte_size(Hash) =:= 16, bad_hash},
         {is_list(Hashset)
-         andalso lists:all(fun(H) -> is_binary(H) andalso byte_size(H) =:= 16 end, Hashset), bad_hashset}
+         andalso lists:all(fun(H) -> is_binary(H) andalso byte_size(H) =:= 16 end, Hashset), bad_hashset},
+        {LinkInfo =:= false orelse LinkInfo =:= {ok, Size}, size_mismatch}
     ],
     case [R || {false, R} <- Checks] of
         [Reason | _] ->
             {error, Reason};
         [] ->
-            case file:read_link_info(Path) of
-                {ok, #file_info{size = Size, type = regular}} -> ok;
-                _ -> {error, size_mismatch}
-            end
+            ok
     end;
 validate_entry(_) ->
     {error, bad_entry}.
 
 %% a symlink is never a servable shared file (it could point outside the
-%% shared directories)
-regular_nolink(Path) ->
+%% shared directories); returns {ok, Size} for a regular file or false
+link_info(Path) when is_binary(Path) ->
     case file:read_link_info(Path) of
-        {ok, #file_info{type = regular}} -> true;
+        {ok, #file_info{type = regular, size = Size}} -> {ok, Size};
         _ -> false
-    end.
+    end;
+link_info(_) ->
+    false.
 
 %% Hash every regular file in Dirs (top-level entries, .part files skipped)
 %% by streaming it in part-sized chunks.

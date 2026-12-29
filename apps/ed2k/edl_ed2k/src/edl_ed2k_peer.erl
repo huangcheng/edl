@@ -317,8 +317,15 @@ handle_info({tcp, Sock, Data}, S = #state{sock = Sock}) ->
         {stop, normal, S1} ->
             {stop, normal, S1}
     end;
-handle_info({idle_timeout, Ref}, S = #state{idle_ref = Ref}) when Ref =/= undefined ->
-    {stop, normal, S};
+handle_info({idle_timeout, Ref}, S = #state{idle_ref = {_, Ref}}) when Ref =/= undefined ->
+    %% a queued client waits for its slot, and a rate-limited upload has work
+    %% pending: neither counts as idle
+    Busy = S#state.phase =:= queued orelse S#state.serve_queue =/= []
+        orelse S#state.serve_timer =/= undefined,
+    case Busy of
+        true -> {noreply, arm_idle_timer(S)};
+        false -> {stop, normal, S}
+    end;
 handle_info({idle_timeout, _}, S) ->
     {noreply, S};
 handle_info({tcp_closed, Sock}, S = #state{sock = Sock}) ->
@@ -574,12 +581,17 @@ handshake_done(S = #state{hash = Hash}) ->
         Stop -> Stop
     end.
 
-%% Upload-mode idle deadline: re-armed on every received message, so a
-%% connection that stops talking is closed and its slot released.
-arm_idle_timer(S = #state{mode = upload, idle_timeout_ms = Ms}) ->
+%% Upload-mode idle deadline: re-armed on every received message (and while
+%% queued or serving), so a connection that stops talking is closed and its
+%% slot released. The previous timer is cancelled instead of piling up.
+arm_idle_timer(S = #state{mode = upload, idle_timeout_ms = Ms, idle_ref = Old}) ->
+    case Old of
+        undefined -> ok;
+        {OldTimer, _} -> _ = erlang:cancel_timer(OldTimer), ok
+    end,
     Ref = make_ref(),
-    erlang:send_after(Ms, self(), {idle_timeout, Ref}),
-    S#state{idle_ref = Ref};
+    TimerRef = erlang:send_after(Ms, self(), {idle_timeout, Ref}),
+    S#state{idle_ref = {TimerRef, Ref}};
 arm_idle_timer(S) ->
     S.
 
@@ -756,7 +768,7 @@ serve_next(S = #state{serve_queue = [{Start, End, Large} | Rest], upload_entry =
                 {error, _R, S2} ->
                     %% the file changed under us: drop the descriptor and
                     %% skip this range (the next one reopens)
-                    close_fd(S#state.fd),
+                    close_fd(S2#state.fd),
                     serve_next(S2#state{fd = undefined})
             end;
         {false, Limiter} ->

@@ -143,7 +143,8 @@ init(Opts) ->
              {Aich =:= undefined orelse (is_binary(Aich) andalso byte_size(Aich) =:= 20), bad_aich},
              %% the id becomes the resume record's file name: it must be a
              %% single safe path component (with its suffix and temp suffix)
-             {is_binary(Id)
+             {is_binary(Id) andalso byte_size(Id) > 0
+              andalso edl_path:valid_component(Id)
               andalso edl_path:valid_component(<<Id/binary, ".json.tmp">>), bad_id}],
     case [R || {false, R} <- Cases] of
         [Reason | _] ->
@@ -767,8 +768,14 @@ maybe_add_to_share(S = #state{share = Share, hashset = Hashset})
               size => S#state.size,
               hash => S#state.hash,
               hashset => edl_ed2k_hash:answer_hashset(S#state.size, tuple_to_list(Hashset))},
-    _ = try edl_ed2k_share:add_file(Share, Entry) catch _:_ -> ok end,
-    ok;
+    case try edl_ed2k_share:add_file(Share, Entry) catch _:Reason -> {error, Reason} end of
+        ok ->
+            ok;
+        {error, AddReason} ->
+            logger:warning("edl: cannot add finished ed2k download ~s to the share index: ~0p",
+                           [S#state.id, AddReason]),
+            ok
+    end;
 maybe_add_to_share(_S) ->
     ok.
 

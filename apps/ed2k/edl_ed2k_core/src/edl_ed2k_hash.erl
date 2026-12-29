@@ -73,15 +73,7 @@ data_part_hashes(Data) ->
 %% part) answers with no hashset entries at all.
 -spec assemble(non_neg_integer(), [binary()]) -> #{root := binary(), hashset := [binary()]}.
 assemble(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataParts) ->
-    %% DataParts is the MD4 of every data part, nothing else: a wrong count
-    %% or a malformed entry is a caller bug and fails loudly
-    Valid = try
-                length(DataParts) =:= part_count(Size) andalso
-                    lists:all(fun(H) -> is_binary(H) andalso byte_size(H) =:= 16 end, DataParts)
-            catch
-                _:_ -> false
-            end,
-    Valid orelse error({bad_data_part_hashes, DataParts}),
+    ok = validate_data_parts(Size, DataParts),
     Parts = case Size of
                 0 -> [];
                 _ ->
@@ -105,6 +97,7 @@ assemble(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataParts) -
 %% multiples). Inverse of the list validate_hashset/3 returns.
 -spec answer_hashset(non_neg_integer(), [binary()]) -> [binary()].
 answer_hashset(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataParts) ->
+    ok = validate_data_parts(Size, DataParts),
     case hashset_count(Size) of
         0 ->
             [];
@@ -112,6 +105,20 @@ answer_hashset(Size, DataParts) when is_integer(Size), Size >= 0, is_list(DataPa
             DataParts ++ [edl_md4:hash(<<>>)];
         _ ->
             DataParts
+    end.
+
+%% DataParts is the MD4 of every data part, nothing else: a wrong count or
+%% a malformed entry is a caller bug and fails loudly.
+validate_data_parts(Size, DataParts) ->
+    Valid = try
+                length(DataParts) =:= part_count(Size) andalso
+                    lists:all(fun(H) -> is_binary(H) andalso byte_size(H) =:= 16 end, DataParts)
+            catch
+                _:_ -> false
+            end,
+    case Valid of
+        true -> ok;
+        false -> error({bad_data_part_hashes, DataParts})
     end.
 
 %% Trust rule for a peer's hashset (docs/ED2K.md 3.2): the count must match
