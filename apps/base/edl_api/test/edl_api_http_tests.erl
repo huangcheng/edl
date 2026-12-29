@@ -734,7 +734,7 @@ sse_events(ReqId, Acc, QuietMs) ->
         {http, {ReqId, stream, Data}} ->
             Lines = [L || L <- binary:split(Data, <<"\n">>, [global, trim_all]), L =/= <<>>],
             sse_events(ReqId, Acc ++ [json:decode(D) || <<"data: ", D/binary>> <- Lines], QuietMs);
-        {http, {ReqId, stream_end}} ->
+        {http, {ReqId, stream_end, _Headers}} ->
             Acc
     after QuietMs ->
         Acc

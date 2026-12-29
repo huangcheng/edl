@@ -245,7 +245,7 @@ magnet_download(Dir) ->
     {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
     InfoHash = maps:get(info_hash, MI),
     {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
-                                          #{info_raw => maps:get(info_raw, MI)}),
+                                          #{info_raw => maps:get(info_raw, MI), capture => self()}),
     try
         Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
         ?assertMatch({error, {invalid_magnet, _}},
@@ -261,6 +261,17 @@ magnet_download(Dir) ->
         ok = wait_for_state(Id, seeding, 600),
         ok = edl_engine:unsubscribe(),
         ?assertEqual([<<"metadata">>, <<"checking">>, <<"downloading">>, <<"seeding">>], state_changes(Id)),
+        %% the handshake edl sent while still fetching metadata already
+        %% offered ut_pex: the private flag was unknown and the offer leaks
+        %% nothing, so the peers that supplied the metadata can exchange
+        %% peers once the download is known to be public
+        receive
+            {edl_handshake, Hs} ->
+                {ok, #{m := M}} = edl_bt_ext:decode_handshake(Hs),
+                ?assertEqual(2, maps:get(<<"ut_pex">>, M))
+        after 5000 ->
+            ?assert(false)
+        end,
         Status = edl_engine:status(Id),
         ?assertEqual(edl_hex:encode(InfoHash), maps:get(info_hash, Status)),
         ?assertEqual(2, maps:get(have, Status)),
@@ -321,22 +332,40 @@ pex_download(Dir) ->
             ok = wait_for_state(Id, seeding, 600),
             ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
             {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
-            receive
-                {edl_handshake, Hs} ->
-                    {ok, #{m := M}} = edl_bt_ext:decode_handshake(Hs),
-                    ?assertEqual(2, maps:get(<<"ut_pex">>, M))
-            after 5000 ->
-                ?assert(false)
-            end,
-            %% our PEX round runs with the first sweep (15 s)
-            receive
-                {edl_pex, Payload} ->
-                    {ok, #{added := Added, flags := Flags, dropped := Dropped}} = edl_bt_ext:decode_pex(Payload),
-                    ?assertEqual(compact(edl_bt_test_peer:addr(Named)), Added),
-                    ?assertEqual(<<16#02>>, Flags),
-                    ?assertEqual(<<>>, Dropped)
-            after 20000 ->
-                ?assert(false)
+            %% an inbound peer (we never dialled its listen port; its socket
+            %% address is an ephemeral port) speaks ut_pex but must never be
+            %% named to anyone
+            {ok, Inbound} = gen_tcp:connect({127, 0, 0, 1}, edl_bt_listener:port(),
+                                            [binary, {packet, raw}, {active, false}], 5000),
+            {ok, InboundPort} = inet:port(Inbound),
+            try
+                ok = gen_tcp:send(Inbound, edl_bt_wire:encode_handshake(<<0:40, 16#10:8, 0:8, 0:8>>, InfoHash,
+                                                                        binary:copy(<<$I>>, 20))),
+                {ok, _} = gen_tcp:recv(Inbound, 68, 5000),
+                ok = gen_tcp:send(Inbound, edl_bt_wire:encode({extended, 0,
+                    edl_bt_ext:encode_handshake(#{m => #{<<"ut_pex">> => 9}})})),
+                ok = wait_until(fun() -> maps:get(peers, edl_engine:status(Id)) =:= 3 end, 100),
+                receive
+                    {edl_handshake, Hs} ->
+                        {ok, #{m := M}} = edl_bt_ext:decode_handshake(Hs),
+                        ?assertEqual(2, maps:get(<<"ut_pex">>, M))
+                after 5000 ->
+                    ?assert(false)
+                end,
+                %% our PEX round runs with the first sweep (15 s)
+                receive
+                    {edl_pex, Payload} ->
+                        {ok, #{added := Added, flags := Flags, dropped := Dropped}} = edl_bt_ext:decode_pex(Payload),
+                        ?assertEqual(compact(edl_bt_test_peer:addr(Named)), Added),
+                        ?assertEqual(<<16#02>>, Flags),
+                        ?assertEqual(<<>>, Dropped),
+                        ?assertNot(lists:member(InboundPort, [P || <<_:32, P:16>> <= Added]))
+                after 20000 ->
+                    ?assert(false)
+                end,
+                gen_tcp:close(Inbound)
+            after
+                catch gen_tcp:close(Inbound)
             end,
             ok = edl_engine:remove(Id)
         after
@@ -515,6 +544,59 @@ private_download(Dir, Node) ->
         end
     after
         edl_bt_test_peer:stop(Named)
+    end.
+
+%% A magnet offers ut_pex before its private flag is known; once the
+%% metadata says private, no PEX message is ever sent.
+private_magnet_test_() ->
+    {setup,
+     fun() ->
+         StateDir = filename:join(edl_bt_test_lib:mk_tmp_dir(), <<"state">>),
+         application:set_env(edl_engine, listen_port, 0),
+         application:set_env(edl_engine, state_dir, StateDir),
+         ok = edl_bt_test_lib:start_engine(),
+         {StateDir, edl_bt_test_lib:mk_tmp_dir()}
+     end,
+     fun({StateDir, Dir}) ->
+         application:stop(edl_engine),
+         [application:unset_env(edl_engine, K) || K <- [listen_port, state_dir]],
+         edl_bt_test_lib:rm_rf(filename:dirname(StateDir)),
+         edl_bt_test_lib:rm_rf(Dir)
+     end,
+     fun({_StateDir, Dir}) ->
+         [{"private magnet offers ut_pex, then never exchanges peers",
+           {timeout, 90, fun() -> private_magnet(Dir) end}}]
+     end}.
+
+private_magnet(Dir) ->
+    PieceLength = 32768,
+    Data = crypto:strong_rand_bytes(65536),
+    TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data, #{<<"private">> => 1}),
+    {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
+    InfoHash = maps:get(info_hash, MI),
+    {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
+                                          #{info_raw => maps:get(info_raw, MI), capture => self()}),
+    try
+        Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, seed_peers => [edl_bt_test_peer:addr(Seeder)]}),
+        ok = wait_for_state(Id, seeding, 600),
+        receive
+            {edl_handshake, Hs} ->
+                {ok, #{m := M}} = edl_bt_ext:decode_handshake(Hs),
+                ?assertEqual(2, maps:get(<<"ut_pex">>, M))
+        after 5000 ->
+            ?assert(false)
+        end,
+        %% the first peer-exchange round comes with the first sweep (15 s):
+        %% nothing may arrive in it
+        receive
+            {edl_pex, _} -> ?assert(false)
+        after 16000 ->
+            ok
+        end,
+        ok = edl_engine:remove(Id)
+    after
+        edl_bt_test_peer:stop(Seeder)
     end.
 
 torrent_pid() ->

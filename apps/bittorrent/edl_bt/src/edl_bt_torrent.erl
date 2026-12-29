@@ -333,7 +333,10 @@ metadata_failed(#state{id = Id, metadata = Meta, state_dir = StateDir} = S, Reas
             notify_state(publish_status(set_error_status(
                        S#state{metadata = Fresh, error = {metadata, Reason}})));
         false ->
-            start_metadata(S#state{metadata = Fresh})
+            %% connections stay, but a seed that dropped during the failed
+            %% attempt must be dialled again: already-connected addresses
+            %% are skipped anyway
+            start_metadata(S#state{metadata = Fresh, tried = #{}})
     end.
 
 %% Ask the peers that advertised ut_metadata for the missing pieces, at
