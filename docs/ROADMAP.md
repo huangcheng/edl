@@ -509,6 +509,13 @@ M8 lands).
   Private torrents perform no DHT lookups/announces; a magnet that turns
   out private stops DHT use.
 
+**M7 status (2026-12-29):** every acceptance item above is ticked; the
+remaining `[ ]` in this milestone are HTTPS-with-local-CA and the IPv6
+FTP CI runs (see M6), not BitTorrent behaviour. Review leftovers closed on
+the way: `remaining_blocks` is cached per block-pick round, served blocks
+come from a pool of long-lived readers instead of a descriptor per block,
+and HTTP redirects/chunked/`Content-Disposition` have tests.
+
 **DHT status (2026-12-29):** codec, table, IDs and the node process have
 landed with loopback tests (`edl_bt_dht_node_tests`: three-node bootstrap,
 announce with tokens, token enforcement, full-bucket ping). The node is
@@ -529,7 +536,7 @@ requires, only without a place in the routing table.
 - [x] Golden vectors: extended handshake, ut_metadata request/data/reject
       (`edl_bt_ext_tests`); metadata piece math; KRPC ping/find_node/
       get_peers/announce_peer and compact node info (`edl_bt_krpc_tests`);
-      BEP-42 IDs (`edl_bt_dht_id_tests`). [ ] PEX messages.
+      BEP-42 IDs (`edl_bt_dht_id_tests`); PEX messages (`edl_bt_ext_tests`).
 - [x] Loopback DHT cluster (3 nodes): bootstrap, get_peers finds the
       announcing peer, announce_peer token enforced, full-bucket ping and
       replacement, ID persistence (`edl_bt_dht_node_tests`).
@@ -562,7 +569,8 @@ requires, only without a place in the routing table.
 server + direct peer transfers, Kad sources, source exchange, sharing.
 
 New pure app `apps/ed2k/edl_ed2k_core` mirroring `edl_bt_core`; behavior
-app `apps/ed2k/edl_ed2k` replaces the placeholder module.
+app `apps/ed2k/edl_ed2k` replaces the placeholder module. Working design
+and delivery order: [ED2K.md](ED2K.md).
 
 ### 8.1 Codecs and hashing (offline)
 
