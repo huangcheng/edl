@@ -55,9 +55,22 @@ stop(Server) ->
     try gen_server:stop(Server, normal, 5000) of
         _ -> ok
     catch
-        exit:_ when is_pid(Server) -> exit(Server, kill), ok;
+        exit:_ ->
+            case stop_pid(Server) of
+                undefined -> ok;
+                Pid -> exit(Pid, kill), ok
+            end;
         _:_ -> ok
     end.
+
+stop_pid(Server) when is_pid(Server) ->
+    Server;
+stop_pid(Name) when is_atom(Name) ->
+    whereis(Name);
+stop_pid({Name, Node}) when Node =:= node() ->
+    whereis(Name);
+stop_pid(_) ->
+    undefined.
 
 %% --- gen_server --------------------------------------------------------------
 

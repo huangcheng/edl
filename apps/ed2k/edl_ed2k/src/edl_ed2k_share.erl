@@ -178,7 +178,13 @@ handle_info({edl_ed2k_share_built, Builder, Index}, S = #state{builder = Builder
     %% stay; everything else in the fresh index replaces the old one so
     %% deleted or renamed files disappear on a rebuild
     Room = max(0, ?MAX_FILES - map_size(Index)),
-    KeptKeys = lists:sublist(maps:keys(S#state.pending_added), Room),
+    PendingKeys = maps:keys(S#state.pending_added),
+    case length(PendingKeys) > Room of
+        true -> logger:warning("edl: ed2k share index at ~p files, ~p pending entries dropped",
+                               [?MAX_FILES, length(PendingKeys) - Room]);
+        false -> ok
+    end,
+    KeptKeys = lists:sublist(PendingKeys, Room),
     Kept = maps:with(KeptKeys, S#state.index),
     {noreply, S#state{index = maps:merge(Index, Kept), ready = true,
                       builder = undefined, builder_ref = undefined,

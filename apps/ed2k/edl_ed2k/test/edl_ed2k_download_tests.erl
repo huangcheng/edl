@@ -694,7 +694,12 @@ bad_options_test() ->
         ?assertEqual({error, bad_id},
                      gen_server:start(edl_ed2k_download, Base#{id => 12}, [])),
         ?assertEqual({error, bad_aich},
-                     gen_server:start(edl_ed2k_download, Base#{aich => <<"short">>}, []))
+                     gen_server:start(edl_ed2k_download, Base#{aich => <<"short">>}, [])),
+        %% positive control: a valid 32-hex id and a 20-byte aich start fine
+        Id = binary:copy(<<"a">>, 32),
+        Aich = binary:copy(<<16#AA>>, 20),
+        {ok, Ok} = gen_server:start(edl_ed2k_download, Base#{id => Id, aich => Aich}, []),
+        ok = edl_ed2k_download:stop(Ok)
     after
         edl_ed2k_test_server:rm_rf(Dir),
         edl_ed2k_test_server:rm_rf(StateDir)
