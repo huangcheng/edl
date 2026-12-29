@@ -984,7 +984,126 @@ plaintext are refused in both directions; a private (`seed_to_fleet:
 false`) artifact is never served; compile, eunit and xref are green per
 app.
 
-### 13.4 Later-stage task lists
+### 13.4 M11.3c work breakdown
+
+**Scope.** Control-discovered exchange on top of M11.1 (hello,
+membership, `snapshot`, `peers`, `authorize`) and the M11.3b data
+plane: the availability map with aliases, control-vouched artifact
+keys, `authorize` with bounded caching and fail-closed fetch-back,
+BT-over-fleet, relay fallback for the data channel, live revocation.
+ed2k-over-fleet waits for M8 and is not in scope.
+
+**Fixed decisions**
+
+- **Map from snapshots.** A node's `snapshot` gains
+  `shared: [{key, alias, complete}]`; the control builds
+  `key → [{node_id, addr, data_port, role}]` and `alias → key` from it.
+  Private torrents and `seed_to_fleet: false` tasks never appear.
+  `peers {key | alias | info_hash}` answers that list; alias resolution
+  happens at the control, so with a control present a downloader never
+  trusts a peer-supplied digest (the M11.3b first-answering rule applies
+  only in static-peer mode). A peer whose manifest digest disagrees with
+  the control's key is dropped (`fleet_peer_dropped`).
+- **`authorize`.** Requester → control `{key, purpose: fetch_back | share}`;
+  reply `member | owner | denied{revoked | not_member | not_owner}`. The
+  serving node caches the answer per connection, never longer than the
+  heartbeat timeout (45 s); no answer within 5 s → `fleet_denied` and the
+  fetch fails closed for both purposes.
+- **BT-over-fleet.** A non-private torrent asks `peers {info_hash}` when
+  it becomes active and with each 15-minute announce cycle. Fleet nodes
+  are injected as `seed_peers` entries tagged `{fleet, NodeId, Addr,
+  Port, Pin}`, capped by `max_fleet_peers_per_torrent` (4) inside the
+  existing `max_peers` budget. Fleet peers use the `-EDFL01-` peer-ID
+  prefix (BEP-20) so logs and PEX can tell them apart; wire protocol,
+  piece verification and choke logic are unchanged.
+- **Transport.** `edl_bt_peer` gains `transport => tcp | fleet`. A fleet
+  peer dials `ssl:connect` to the peer's data port with
+  `edl_fleet_tls:client_opts(Pin)`, exchanges `data_hello
+  {proto 1, node_id, key = info_hash}`, then runs the BT handshake on
+  the same socket. Inbound, `edl_fleet_data_session` verifies the pin
+  and membership (`authorize share`), reads the 68-byte BT handshake
+  with the public listener's checks (known info_hash, sane reserved
+  bytes), then hands the socket to `edl_bt_peer:start_inbound/2` with
+  `transport => fleet`.
+- **Private torrents.** `private` → no `peers` query, no injection; the
+  data session answers `data_hello` for a private info_hash with
+  `data_error{unknown_key}` (no existence oracle); DHT and PEX stay off
+  as today.
+- **Relay.** After two failed direct dials the requester asks the
+  control `relay_open {peer_node, key}` → `relay_ready`, after which
+  data frames are tunnelled through the control. The control authorizes
+  both ends as members, enforces the 4 MiB window and the per-node relay
+  cap (4), stores no bytes, and tears the relay down with the transfer.
+  BT-over-fleet runs over relay unchanged (the transport hides it).
+- **Live revocation.** The control pushes `event {node_revoked}` on the
+  node channel; `edl_fleet_peers` drops the entry, active sessions with
+  that node are closed (`fleet_transfer_failed`) and cached
+  authorizations for it are discarded. Static-peer mode keeps boot-time
+  revocation.
+- **Policy unchanged.** Fleet-first with demotion; the map only supplies
+  candidates.
+
+**Code map**
+
+| App | Module | Responsibility |
+|---|---|---|
+| `edl_fleet_core` | `edl_fleet_ctl` codec | `snapshot.shared`, `peers` reply with role, `authorize` payloads; golden vectors |
+| `edl_fleet_ctl` | `edl_fleet_ctl_srv` | map maintenance from snapshots, alias → key, `peers` answers, `authorize` evaluation, relay forwarding, revocation push |
+| `edl_fleet` | `edl_fleet_ctl` client | `peers`/`authorize` calls with 5 s timeout and the ≤ 45 s cache |
+| | `edl_fleet_share` | map sync: candidates per key/alias/info_hash, digest cross-check, revocation application |
+| | `edl_fleet_data_session` | `authorize` on hello, BT routing after `data_hello`, relay termination |
+| | `edl_fleet_relay` | client side of `relay_open`/`relay_ready` |
+| `edl_bt` | `edl_bt_peer` | `transport` option: `ssl:connect`, `ssl` socket messages, `Transport:send/setopts/close` |
+| | `edl_bt_torrent` | fleet candidate injection with the private gate and the `peers` cadence |
+| `edl_engine` | `edl_engine_session` | wiring: torrent gets a fleet-candidate provider, the HTTP task a map-backed resolver |
+| `edl_api` | status, OpenAPI | `fleet_peers` semantics; `node_revoked` already specified |
+| `edl_daemon` | — | release app list |
+
+**Sequencing**
+
+1. Control codec and map. Gate: vectors for every new payload; a node
+   snapshot populates the map; private and opted-out fixtures never
+   appear; `authorize` answers per membership, ownership and revocation.
+2. Node-side client, cache and fail-closed. Gate: control down →
+   `fleet_denied` within 5 s for both purposes; a cached answer expires
+   at 45 s.
+3. Map-backed resolver for HTTP tasks. Gate: B resolves alias → key →
+   nodes through the control; a peer with another digest is dropped.
+4. BT transport and inbound routing. Gate: two loopback nodes exchange a
+   torrent over the fleet channel with pieces verified; an unlisted pin
+   is refused; the public listener's behaviour is unchanged.
+5. Fleet peer injection and the private gate. Gate: fleet peers connect
+   within the 4-peer cap; a private torrent sends no `peers` request
+   (fake control records calls) and its info_hash is refused on the data
+   channel.
+6. Relay. Gate: with direct dials blocked, B completes via relay; the
+   control stores no bytes; the window and per-node cap hold; both ends
+   authorized.
+7. Live revocation, README and operations notes, full `rebar3 eunit` per
+   app, `xref`, gitleaks. Gate: revoking A closes its sessions on B and
+   C within one heartbeat with `fleet_transfer_failed`; re-dial refused.
+
+**Test matrix**
+
+| Layer | Tests |
+|---|---|
+| Pure | control codec vectors; `shared` validation; `authorize` shapes |
+| Map | snapshot → map; alias → key; private/opt-out exclusion; role changes |
+| Authorization | member/owner/denied; 5 s fail-closed; 45 s expiry; revoked |
+| BT-over-fleet | loopback swarm with pieces verified; pin refusal; inbound routing; `-EDFL01-` prefix; cap |
+| Private gate | no `peers` request; `unknown_key` on data channel |
+| Relay | completion with direct blocked; no bytes at control; window; cap; teardown |
+| Revocation | sessions closed within a heartbeat; `fleet_transfer_failed`; re-dial refused |
+| Regression | fleet-disabled daemon; public BT listener; HTTP suite standalone |
+
+**Exit criteria for M11.3c.** Node B completes a BT download from node
+A with no public peers and pieces verified; the same works via relay with
+direct connectivity blocked; a revoked certificate is refused on
+reconnect and on the data channel; a private torrent never queries or
+serves; a control-down node fails closed within 5 s; compile, eunit and
+xref are green per app.
+
+### 13.5 Later-stage task lists
 
 - **M11.2 Placement and federation.** Owner/executor resolution with
   capacity tie-break; task records keyed `{owner, id}`; snapshot merge in
