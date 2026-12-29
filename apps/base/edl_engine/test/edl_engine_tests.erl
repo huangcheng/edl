@@ -574,8 +574,10 @@ private_magnet(Dir) ->
     TorrentBin = edl_bt_test_lib:make_torrent(PieceLength, Data, #{<<"private">> => 1}),
     {ok, MI} = edl_bt_metainfo:parse(TorrentBin),
     InfoHash = maps:get(info_hash, MI),
+    %% the seeder advertises ut_pex, so edl would send it a PEX message if
+    %% the private flag did not switch the exchange off
     {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
-                                          #{info_raw => maps:get(info_raw, MI), capture => self()}),
+                                          #{info_raw => maps:get(info_raw, MI), capture => self(), pex => []}),
     try
         Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
         {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, seed_peers => [edl_bt_test_peer:addr(Seeder)]}),

@@ -228,10 +228,13 @@ read_slices_cached(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) 
         {{error, Reason}, State1} -> {error, Reason, State1}
     end.
 
-read_file_range_cached(#{files := Entries, fds := Fds, fd_order := Order} = State, Idx, FileOff, Len, Missing) ->
+read_file_range_cached(#{files := Entries, fds := Fds, fd_order := Order, owner := Owner} = State, Idx, FileOff, Len, Missing) ->
     Opened = case maps:find(Idx, Fds) of
-                 {ok, Fd} ->
+                 {ok, Fd} when Owner =:= self() ->
                      {ok, Fd, State#{fd_order := touch(Idx, Order)}};
+                 _ when Owner =/= self() ->
+                     %% another process's descriptors are not ours to use
+                     {{error, not_owner}, State};
                  error ->
                      {Idx, Path, _, _} = element(Idx + 1, Entries),
                      case file:open(Path, [read, raw, binary]) of

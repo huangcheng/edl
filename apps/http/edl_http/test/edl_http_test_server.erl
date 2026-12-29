@@ -167,19 +167,26 @@ reply_1(Sock, 'GET', Headers, State) ->
     end.
 
 head_headers(State, Total) ->
-    Extra = case maps:get(disposition, maps:get(opts, State), undefined) of
+    Opts = maps:get(opts, State),
+    Extra = case maps:get(disposition, Opts, undefined) of
                 undefined -> [];
                 Disp -> ["Content-Disposition: ", Disp, "\r\n"]
             end,
-    AcceptRanges = case maps:get(ranges, maps:get(opts, State), true) of
-                       true -> "bytes";
-                       false -> "none"
-                   end,
-    Status = case maps:get(status, maps:get(opts, State), undefined) of
+    Status = case maps:get(status, Opts, undefined) of
                  undefined -> "200 OK";
                  S -> integer_to_list(S) ++ " X"
              end,
-    ["HTTP/1.1 ", Status, "\r\nContent-Length: ", integer_to_list(Total), "\r\n",
+    %% a chunked server knows no length and serves no ranges: the HEAD
+    %% answer says the same, so the client stays in single-stream mode
+    Length = case is_integer(maps:get(chunked, Opts, undefined)) of
+                 true -> ["Transfer-Encoding: chunked\r\n"];
+                 false -> ["Content-Length: ", integer_to_list(Total), "\r\n"]
+             end,
+    AcceptRanges = case {maps:get(ranges, Opts, true), is_integer(maps:get(chunked, Opts, undefined))} of
+                       {true, false} -> "bytes";
+                       _ -> "none"
+                   end,
+    ["HTTP/1.1 ", Status, "\r\n", Length,
      Extra,
      "ETag: ", quote(maps:get(etag, State)),
      "\r\nAccept-Ranges: ", AcceptRanges, "\r\nConnection: close\r\n\r\n"].

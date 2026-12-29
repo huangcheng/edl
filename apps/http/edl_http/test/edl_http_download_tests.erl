@@ -185,7 +185,8 @@ redirects(Dir) ->
 %% Transfer-Encoding: chunked carries no length: the download is fetched
 %% in one stream and completes with the right size.
 chunked_body(Dir) ->
-    Data = crypto:strong_rand_bytes(1024 * 1024),
+    %% larger than one segment: only the unknown size keeps it to one stream
+    Data = crypto:strong_rand_bytes(2 * 1024 * 1024),
     Server = edl_http_test_server:start(Data, <<"v1">>, #{chunked => 100 * 1024}),
     try
         Url = edl_http_test_server:url(Server, <<"/chunked.bin">>),

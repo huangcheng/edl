@@ -718,18 +718,23 @@ download_name(Url, Opts) ->
 %% Disposition (RFC 6266), where filename* (RFC 5987) wins over filename.
 %% It ranks after the `filename` option and before the URL basename; a
 %% resumed download keeps the path its state file names.
-apply_disposition(_Headers, #state{name_fixed = true} = S) ->
+apply_disposition(_Headers, #state{fresh = false} = S) ->
     S;
+apply_disposition(_Headers, #state{name_fixed = true} = S) ->
+    S#state{fresh = false};
 apply_disposition(Headers, #state{fresh = true, dir = Dir} = S) ->
+    %% only the first probe result may name the file: a later probe (resume)
+    %% must not move a partly written download to another path
     case disposition_name(Headers) of
         undefined ->
-            S;
+            S#state{fresh = false};
         Name ->
             case edl_path:safe_name(Name) of
-                {ok, Name} -> S#state{file = filename:join(Dir, Name)};
+                {ok, Name} ->
+                    S#state{file = filename:join(Dir, Name), fresh = false};
                 {error, invalid_name} ->
                     logger:info("edl[~s] ignoring unusable Content-Disposition filename", [S#state.id]),
-                    S
+                    S#state{fresh = false}
             end
     end;
 apply_disposition(_Headers, S) ->
@@ -747,7 +752,12 @@ disposition_filename(Value) ->
     Parts = [string:trim(P) || P <- binary:split(Value, <<";">>, [global])],
     Keyed = [ {string:lowercase(K), V} || P <- Parts, [K, V] <- [binary:split(P, <<"=">>)] ],
     case {[V || {<<"filename*">>, V} <- Keyed], [V || {<<"filename">>, V} <- Keyed]} of
-        {[Extended | _], _} -> ext_value(Extended);
+        %% an extended value we cannot decode falls back to the plain one
+        {[Extended | _], Plain} ->
+            case ext_value(Extended) of
+                undefined when Plain =/= [] -> quoted(hd(Plain));
+                Name -> Name
+            end;
         {[], [Plain | _]} -> quoted(Plain);
         _ -> undefined
     end.
@@ -755,11 +765,16 @@ disposition_filename(Value) ->
 %% UTF-8''percent-encoded; other charsets are not decoded and so not used
 ext_value(Extended) ->
     case binary:split(Extended, <<"'">>, [global]) of
-        [Charset, _Lang, Encoded] when Charset =:= <<"UTF-8">>; Charset =:= <<"utf-8">> ->
-            %% percent_decode returns a utf8-annotated binary: a plain one
-            %% compares equal to what the caller wrote
-            try unicode:characters_to_binary(uri_string:percent_decode(Encoded))
-            catch _:_ -> undefined
+        [Charset, _Lang, Encoded] ->
+            case string:lowercase(Charset) of
+                <<"utf-8">> ->
+                    %% percent_decode returns a utf8-annotated binary: a plain
+                    %% one compares equal to what the caller wrote
+                    try unicode:characters_to_binary(uri_string:percent_decode(Encoded))
+                    catch _:_ -> undefined
+                    end;
+                _ ->
+                    undefined
             end;
         _ ->
             undefined
