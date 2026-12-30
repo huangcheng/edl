@@ -242,6 +242,23 @@ when publishing the image. This setting overrides archive detection.
 
 ## Additional download locations
 
+For native Windows workers from v0.5.2, select **Save to → Browse →
+Choose on Windows**. If the button is missing, check for a worker update
+in Fleet. Within 45 seconds, select a dedicated writable folder on a
+fixed or removable drive in the dialog on the worker's desktop. You can
+create a folder in that dialog. The location appears in the picker
+immediately and remains available after restart. Select **Use this
+folder** to set the destination for the current download. The default
+location stays unchanged.
+
+Only the local user can approve a location. The dashboard cannot specify
+a path in the request. Drive roots, the account home, the installation,
+Windows system folders and junctions are excluded. Cancellation leaves
+the shared locations unchanged. One dialog can run at a time. On a
+worker without an interactive desktop, use the installer method below.
+
+### Add a location with the installer
+
 1. Pause transfers. Open **Fleet → Connect worker**, choose the worker's
    platform and select **Native**. On Linux or macOS, select **Add a folder
    to a paired worker**. On Windows leave **Choose in Windows during setup**

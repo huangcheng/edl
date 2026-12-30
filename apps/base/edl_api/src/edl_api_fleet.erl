@@ -21,6 +21,12 @@ handle(<<"GET">>,nodes,Req) ->
     reply(200,#{role => edl_config:fleet_role(),nodes => edl_fleet_registry:nodes()},Req);
 handle(<<"GET">>,node,Req) -> respond(200,edl_fleet_registry:call({get,cowboy_req:binding(id,Req)}),Req);
 handle(<<"PATCH">>,node,Req) -> body(Req,fun(Map) -> {patch,cowboy_req:binding(id,Req),Map} end,200);
+handle(<<"POST">>,choose_folder,Req) ->
+    Id = cowboy_req:binding(id,Req),
+    request(Req,32,fun
+        (M) when map_size(M) =:= 0 -> edl_fleet_registry:request(Id,choose_folder,#{});
+        (_) -> {error,invalid_request}
+    end,200);
 handle(<<"POST">>,update,Req) ->
     Id = cowboy_req:binding(id,Req),
     request(Req,128,fun(M) -> edl_fleet_upgrade:push(Id,M) end,202);

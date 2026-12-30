@@ -98,6 +98,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
         [{_,#{connected := false}}] -> {reply,{error,node_unavailable},S};
+        [{_,N}] when map_get(<<"action">>,Msg) =:= <<"choose_folder">>,
+                     not is_map_key(choose_folder,N) orelse map_get(choose_folder,N) =/= true ->
+            {reply,{error,unsupported},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"update">>,
                      map_get(auto_update,N) =/= true ->
             {reply,{error,update_unavailable},S};
@@ -408,6 +411,7 @@ request(Id,Action,Args) ->
         delegated_start -> {task_start,Base#{delegated => true},2000};
         remove_files -> {op,Base#{<<"action">> => <<"remove_files">>},30000};
         update -> {op,Base#{<<"action">> => <<"update">>},12000};
+        choose_folder -> {op,Base#{<<"action">> => <<"choose_folder">>},55000};
         fs_list -> {op,Base#{<<"action">> => <<"fs_list">>},5000};
         _ -> {op,Base#{<<"action">> => atom_to_binary(Action)},2000}
     end,

@@ -39,6 +39,7 @@ mesh() ->
             [#{id := Id,install_method := Method,platform := Platform}] =
                 [N || #{name := <<"a">>} = N <- edl_fleet_registry:nodes()],
             ?assertEqual(<<"native">>,Method),
+            ?assertEqual({error,unsupported},edl_fleet_registry:request(Id,choose_folder,#{})),
             ?assert(lists:member(Platform,[<<"windows">>,<<"macos">>,<<"linux">>,null])),
             ?assertEqual({ok,[]},edl_fleet_registry:call(tokens)),
             {ok,#{token := Bound}} = edl_fleet_registry:call({mint,{<<"other">>,<<"c">>}}),

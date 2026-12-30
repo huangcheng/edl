@@ -55,6 +55,8 @@ valid(op,#{<<"ref">> := R,<<"action">> := <<"update">>,
         andalso is_integer(Offset) andalso Offset >= 0 andalso Offset < Size
         andalso Offset rem 45000 =:= 0 andalso is_binary(Chunk)
         andalso byte_size(Chunk) =:= 4*((min(45000,Size-Offset)+2) div 3);
+valid(op,#{<<"ref">> := R,<<"action">> := <<"choose_folder">>,<<"args">> := A} = M) ->
+    map_size(M) =:= 3 andalso is_map(A) andalso map_size(A) =:= 0 andalso hex(R,32);
 valid(op,#{<<"ref">> := R,<<"action">> := <<"remove_files">>,<<"args">> := #{<<"id">> := Id} = A}) ->
     map_size(A) =:= 1 andalso hex(R,32) andalso task_id(Id);
 valid(op,#{<<"ref">> := R, <<"action">> := Action, <<"args">> := M}) ->
@@ -180,6 +182,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       install_method => reported(Hello,<<"install_method">>,[<<"native">>,<<"docker">>]),
                       platform => reported(Hello,<<"platform">>,[<<"windows">>,<<"macos">>,<<"linux">>]),
                       auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
+                      choose_folder => maps:get(<<"choose_folder">>,Hello,false) =:= true,
                       remove_files => maps:get(<<"remove_files">>,Hello,false) =:= true}};
         false -> {error,invalid_hello}
     end;

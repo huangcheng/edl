@@ -949,7 +949,12 @@ allowed_dirs_confinement(Root) ->
     Inside = filename:join([Root, <<"..">>, <<"allowed">>, <<"sub">>]),
     {ok, Id} = edl_engine:add(TorrentBin, #{dir => Inside, announce => false}),
     ?assertEqual(Inside, maps:get(dir, edl_engine:status(Id))),
-    ok = edl_engine:remove(Id).
+    ok = edl_engine:remove(Id),
+    ?assertEqual({error,invalid_path},edl_engine:allow_folder(Escape)),
+    Extra = filename:join(filename:dirname(Root),<<"extra">>),
+    ok = edl_engine:allow_folder(Extra),
+    ?assertMatch(#{download_dir := Extra},edl_engine:set_config(#{download_dir => Extra})),
+    ?assertEqual({error,invalid_config},edl_engine:set_config(#{download_dir => Escape})).
 
 %% URL downloads: ids derive from the canonical URL and schemes are
 %% case-insensitive.

@@ -248,6 +248,16 @@ handle_call({remove, Id}, _From, #{torrents := Torrents} = S) ->
                     {reply, {error, not_found}, S}
             end
     end;
+handle_call({allow_folder,Path},_From,#{config := #{allowed_dirs := [_|_] = Roots} = C} = S)
+  when is_binary(Path), byte_size(Path) =< 4096 ->
+    Updated = lists:usort([Path|Roots]),
+    case filename:pathtype(Path) =:= absolute andalso length(Updated) =< 33
+         andalso not lists:member(<<"..">>,filename:split(Path)) of
+        true ->
+            ok = application:set_env(edl_engine,allowed_dirs,Updated,[{persistent,true}]),
+            {reply,ok,S#{config := C#{allowed_dirs := Updated}}};
+        false -> {reply,{error,invalid_path},S}
+    end;
 handle_call({get_config}, _From, S) ->
     {reply, config_public(S), S};
 handle_call({set_config, Changes}, _From, S) when is_map(Changes) ->

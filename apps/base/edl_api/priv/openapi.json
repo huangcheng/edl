@@ -20,6 +20,12 @@
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["version"],"additionalProperties":false,"properties":{"version":{"type":"string"}}}}}},
         "responses":{"202":{"description":"Worker restarting"},"400":{"description":"Invalid request"},"404":{"description":"Missing member"},"409":{"description":"Update unavailable"},"503":{"description":"Worker offline"}}}
     },
+    "/api/fleet/nodes/{id}/choose_folder": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+      "post": {"summary":"Ask the signed-in user on a native Windows worker to share a folder",
+        "requestBody":{"content":{"application/json":{"schema":{"type":"object","additionalProperties":false}}}},
+        "responses":{"200":{"description":"Locally selected path or null on cancel"},"400":{"description":"Invalid request"},"403":{"description":"Folder unavailable"},"404":{"description":"Unsupported worker"},"429":{"description":"Picker busy"},"503":{"description":"Worker unavailable"}}}
+    },
     "/api/fleet/nodes/{id}/fs": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
       "get": {"summary":"Browse a member's roots or list a directory","parameters":[{"name":"path","in":"query","schema":{"type":"string"}}],

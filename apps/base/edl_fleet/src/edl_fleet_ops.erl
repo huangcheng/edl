@@ -61,6 +61,7 @@ errors() -> [update_unavailable,delete_failed,invalid_request,invalid_path,outsi
 fail(Ref,E) -> #{<<"ref">> => Ref, <<"error">> => atom_to_binary(E)}.
 
 run(<<"update">>,Args,_) -> edl_fleet_upgrade:part(Args);
+run(<<"choose_folder">>,M,_) when map_size(M) =:= 0 -> edl_fleet_picker:choose();
 run(<<"fs_list">>,M,_) ->
     case edl_fleet_fs:browse(maps:get(<<"path">>,M,undefined)) of
         {ok,#{entries := Rows} = Result} ->
@@ -217,6 +218,17 @@ unpack(#{<<"action">> := <<"update">>},#{<<"result">> := #{<<"status">> := Statu
   when map_size(Reply) =:= 1, (Status =:= <<"receiving">> orelse Status =:= <<"restarting">>) ->
     {ok,Reply};
 unpack(#{<<"action">> := <<"update">>},_) -> {error,update_unavailable};
+unpack(#{<<"action">> := <<"choose_folder">>},#{<<"result">> := #{<<"path">> := P} = M})
+  when map_size(M) =:= 1 ->
+    case P of
+        null -> {ok,M};
+        _ ->
+            case edl_fleet_fs:validate_reply(undefined,#{<<"roots">> => [P],<<"default_dir">> => P}) of
+                {ok,_} -> {ok,M};
+                Error -> Error
+            end
+    end;
+unpack(#{<<"action">> := <<"choose_folder">>},_) -> {error,node_unavailable};
 unpack(#{<<"action">> := <<"fs_list">>,<<"args">> := Args},#{<<"result">> := R}) ->
     edl_fleet_fs:validate_reply(maps:get(<<"path">>,Args,undefined),R);
 unpack(#{<<"action">> := A},#{<<"result">> := #{<<"files">> := Files}})
