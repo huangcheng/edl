@@ -253,7 +253,7 @@ which handler owns it.
 | GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported `version`, `install_method` and `platform`, capacity, protocols and labels |
 | POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on an idle, connected member advertising `auto_update`. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
 | GET | `/api/fleet/nodes/:id/fs` | Browse the member's configured roots or supply `?path=` |
-| POST | `/api/fleet/nodes/:id/choose_folder` | Send `{}` to a connected native Windows worker advertising `choose_folder`. The local user can share a dedicated folder. Returns `{"path":null}` on cancel or the approved path. See [download locations](docs/operations.md#additional-download-locations). |
+| POST | `/api/fleet/nodes/:id/choose_folder` | Send `{}` to a connected native Windows worker advertising `choose_folder`. The local user approves folders. Returns `{"path":null}` on cancel or the first approved path. Refresh roots to see all grants. See [download locations](docs/operations.md#additional-download-locations). |
 | GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |
 | GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |
 | GET/POST | `/api/fleet/pair` | Check pairing availability or sign an approved worker key and return a certificate-bound enrollment grant |

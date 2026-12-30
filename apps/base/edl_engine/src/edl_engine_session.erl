@@ -248,11 +248,14 @@ handle_call({remove, Id}, _From, #{torrents := Torrents} = S) ->
                     {reply, {error, not_found}, S}
             end
     end;
-handle_call({allow_folder,Path},_From,#{config := #{allowed_dirs := [_|_] = Roots} = C} = S)
-  when is_binary(Path), byte_size(Path) =< 4096 ->
-    Updated = lists:usort([Path|Roots]),
-    case filename:pathtype(Path) =:= absolute andalso length(Updated) =< 33
-         andalso not lists:member(<<"..">>,filename:split(Path)) of
+handle_call({allow_folders,Paths},_From,#{config := #{allowed_dirs := [_|_] = Roots} = C} = S)
+  when is_list(Paths), Paths =/= [], length(Paths) =< 32 ->
+    Updated = lists:usort(Paths ++ Roots),
+    Valid = fun(P) ->
+        is_binary(P) andalso byte_size(P) =< 4096 andalso filename:pathtype(P) =:= absolute
+            andalso length(filename:split(P)) > 1 andalso not lists:member(<<"..">>,filename:split(P))
+    end,
+    case length(Updated) =< 33 andalso lists:all(Valid,Paths) of
         true ->
             ok = application:set_env(edl_engine,allowed_dirs,Updated,[{persistent,true}]),
             {reply,ok,S#{config := C#{allowed_dirs := Updated}}};

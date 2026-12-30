@@ -242,20 +242,25 @@ when publishing the image. This setting overrides archive detection.
 
 ## Additional download locations
 
-For native Windows workers from v0.5.2, select **Save to → Browse →
-Choose on Windows**. If the button is missing, check for a worker update
-in Fleet. Within 45 seconds, select a dedicated writable folder on a
-fixed or removable drive in the dialog on the worker's desktop. You can
-create a folder in that dialog. The location appears in the picker
-immediately and remains available after restart. Select **Use this
-folder** to set the destination for the current download. The default
-location stays unchanged.
+In **New download → Browse**, open **This PC** to see drives with shared
+folders. Select a drive to browse its locations. Use the breadcrumbs to
+navigate or paste a path under a shared folder. At a shared root, Up
+returns to the drive. Select **Use this folder** for the current download.
 
-Only the local user can approve a location. The dashboard cannot specify
-a path in the request. Drive roots, the account home, the installation,
-Windows system folders and junctions are excluded. Cancellation leaves
-the shared locations unchanged. One dialog can run at a time. On a
-worker without an interactive desktop, use the installer method below.
+For native Windows workers from v0.5.2, use **Fleet → Manage → Share
+folders** for one-time approval on the worker. Select a dedicated
+writable folder on a fixed or removable drive. With v0.5.3, selecting a
+fixed drive shows a checklist of up to 256 eligible top-level folders
+and the account's Downloads folder if present on that drive. Check only
+dedicated download locations. Their subfolders are included. The worker
+never adds the drive itself or automatically shares new top-level folders.
+Some locations may require additional write permissions.
+
+Approval has a 45-second timeout on the desktop. The dashboard cannot
+supply a path. One dialog can run at a time. Approved locations persist
+across restarts and appear immediately. Existing downloads, the default
+folder and enrollment remain unchanged. For workers without interactive
+desktops use the installer method below.
 
 ### Add a location with the installer
 

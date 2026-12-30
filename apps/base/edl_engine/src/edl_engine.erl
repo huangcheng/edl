@@ -2,7 +2,7 @@
 -module(edl_engine).
 
 -export([add/2, add_magnet/2, add_url/2, list/0, status/1, pause/1, resume/1, remove/1, remove_files/1,
-         get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1,
+         get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1, allow_folders/1,
          subscribe/0, unsubscribe/0]).
 
 %% Add a torrent from raw .torrent bytes.
@@ -65,7 +65,10 @@ set_config(Changes) ->
 
 %% Local-only grant after approval on the worker. Never expose via PATCH config.
 allow_folder(Path) ->
-    call({allow_folder,Path}).
+    allow_folders([Path]).
+
+allow_folders(Paths) ->
+    call({allow_folders,Paths}).
 
 subscribe() ->
     edl_events:subscribe().

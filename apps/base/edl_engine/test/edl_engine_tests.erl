@@ -952,6 +952,8 @@ allowed_dirs_confinement(Root) ->
     ok = edl_engine:remove(Id),
     ?assertEqual({error,invalid_path},edl_engine:allow_folder(Escape)),
     Extra = filename:join(filename:dirname(Root),<<"extra">>),
+    ?assertEqual({error,invalid_path},edl_engine:allow_folders([Extra,Escape])),
+    ?assertEqual({error,invalid_config},edl_engine:set_config(#{download_dir => Extra})),
     ok = edl_engine:allow_folder(Extra),
     ?assertMatch(#{download_dir := Extra},edl_engine:set_config(#{download_dir => Extra})),
     ?assertEqual({error,invalid_config},edl_engine:set_config(#{download_dir => Escape})).
