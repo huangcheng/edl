@@ -987,6 +987,10 @@ fleet path uses M8.
       a portable runtime, operator-approved package delivery and sign-in
       task. PowerShell on a portable OTP host passed pairing, reconnect,
       download and checksum rejection tests.
+- [x] [Additional download locations](operations.md#additional-download-locations)
+      for paired native workers. Restart, multiple roots and browser
+      navigation passed on a portable host. The Windows task migration and
+      rollback use a simulated scheduler in tests.
 - [ ] Confirm the portable runtime, per-user permissions, sign-in task
       and reconnect on an actual Windows x64 host.
 - [x] With recovery enabled, restarting both roles replays a missing active

@@ -14,6 +14,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}\z')][string] $WorkerHash,
     [string] $InstallDir,
     [string] $Downloads,
+    [switch] $ChooseFolder,
     [string] $ErlPath,
     [switch] $Foreground
 )
@@ -39,6 +40,79 @@ if ($ErlPath) {
 }
 $task = 'edl-worker'
 $arguments = '-noshell -noinput -pa ebin -config worker -s edl_windows_worker start'
+
+function Get-EdlDownloadFolder([string] $Downloads) {
+    if (-not $Downloads) { return }
+    if ([string]::IsNullOrWhiteSpace($Downloads) -or -not [IO.Path]::IsPathRooted($Downloads) -or
+        ($windowsHost -and $Downloads -notmatch '^[a-zA-Z]:[\\/]')) {
+        throw 'Choose an absolute downloads folder.'
+    }
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $folder = [IO.Path]::GetFullPath($Downloads).TrimEnd($sep)
+    $app = $root.TrimEnd($sep) + $sep
+    $data = $folder + $sep
+    if (-not $folder -or $folder -eq $HOME -or $data -eq [IO.Path]::GetPathRoot($data) -or
+        $data.StartsWith($app, [StringComparison]::OrdinalIgnoreCase) -or
+        $app.StartsWith($data, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Choose a dedicated downloads folder separate from the worker installation.'
+    }
+    $null = [IO.Directory]::CreateDirectory($folder)
+    if ($windowsHost) {
+        $dir = [IO.DirectoryInfo]::new($folder)
+        while ($dir) {
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Use a direct folder path without junctions or symbolic links.'
+            }
+            $dir = $dir.Parent
+        }
+    }
+    $probe = Join-Path $folder ('.edl-check-' + [guid]::NewGuid())
+    $handle = [IO.File]::Open($probe, 'CreateNew', 'Write', 'None')
+    $handle.Dispose()
+    [IO.File]::Delete($probe)
+    return $folder
+}
+
+function Select-EdlFolder {
+    Add-Type -AssemblyName System.Windows.Forms
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    try {
+        $dialog.Description = 'Share a downloads folder and its subfolders with edl'
+        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dialog.SelectedPath
+        }
+    } finally { $dialog.Dispose() }
+}
+
+function Prepare-EdlLocation($Stage, $Folder, $Locations) {
+    $paths = @()
+    if ([IO.File]::Exists($Locations)) {
+        $paths = @(ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Locations)) | ForEach-Object { $_ })
+    }
+    if ($paths -notcontains $Folder) { $paths += $Folder }
+    if ($paths.Count -gt 32) { throw 'At most 32 additional download locations are supported.' }
+    $json = ConvertTo-Json -InputObject $paths -Compress
+    [IO.File]::WriteAllText((Join-Path $Stage 'locations.json'), $json)
+
+    # Older paired workers only know their default directory. Compile the
+    # bootstrap embedded by build-worker with the original worker's runtime.
+    $source = @'
+%%EDL_BOOTSTRAP%%
+'@
+    [IO.File]::WriteAllText((Join-Path $Stage 'edl_windows_worker.erl'), $source)
+    $compiler = if ($windowsHost) { 'erlc.exe' } else { 'erlc' }
+    $settings = New-Object Diagnostics.ProcessStartInfo
+    $settings.FileName = Join-Path (Split-Path -Parent $ErlPath) $compiler
+    $settings.WorkingDirectory = $Stage
+    $settings.Arguments = '+deterministic edl_windows_worker.erl'
+    $settings.UseShellExecute = $false
+    $settings.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($settings)
+    try {
+        if (-not $proc.WaitForExit(30000)) { $proc.Kill(); throw 'Worker update timed out.' }
+        if ($proc.ExitCode -ne 0) { throw 'Could not prepare worker update. Check the runtime.' }
+    } finally { $proc.Dispose() }
+}
 
 function Get-EdlTask {
     Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue
@@ -115,16 +189,39 @@ exit $result
         } finally { $stream.Dispose() }
     }
 
-    if ($Existing -and $background -and $running) {
+    $adding = $Existing -and ($ChooseFolder -or $Downloads)
+    if ($adding) {
+        $selection = if ($ChooseFolder) { Select-EdlFolder } else { $Downloads }
+        if (-not $selection) { return }
+        $folder = Get-EdlDownloadFolder $selection
+        $locations = Join-Path $root 'state/download-roots.json'
+        $beam = Join-Path $root 'ebin/edl_windows_worker.beam'
+        $stage = Join-Path $root ([guid]::NewGuid().ToString())
+        $savedBeam = Join-Path $stage 'previous.beam'
+        $savedLocations = Join-Path $stage 'previous.json'
+        $hadLocations = [IO.File]::Exists($locations)
+        $changed = $false
+        $null = [IO.Directory]::CreateDirectory($stage)
+    }
+    if (-not $adding -and $Existing -and $background -and $running) {
         Write-Output 'The worker is already running in the background.'
         return
     }
     try {
+        if ($adding) {
+            Prepare-EdlLocation $stage $folder $locations
+            if ($running) { Stop-EdlTask }
+            [IO.File]::Replace((Join-Path $stage 'edl_windows_worker.beam'), $beam, $savedBeam)
+            $newLocations = Join-Path $stage 'locations.json'
+            if ($hadLocations) { [IO.File]::Replace($newLocations, $locations, $savedLocations) }
+            else { [IO.File]::Move($newLocations, $locations) }
+            $changed = $true
+        }
         if ($Existing) {
             if ($direct) {
                 $null = Set-ScheduledTask -TaskPath '\' -TaskName $task -Action $action
                 $upgraded = $true
-                if ($running) { Stop-EdlTask }
+                if ($running -and -not $adding) { Stop-EdlTask }
             }
         } else {
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Value
@@ -134,12 +231,23 @@ exit $result
         }
         Start-EdlTask
     } catch {
+        if ($adding) {
+            if ($changed) {
+                if ($hadLocations) { [IO.File]::Copy($savedLocations, $locations, $true) }
+                else { [IO.File]::Delete($locations) }
+            }
+            if ([IO.File]::Exists($savedBeam)) { [IO.File]::Copy($savedBeam, $beam, $true) }
+        }
         if ($upgraded) {
             $null = Set-ScheduledTask -TaskPath '\' -TaskName $task -Action $old
-            if ($running -and (Get-EdlTask).State -eq 'Ready') { Start-EdlTask }
         }
+        if ($running -and (Get-EdlTask).State -eq 'Ready') { Start-EdlTask }
+        if ($adding) { throw 'Could not add the folder. Check the worker runtime and scheduled task.' }
         throw 'Enrollment saved. Check the edl-worker task in Task Scheduler and the worker logs.'
+    } finally {
+        if ($adding) { Remove-Item -LiteralPath $stage -Recurse -Force }
     }
+    if ($adding) { Write-Output 'Folder added. Refresh locations in the dashboard.' }
     Write-Output 'Worker running in the background. You can close this terminal. It will start again at sign-in.'
 }
 
@@ -154,48 +262,16 @@ if (-not $Foreground) {
             if (-not [IO.File]::Exists((Join-Path $root $path))) { throw 'Incomplete installation. No changes made.' }
         }
         if (-not [IO.File]::Exists($ErlPath)) { throw 'Worker runtime missing. No changes made.' }
-        if ($Downloads) { throw 'Folder selection is for new workers. Clear it to repair this installation.' }
         Set-EdlBackgroundTask $existing
         return
     }
     if ($existing) { throw 'The edl-worker scheduled task is already installed.' }
 }
+if ($ChooseFolder) { throw 'Run this command under the account with the paired edl worker task.' }
 if ($installed) { throw 'Install folder already exists. Resume the installed worker or use a new folder.' }
 
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-function Set-EdlDownloadFolder {
-    if (-not $Downloads) { return }
-    if ([string]::IsNullOrWhiteSpace($Downloads) -or -not [IO.Path]::IsPathRooted($Downloads) -or
-        ($windowsHost -and $Downloads -notmatch '^[a-zA-Z]:[\\/]')) {
-        throw 'Choose an absolute downloads folder.'
-    }
-    $sep = [IO.Path]::DirectorySeparatorChar
-    $folder = [IO.Path]::GetFullPath($Downloads).TrimEnd($sep)
-    $app = $root.TrimEnd($sep) + $sep
-    $data = $folder + $sep
-    if (-not $folder -or $folder -eq $HOME -or $data -eq [IO.Path]::GetPathRoot($data) -or
-        $data.StartsWith($app, [StringComparison]::OrdinalIgnoreCase) -or
-        $app.StartsWith($data, [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Choose a dedicated downloads folder separate from the worker installation.'
-    }
-    $null = [IO.Directory]::CreateDirectory($folder)
-    if ($windowsHost) {
-        $dir = [IO.DirectoryInfo]::new($folder)
-        while ($dir) {
-            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw 'Use a direct folder path without junctions or symbolic links.'
-            }
-            $dir = $dir.Parent
-        }
-    }
-    $probe = Join-Path $folder ('.edl-check-' + [guid]::NewGuid())
-    $handle = [IO.File]::Open($probe, 'CreateNew', 'Write', 'None')
-    $handle.Dispose()
-    [IO.File]::Delete($probe)
-    [IO.File]::WriteAllText((Join-Path $root 'state/download-root'), $folder)
-}
-
 function Install-EdlArchive([string] $Uri, [string] $Digest, [string] $Destination, [int] $Redirects) {
     $zip = Join-Path $root 'package.zip'
     # Keep only the published runtime in the cache. Failed enrollment
@@ -326,7 +402,9 @@ try {
     foreach ($dir in 'fleet','state','downloads','log') {
         $null = [IO.Directory]::CreateDirectory((Join-Path $root $dir))
     }
-    Set-EdlDownloadFolder
+    if ($Downloads) {
+        [IO.File]::WriteAllText((Join-Path $root 'state/download-root'), (Get-EdlDownloadFolder $Downloads))
+    }
     # Only OTP is needed before approval. Keep the private key on this machine.
     $keyScript = @'
 #!/usr/bin/env escript

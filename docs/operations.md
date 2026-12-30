@@ -148,9 +148,38 @@ always requires a code from the worker and a signed-in operator.
 **Host downloads folder** is a path on the worker. Use a dedicated writable
 directory, separate from the application and its private state. This setting
 is used to construct the local command. It is not sent with the pairing
-request. Fleet lists only the configured root and its subdirectories.
+request. Fleet lists only configured roots and their subdirectories.
 New native installations default to the worker's own downloads folder.
 Changing setup options does not move data from an existing worker.
+
+## Additional download locations
+
+1. Pause transfers. Select the paired native worker under **Add download**,
+   then open **Save to → Browse → Add location**.
+2. Copy the command and run it on that worker as the installing user.
+   On Windows, choose a dedicated folder on a local drive in the system
+   picker. On Linux or macOS, enter an absolute path when prompted.
+   For a custom installation, include the original installation directory
+   and runtime options in the installer invocation.
+3. After the worker restarts, select **Refresh locations**. Choose a
+   shared folder or paste a path under it and press Enter. Up from a
+   shared root shows every available location.
+
+The command keeps the worker's identity, downloads and default location.
+Windows updates the existing scheduled worker's bootstrap using the
+included OTP compiler. It also accepts `-Downloads` with a path instead of
+`-ChooseFolder` for an existing task. The Unix command accepts
+`--add-folder --downloads` with a path. For a supervised Unix worker,
+include `--foreground` and restart it manually.
+
+Each location grants the worker access to download into that folder and
+its subfolders. Keep credentials and unrelated files outside shared
+directories. To withdraw a location, stop the worker, remove its entry
+from the UTF-8 JSON array in `state/download-roots.json`, and start the
+worker again. Up to 32 extra locations are supported. Disconnected
+secondary drives are skipped at startup. Reconnect and restart to use them.
+Docker workers can only use paths available inside the container. Configure
+host mounts and matching allowed directories when creating the container.
 
 ## Native Linux and macOS workers
 
@@ -238,7 +267,7 @@ python3 packaging/windows/test-native.py _build/windows-worker.zip
 
 The archive contains portable Erlang bytecode for all three platforms.
 Stage the verified zip as `native/worker.zip` and
-`packaging/windows/install-native.ps1` as `native/install-native.ps1`
+the generated `_build/install-native.ps1` as `native/install-native.ps1`
 in the separate dashboard build context. Keep generated files out of Git.
 Rebuild the dashboard and enable online issuance as described below.
 Set `DASHBOARD_NATIVE_WORKER=1` for native-only pairing, or set

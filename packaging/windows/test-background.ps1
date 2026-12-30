@@ -2,6 +2,8 @@
 # account's real tasks. The generated launcher is run with a real OTP process.
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'install-native.ps1') -Raw
+$source = $source.Replace('%%EDL_BOOTSTRAP%%', [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'edl_windows_worker.erl')))
+$windowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $begin = $source.IndexOf('$task = ')
 $end = $source.IndexOf('Add-Type -AssemblyName System.Net.Http')
 $setup = $source.Substring($begin, $end - $begin).Replace('[Security.Principal.WindowsIdentity]::GetCurrent().User', '$script:testUser')
@@ -72,6 +74,26 @@ try {
     $script:current.State = 'Ready'
     & ([scriptblock]::Create($setup))
     Assert-Worker ($script:starts -eq 5 -and $script:stops -eq 2)
+    $locations = Join-Path $root 'state/download-roots.json'
+    $beam = Join-Path $root 'ebin/edl_windows_worker.beam'
+    $Downloads = Join-Path $root 'state'
+    $refused = $false
+    try { & ([scriptblock]::Create($setup)) } catch { $refused = $true }
+    Assert-Worker ($refused -and $script:stops -eq 2)
+    $extra = $root + '-extra'
+    $Downloads = Join-Path $extra 'music'
+    $script:fail = $true
+    $refused = $false
+    try { & ([scriptblock]::Create($setup)) } catch { $refused = $true }
+    Assert-Worker ($refused -and $script:stops -eq 3 -and $script:current.State -eq 'Running')
+    Assert-Worker (-not [IO.File]::Exists($locations) -and [IO.File]::ReadAllText($beam) -eq 'unchanged')
+    & ([scriptblock]::Create($setup))
+    Assert-Worker (([IO.File]::ReadAllText($locations)).StartsWith('['))
+    $Downloads = Join-Path $extra 'other folder'
+    & ([scriptblock]::Create($setup))
+    $paths = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($locations))
+    Assert-Worker ($paths.Count -eq 2 -and $paths[1] -eq $Downloads)
+    Assert-Worker (-not [IO.File]::Exists((Join-Path $root 'state/download-root')))
     foreach ($name in 'state/fleet.json','fleet/member.json','fleet/node-key.pem','downloads/sample') {
         Assert-Worker ([IO.File]::ReadAllText((Join-Path $root $name)) -eq 'unchanged')
     }
@@ -119,5 +141,6 @@ wait(N) ->
     }
     Write-Output 'Background launcher and task migration passed.'
 } finally {
+    if ($extra -and (Test-Path -LiteralPath $extra)) { Remove-Item -LiteralPath $extra -Recurse -Force }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

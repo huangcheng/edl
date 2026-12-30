@@ -26,7 +26,11 @@ the native browser tests.
 The UI uses Radix primitives and local styled components. A single
 process runs the event hub and owns session invalidation. Folder history
 is in memory and scoped to the selected member. The picker navigates by
-server-provided parent and root paths.
+server-provided parent and root paths. Up from a root lists the available
+locations. A pasted path must be inside a shared location. The worker
+validates it before selection. **Add location** offers a checksum-verified
+command to run on a paired native worker. The Windows command opens the
+system folder picker on that machine.
 
 ## 1. Goals
 

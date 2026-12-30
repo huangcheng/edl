@@ -84,8 +84,11 @@ def check(shell, package):
         thread.start()
         try:
             root = Path(temp, "native worker")
+            installer = package.resolve().with_name("install-native.ps1")
+            source = installer.read_bytes()
+            assert b"-module(edl_windows_worker)." in source and b"%%EDL_BOOTSTRAP%%" not in source
             args = [shell, "-NoProfile", "-NonInteractive", "-File",
-                    str(Path(__file__).resolve().with_name("install-native.ps1")), "-Server",
+                    str(installer), "-Server",
                     f"http://{server.server_address[0]}:{server.server_port}", "-WorkerHash",
                     hashlib.sha256(package.read_bytes()).hexdigest(),
                     "-ErlPath", erl, "-InstallDir", str(root), "-Foreground"]
@@ -94,14 +97,16 @@ def check(shell, package):
             # the pairing code and other details of the test environment.
             message = b" ".join((failed.stderr + failed.stdout).lower().split())
             if not Fixture.served or b"checksum mismatch" not in message:
-                line = re.search(rb"install-native\.ps1:(\d+)", message)
+                compact = re.sub(rb"\s+", b"", message)
+                line = re.search(rb"install-native\.ps1:(\d+)", compact)
                 labels = (b"execution policy", b"running scripts", b"cannot run the native",
                           b"could not pair", b"access is denied", b"parameter", b"invalid",
                           b"cannot find", b"method invocation", b"not recognized", b"parsererror",
                           b"checksum", b"not digitally signed", b"unauthorizedaccess",
                           b"does not exist", b"task", b"out-file", b"not supported", b"unauthorized",
-                          b"positional", b"powershell", b"escript")
-                reason = next((x.decode() for x in labels if x in message), "unknown")
+                          b"positional", b"escript", b"get-acl", b"set-acl", b"new-item",
+                          b"commandnotfound", b"categoryinfo", b"powershell")
+                reason = next((x.decode() for x in labels if x.replace(b" ", b"") in compact), "unknown")
                 location = int(line[1]) if line else 0
                 stage = "response" if Fixture.served else "poll" if Fixture.pending else "setup"
                 raise RuntimeError(f"Native test failed during {stage} at line {location} ({reason})")

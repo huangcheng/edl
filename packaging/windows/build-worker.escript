@@ -20,7 +20,13 @@ main([Lib,Output]) ->
                      Apps ++ ["edl_daemon","edl_api","edl_fleet","edl_engine"]),
     Notices = [{"licenses/" ++ A ++ ".txt",read("_build/default/lib/" ++ A ++ "/LICENSE")} || A <- Apps],
     {ok,_} = zip:create(Output,Entries ++ Notices ++
-                        [{"worker.config",read("apps/base/edl_daemon/config/sys.config")}]).
+                        [{"worker.config",read("apps/base/edl_daemon/config/sys.config")}]),
+    %% Include just the bootstrap source in the checksum-pinned installer so
+    %% already paired workers can add roots without requesting a new identity.
+    [Before,After] = binary:split(read("packaging/windows/install-native.ps1"),
+                                  <<"%%EDL_BOOTSTRAP%%">>,[global]),
+    Installer = filename:join(filename:dirname(Output),"install-native.ps1"),
+    ok = file:write_file(Installer,[Before,read("packaging/windows/edl_windows_worker.erl"),After]).
 read(Path) ->
     {ok,Data} = file:read_file(Path),
     Data.

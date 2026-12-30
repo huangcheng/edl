@@ -621,7 +621,9 @@ clients (e.g. transmission-daemon) are planned for CI.
 - **API without TLS**: terminate TLS at a reverse proxy for remote use.
 - **[Worker setup](docs/operations.md#worker-installation)** — Fleet supports
   native and Docker workers on Linux, macOS and Windows. Choose a host
-  download directory or use Docker-managed storage.
+  download directory or use Docker-managed storage. For a paired native
+  worker, use [Add location](docs/operations.md#additional-download-locations)
+  in the folder picker to share another directory.
 - **Windows service**: scripts are provided in `packaging/windows/`; verify
   on a real Windows host before deployment.
 

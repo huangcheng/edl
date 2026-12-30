@@ -17,7 +17,7 @@ start() ->
     [os:unsetenv(K) || {K,_} <- os:env(), lists:prefix("EDL_",string:uppercase(K))],
     Downloads = download_root(),
     ok = application:set_env([
-        {edl_engine,[{download_dir,Downloads},{allowed_dirs,[Downloads]},
+        {edl_engine,[{download_dir,Downloads},{allowed_dirs,[Downloads|extra_roots()]},
                      {state_dir,<<"state">>},{listen_port,0}]},
         {edl_fleet,[{enabled,true},{role,node},{tls_dir,<<"fleet">>}]},
         {edl_api,[{ip,{127,0,0,1}},{port,0},
@@ -37,4 +37,17 @@ download_root() ->
             Dir = filename:absname(Path),
             true = filelib:is_dir(Dir),
             Dir
+    end.
+
+%% Only the local account can extend the picker and the engine's allowlist.
+%% An unplugged secondary disk should not disable the default destination.
+extra_roots() ->
+    case file:read_file("state/download-roots.json") of
+        {error,enoent} -> [];
+        {ok,Data} when byte_size(Data) =< 262144 ->
+            Paths = json:decode(Data),
+            true = is_list(Paths) andalso length(Paths) =< 32,
+            [filename:absname(P) || P <- Paths, is_binary(P), byte_size(P) =< 4096,
+                filename:pathtype(P) =:= absolute, length(filename:split(P)) > 1,
+                not lists:member(<<"..">>,filename:split(P)), filelib:is_dir(P)]
     end.
