@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -42,6 +43,39 @@ class Fixture(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(reply).encode())
 
 
+def check_retry(shell, work, port):
+    """Exercise the shipped helpers against a local fixture and a private cache."""
+    source = Path(__file__).with_name("install-native.ps1").read_text()
+    helpers = source[source.index("function Install-EdlArchive"):source.index("function Invoke-EdlAction")]
+    helpers = helpers.replace("([Environment]::GetFolderPath('LocalApplicationData'))", "$root")
+    with zipfile.ZipFile(work / "fixture.zip", "w") as archive:
+        archive.writestr("runtime.txt", "sample")
+    check = r"""
+$root = $env:TEST_DIR
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$script:downloads = 0
+function Invoke-WebRequest {
+    $script:downloads++
+    [IO.File]::Copy((Join-Path $root 'fixture.zip'), $zip)
+}
+$digest = (Get-FileHash -LiteralPath (Join-Path $root 'fixture.zip') -Algorithm SHA256).Hash
+Install-EdlArchive 'fixture' $digest (Join-Path $root 'one') 0
+Install-EdlArchive 'fixture' $digest (Join-Path $root 'two') 0
+if ($script:downloads -ne 1) { throw 'Runtime was downloaded twice.' }
+[IO.File]::WriteAllText((Join-Path $root ('edl-worker-cache/' + $digest + '.zip')), 'bad')
+Install-EdlArchive 'fixture' $digest (Join-Path $root 'three') 0
+if ($script:downloads -ne 2) { throw 'Corrupt cache was trusted.' }
+$address = "$([Net.IPAddress]::Loopback):$env:TEST_PORT"
+if ((Get-EdlJoinFailure $address) -notlike 'Fleet listener reachable,*') { throw 'Listener test failed.' }
+if ((Get-EdlJoinFailure 'bad') -notlike 'Enrollment failed.*') { throw 'Invalid address accepted.' }
+"""
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", helpers + check],
+                            env=dict(os.environ, TEST_DIR=str(work), TEST_PORT=str(port)),
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, "Runtime cache or connection diagnostic failed"
+
+
 def check(shell, package):
     erl = shutil.which("erl")
     assert erl
@@ -51,20 +85,22 @@ def check(shell, package):
         try:
             root = Path(temp, "native worker")
             args = [shell, "-NoProfile", "-NonInteractive", "-File",
-                    "packaging/windows/install-native.ps1", "-Server",
-                    f"http://localhost:{server.server_port}", "-WorkerHash",
+                    str(Path(__file__).resolve().with_name("install-native.ps1")), "-Server",
+                    f"http://{server.server_address[0]}:{server.server_port}", "-WorkerHash",
                     hashlib.sha256(package.read_bytes()).hexdigest(),
                     "-ErlPath", erl, "-InstallDir", str(root), "-Foreground"]
             failed = subprocess.run(args, capture_output=True, timeout=75)
             # Never publish raw PowerShell errors. They can contain user paths,
             # the pairing code and other details of the test environment.
-            message = b" ".join(failed.stderr.lower().split())
+            message = b" ".join((failed.stderr + failed.stdout).lower().split())
             if not Fixture.served or b"checksum mismatch" not in message:
                 line = re.search(rb"install-native\.ps1:(\d+)", message)
                 labels = (b"execution policy", b"running scripts", b"cannot run the native",
                           b"could not pair", b"access is denied", b"parameter", b"invalid",
                           b"cannot find", b"method invocation", b"not recognized", b"parsererror",
-                          b"checksum", b"not digitally signed", b"unauthorizedaccess")
+                          b"checksum", b"not digitally signed", b"unauthorizedaccess",
+                          b"does not exist", b"task", b"out-file", b"not supported", b"unauthorized",
+                          b"positional", b"powershell", b"escript")
                 reason = next((x.decode() for x in labels if x in message), "unknown")
                 location = int(line[1]) if line else 0
                 stage = "response" if Fixture.served else "poll" if Fixture.pending else "setup"
@@ -75,6 +111,7 @@ def check(shell, package):
             (root / "keep").touch()
             refused = subprocess.run(args, capture_output=True, timeout=20)
             assert refused.returncode and (root / "keep").exists()
+            check_retry(shell, Path(temp), server.server_port)
         finally:
             server.shutdown()
             thread.join()

@@ -14,10 +14,14 @@ try {
     if ([IO.File]::ReadAllText($Launcher) -match '(?<!\r)\n') {
         throw "The service launcher still contains bare line feeds."
     }
+    # The default listener is IPv4 only. Keep this on loopback even
+    # when the test account has a system proxy or IPv6-first DNS.
+    $Probe = @{ Uri = "http://$([Net.IPAddress]::Loopback):37878/api/health"; TimeoutSec = 2 }
+    if ($PSVersionTable.PSVersion.Major -ge 6) { $Probe.NoProxy = $true }
     $Healthy = $false
     for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {
         try {
-            $Reply = Invoke-RestMethod -Uri "http://localhost:37878/api/health" -TimeoutSec 2
+            $Reply = Invoke-RestMethod @Probe
             if ($Reply.ok -and $Reply.service -eq "edl") {
                 $Healthy = $true
                 break

@@ -145,6 +145,12 @@ The command checks the installer digest. The installer downloads the
 from the official release, checks the pinned SHA-256, and generates a
 private key locally. Only the approved worker receives the application
 archive. The installer verifies the archive digest before extracting it.
+The installer caches the verified runtime archive under the current
+account's local application data and checks its digest on every retry.
+If approval succeeds but the fleet listener is unreachable, confirm
+the worker can reach the advertised mTLS address. The HTTPS dashboard
+alone cannot carry this connection. Repeat setup with a new code after
+restoring connectivity. Failed setup removes the unclaimed identity.
 Docker, Python and a separate OpenSSL installation are unnecessary.
 An existing OTP 27 installation can be selected with `-ErlPath` and
 the full path to its `erl.exe`. Keep the matching `escript.exe` beside it.

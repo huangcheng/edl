@@ -48,15 +48,55 @@ Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Install-EdlArchive([string] $Uri, [string] $Digest, [string] $Destination, [int] $Redirects) {
     $zip = Join-Path $root 'package.zip'
+    # Keep only the published runtime in the cache. Failed enrollment
+    # removes the entire installation, including the unclaimed identity.
+    $cache = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'edl-worker-cache'
+    $cached = Join-Path $cache ($Digest + '.zip')
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $zip -MaximumRedirection $Redirects -TimeoutSec 600
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $Digest) {
-            throw 'Package checksum mismatch. Refresh Fleet and try again.'
+        if ([IO.File]::Exists($cached)) {
+            try { [IO.File]::Copy($cached, $zip) } catch { [IO.File]::Delete($zip) }
+        }
+        if ([IO.File]::Exists($zip) -and (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -eq $Digest) {
+            Write-Output 'Using verified cached runtime.'
+        } else {
+            [IO.File]::Delete($zip)
+            Write-Output 'Downloading and verifying the portable Windows runtime...'
+            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $zip -MaximumRedirection $Redirects -TimeoutSec 600
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $Digest) {
+                throw 'Package checksum mismatch. Refresh Fleet and try again.'
+            }
+            try {
+                $null = [IO.Directory]::CreateDirectory($cache)
+                [IO.File]::Copy($zip, $cached, $false)
+            } catch { Write-Warning 'Runtime cache unavailable. Continuing installation.' }
         }
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Destination)
     } finally {
         [IO.File]::Delete($zip)
     }
+}
+
+function Get-EdlJoinFailure([string] $Address) {
+    # Probe only after the real mTLS join fails. A TCP connection alone
+    # never authorizes enrollment and must not replace certificate checks.
+    $endpoint = $null
+    if (-not [Uri]::TryCreate('tcp://' + $Address, [UriKind]::Absolute, [ref] $endpoint) -or
+        $endpoint.Port -le 0 -or $endpoint.UserInfo -or $endpoint.AbsolutePath -ne '/') {
+        return 'Enrollment failed. Check the controller fleet address.'
+    }
+    $socket = [Net.Sockets.TcpClient]::new()
+    try {
+        $connection = $socket.ConnectAsync($endpoint.DnsSafeHost, $endpoint.Port)
+        if ($connection.Wait(5000) -and $socket.Connected) {
+            return 'Fleet listener reachable, but enrollment failed. Check the server certificate, clock and approval.'
+        }
+    } catch {
+        if ($_.Exception.GetBaseException() -is [Net.Sockets.SocketException] -and
+            $_.Exception.GetBaseException().SocketErrorCode -eq [Net.Sockets.SocketError]::HostNotFound) {
+            return 'Cannot resolve the fleet listener. Check DNS and the advertised fleet address.'
+        }
+    } finally { $socket.Dispose() }
+    return 'Fleet listener unreachable. Dashboard approval succeeded. Check the network and firewall, then run setup again.'
 }
 
 function Invoke-EdlAction([string] $Action, [hashtable] $Variables = @{}) {
@@ -84,7 +124,7 @@ function Invoke-EdlAction([string] $Action, [hashtable] $Variables = @{}) {
         $null = $stdout.GetAwaiter().GetResult()
         $null = $stderr.GetAwaiter().GetResult()
         if ($proc.ExitCode -ne 0) {
-            if ($Action -eq 'join') { throw 'Enrollment failed. Check connectivity to the fleet listener and its certificate.' }
+            if ($Action -eq 'join') { throw (Get-EdlJoinFailure $Variables.EDL_CONTROL_ADDR) }
             throw 'Cannot run the native worker. Check the Erlang runtime and the Visual C++ runtime.'
         }
     } finally { $proc.Dispose() }
@@ -108,6 +148,7 @@ function Request-EdlPairing {
 $handler = New-Object System.Net.Http.HttpClientHandler
 $handler.AllowAutoRedirect = $false
 $handler.UseCookies = $false
+if ($origin.IsLoopback) { $handler.UseProxy = $false }
 $client = [System.Net.Http.HttpClient]::new($handler)
 $client.Timeout = [TimeSpan]::FromSeconds(25)
 $client.MaxResponseContentBufferSize = 4194304
@@ -128,7 +169,6 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Cannot protect worker files.' }
     }
     if (-not $ErlPath) {
-        Write-Output 'Downloading and verifying the portable Windows runtime...'
         $runtime = Join-Path $root 'runtime'
         Install-EdlArchive 'https://github.com/erlang/otp/releases/download/OTP-27.3.4.21/otp_win64_27.3.4.21.zip' '2859708c815e52ef8365da50925a97861286d6de0849c243b50f36e2cd85bd93' $runtime 5
         $ErlPath = Join-Path $runtime 'bin\erl.exe'
