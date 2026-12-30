@@ -3,7 +3,19 @@
 %% application env key, so sys.config remains the source of defaults.
 -module(edl_config).
 
--export([apply/0, configure_logging/0, to_bootstrap/1, to_host_check/1]).
+-export([apply/0, configure_logging/0, to_bootstrap/1, to_host_check/1, fleet_role/0]).
+
+%% The engine starts before the API. Resolve the role in the common layer
+%% so a controller never binds a peer socket, even briefly during boot.
+fleet_role() ->
+    Enabled = application:get_env(edl_fleet,enabled,false),
+    case {Enabled,application:get_env(edl_fleet,role,standalone)} of
+        {E,R} when is_boolean(E), (R =:= standalone orelse R =:= <<"standalone">>) -> standalone;
+        {true,R} when R =:= control_only; R =:= <<"control_only">> -> control_only;
+        {true,R} when R =:= control; R =:= <<"control">> -> control;
+        {true,R} when R =:= node; R =:= <<"node">> -> node;
+        _ -> error(invalid_fleet_role)
+    end.
 
 apply() ->
     lists:foreach(fun apply_one/1, [
@@ -69,6 +81,7 @@ apply() ->
         {edl_fleet, max_fleet_peers, "EDL_FLEET_MAX_FLEET_PEERS", fun to_int/1},
         {edl_fleet, max_transfers_per_node, "EDL_FLEET_MAX_TRANSFERS", fun to_int/1},
         {edl_fleet, tls_dir, "EDL_FLEET_TLS_DIR", fun to_bin/1},
+        {edl_fleet, pairing_address, "EDL_FLEET_PAIRING_ADDRESS", fun to_bin/1},
         {edl_fleet, labels, "EDL_FLEET_LABELS", fun to_bin/1},
         {edl_fleet, name, "EDL_FLEET_NAME", fun to_bin/1},
         {edl_fleet, join_token, "EDL_FLEET_JOIN_TOKEN", fun to_bin/1},

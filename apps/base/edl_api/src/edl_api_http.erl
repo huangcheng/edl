@@ -28,6 +28,7 @@ init([]) ->
             {"/api/fleet/nodes/:id/fs", edl_api_fs, remote},
             {"/api/fleet/nodes/:id", edl_api_fleet, node},
             {"/api/fleet/tokens", edl_api_fleet, tokens},
+            {"/api/fleet/pair", edl_api_fleet, pair},
             {"/api/health", edl_api_health, #{}},
             {"/api/config", edl_api_config, #{}},
             {"/api/downloads", edl_api_downloads, #{}},
@@ -38,7 +39,10 @@ init([]) ->
             {"/api/openapi.json", cowboy_static, {priv_file, edl_api, "openapi.json"}}
         ] ++ mcp_routes()}
     ]),
+    %% EventSource clients only read. Count outgoing heartbeats as activity
+    %% so Cowboy keeps a healthy stream open across idle download periods.
     Protocol = #{env => #{dispatch => Dispatch},
+                                   reset_idle_timeout_on_send => true,
                                    middlewares => [cowboy_router, edl_api_cors,
                                                    edl_api_auth, edl_api_default_ct,
                                                    cowboy_handler]},

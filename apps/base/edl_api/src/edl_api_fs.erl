@@ -24,7 +24,11 @@ browse(Req,Mode) ->
             edl_fleet_registry:request(cowboy_req:binding(id,Req),fs_list,Args);
         {remote,control,_} -> {error,invalid_path};
         {remote,_,_} -> {error,fleet_disabled};
-        _ -> edl_fleet_fs:browse(Path)
+        _ ->
+            case edl_config:fleet_role() of
+                control_only -> {error,control_only};
+                _ -> edl_fleet_fs:browse(Path)
+            end
     end,
     case Result of
         {ok,Data} ->

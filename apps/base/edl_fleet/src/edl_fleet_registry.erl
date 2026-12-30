@@ -117,14 +117,16 @@ handle_call(tokens,_,S) ->
     Tokens = active_tokens(S),
     Info = [maps:with([id,expires_at],T) || #{used := false} = T <- maps:values(Tokens)],
     {reply,{ok,Info},S#{tokens := Tokens}};
-handle_call(mint,_,#{max_tokens := Max,ttl := TTL} = S) ->
+handle_call(mint,From,S) -> handle_call({mint,unbound},From,S);
+handle_call({mint,Binding},_,#{max_tokens := Max,ttl := TTL} = S) ->
     Tokens = active_tokens(S),
     case map_size(Tokens) < Max of
         true ->
             Token = hex(32),
             T = #{id => hex(16),expires_at => erlang:system_time(second)+TTL},
             Key = crypto:hash(sha256,Token),
-            {reply,{ok,T#{token => Token}},S#{tokens := Tokens#{Key => T#{used => false}}}};
+            Stored = T#{used => false,binding => Binding},
+            {reply,{ok,T#{token => Token}},S#{tokens := Tokens#{Key => Stored}}};
         false -> {reply,{error,fleet_full},S}
     end;
 handle_call({get,Id},_,S) ->
@@ -172,6 +174,8 @@ admit(#{id := Id} = N,Token,Cert,From,#{tokens := Tokens,max_nodes := Max} = S) 
                 undefined -> {reply,{error,invalid_token},S};
                 #{used := true} -> {reply,{error,used_token},S};
                 #{expires_at := E} when E =< Now -> {reply,{error,expired_token},S};
+                #{binding := B} when B =/= unbound, B =/= {Cert,map_get(name,N)} ->
+                    {reply,{error,invalid_token},S};
                 _ when length(All) >= Max -> {reply,{error,fleet_full},S};
                 _ ->
                     New = N#{cert => Cert,drained => false,revoked => false,tasks => 0,connected => false},

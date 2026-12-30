@@ -83,13 +83,15 @@ completed task. Only the active magnet should be started again.
 |---|---|---|---|
 | standalone | `standalone` (default) | today's daemon; no fleet listener | as today |
 | control | `control` | control listener, node registry, placement, tokens, relay/proxy, plus a local engine for control-local tasks | full API + `/api/fleet/*` |
+| dedicated controller | `control_only` | controller API, events, registry and placement. No local transfer engine or data relay | fleet and remote tasks. Local filesystem and engine settings return 403 |
 | node | `node` | local engine + fleet agent; dials the control | loopback only, or disabled |
 
 `standalone` is today's behaviour unchanged: fleet routes answer
 `503 fleet_disabled` and `node`/`delegate_*` task fields are rejected with
-`400 fleet_disabled`. `control` and `node` require `edl_fleet.enabled =
-true`; boot refuses otherwise (loud, not silent). A control plane keeps a
-local engine so one device can be control + worker without a fleet.
+`400 fleet_disabled`. All other roles require `edl_fleet.enabled = true`.
+The `control_only` role suppresses relay even if enabled in configuration.
+The controller receives task specifications, including torrent metainfo,
+and retains placement state. Workers own the file contents and peer sockets.
 
 ## 4. Control mesh
 
@@ -235,9 +237,9 @@ Rules:
 - `node` xor `node_labels`; `delegate_to` xor `delegate_labels`. Owner
   and delegation fields are independent: delegation picks an executor for
   a task that still belongs to its owner.
-- No owner field → the task runs where the API accepted it
-  (control-local on the control plane; the node itself on a node's
-  loopback API). No delegation field → executor = owner.
+- Without an owner field, a dedicated controller selects an eligible
+  worker using an empty label selector. Other roles run the task locally.
+  Without delegation or a matching egress rule, the owner executes the task.
 - Candidates must be online, not drained, protocol-capable and under
   capacity. Tie-break: fewest active tasks relative to capacity, then
   lowest node id.

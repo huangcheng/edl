@@ -11,7 +11,7 @@
   "security": [{"bearerAuth": []}],
   "paths": {
     "/api/fs": {
-      "get": {"summary": "Browse configured local roots or list a directory", "parameters": [{"name":"path","in":"query","schema":{"type":"string"}}],
+      "get": {"summary": "Browse local roots or list a directory (403 on a dedicated controller)", "parameters": [{"name":"path","in":"query","schema":{"type":"string"}}],
         "responses": {"200":{"description":"Roots or bounded directory listing"},"400":{"description":"Invalid path"},"403":{"description":"Outside roots"},"404":{"description":"Missing directory"},"429":{"description":"Browse rate exceeded"}}}
     },
     "/api/fleet/nodes/{id}/fs": {
@@ -23,12 +23,16 @@
       "get": {"summary": "Fleet summary", "responses": {"200":{"description":"Summary","content":{"application/json":{"schema":{"$ref":"#/components/schemas/FleetSummary"}}}},"503":{"description":"Fleet disabled"}}}
     },
     "/api/fleet/nodes": {
-      "get": {"summary":"List fleet nodes","responses":{"200":{"description":"Known nodes"},"503":{"description":"Fleet disabled"}}}
+      "get": {"summary":"List fleet nodes","responses":{"200":{"description":"Controller role and enrolled workers","content":{"application/json":{"schema":{"type":"object","properties":{"role":{"type":"string","enum":["control","control_only"]},"nodes":{"type":"array","items":{"$ref":"#/components/schemas/FleetNode"}}}}}}},"503":{"description":"Fleet disabled"}}}
     },
     "/api/fleet/nodes/{id}": {
       "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string","pattern":"^[a-f0-9]{32}$"}}],
       "get":{"summary":"Inspect a fleet node","responses":{"200":{"description":"Node","content":{"application/json":{"schema":{"$ref":"#/components/schemas/FleetNode"}}}},"404":{"description":"Unknown node"},"503":{"description":"Fleet disabled"}}},
       "patch":{"summary":"Change labels, drain, or revoke a node","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"drained":{"type":"boolean"},"revoked":{"const":true},"labels":{"type":"object","additionalProperties":{"type":"string"}}}}}}},"responses":{"200":{"description":"Updated node"},"400":{"description":"Invalid changes"},"404":{"description":"Unknown node"},"503":{"description":"Fleet disabled"}}}
+    },
+    "/api/fleet/pair": {
+      "get":{"summary":"Check whether worker signing is enabled","responses":{"200":{"description":"Pairing capability"},"503":{"description":"Fleet disabled"}}},
+      "post":{"summary":"Issue a worker certificate and one-use enrollment grant","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["name","public_key"],"properties":{"name":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$"},"public_key":{"type":"string","description":"Base64 PKCS#1 DER RSA-2048 public key with exponent 65537"}}}}}},"responses":{"201":{"description":"Worker certificate, fleet CA, controller address, name and certificate-bound grant"},"400":{"description":"Invalid name or key"},"503":{"description":"Pairing unavailable"}}}
     },
     "/api/fleet/tokens": {
       "get":{"summary":"List unspent unexpired token IDs","responses":{"200":{"description":"Token metadata only"},"503":{"description":"Fleet disabled"}}},
@@ -41,9 +45,9 @@
       "get": {"summary": "This document", "security": [], "responses": {"200": {"description": "OpenAPI JSON", "content": {"application/json": {}}}}}
     },
     "/api/config": {
-      "get": {"summary": "Global bandwidth limits", "responses": {"200": {"description": "Config", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Config"}}}}}},
+      "get": {"summary": "Local engine settings (403 on a dedicated controller). Global bandwidth limits", "responses": {"200": {"description": "Config", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Config"}}}}}},
       "patch": {
-        "summary": "Update global bandwidth limits (applies to new downloads)",
+        "summary": "Local engine settings (403 on a dedicated controller). Update global bandwidth limits (applies to new downloads)",
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Config"}}}},
         "responses": {"200": {"description": "Updated config", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Config"}}}}, "400": {"$ref": "#/components/responses/BadRequest"}}
       }

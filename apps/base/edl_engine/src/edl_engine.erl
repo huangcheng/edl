@@ -67,6 +67,14 @@ unsubscribe() ->
     edl_events:unsubscribe().
 
 call(Request) ->
+    case {edl_config:fleet_role(),Request} of
+        {control_only,list} -> [];
+        {control_only,{status,_}} -> {error,not_found};
+        {control_only,_} -> {error,control_only};
+        _ -> session_call(Request)
+    end.
+
+session_call(Request) ->
     try
         gen_server:call(edl_engine_session, Request, 60000)
     catch

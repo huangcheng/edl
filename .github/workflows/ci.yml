@@ -109,6 +109,15 @@ jobs:
           Set-Content $Config $Settings -Encoding utf8NoBOM
           ./packaging/windows/test-service.ps1
 
+      - name: Verify portable Windows worker packaging and installer safeguards
+        shell: pwsh
+        run: |
+          escript packaging/windows/build-worker.escript
+          if ($LASTEXITCODE -ne 0) { throw "Worker package failed." }
+          python packaging/windows/check-worker.py _build/windows-worker.zip
+          if ($LASTEXITCODE -ne 0) { throw "Worker package scan failed." }
+          python packaging/windows/test-native.py _build/windows-worker.zip
+
       - name: Verify Windows fleet enrollment and reconnect
         shell: pwsh
         run: python packaging/test-release.py --enrollment-only

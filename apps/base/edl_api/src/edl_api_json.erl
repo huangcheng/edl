@@ -81,6 +81,7 @@ utf8(Other) ->
 
 status_for(rate_limited) -> 429;
 status_for(outside_roots) -> 403;
+status_for(control_only) -> 403;
 status_for(fleet_disabled) -> 503;
 status_for(node_unavailable) -> 503;
 status_for(node_not_found) -> 404;

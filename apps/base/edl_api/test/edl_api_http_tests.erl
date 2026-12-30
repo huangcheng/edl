@@ -757,6 +757,8 @@ review_followups(Port) ->
 %% metadata -> checking -> downloading -> seeding sequence (metadata fetched
 %% from a peer) is asserted on the engine's event bus (edl_engine_tests).
 sse_transitions(Port) ->
+    ?assertMatch(#{reset_idle_timeout_on_send := true},
+                 ranch:get_protocol_options(edl_api_http)),
     {ok, StateDir} = application:get_env(edl_engine, state_dir),
     PieceLength = 32768,
     Data = crypto:strong_rand_bytes(65536),
@@ -1015,7 +1017,8 @@ await_verified(Id,N) ->
 folders(Port,Dir) ->
     [begin
         {503,#{<<"error">> := <<"fleet_disabled">>}} = get(Port,Path)
-     end || Path <- ["/api/fleet","/api/fleet/nodes","/api/fleet/nodes/a","/api/fleet/tokens"]],
+     end || Path <- ["/api/fleet","/api/fleet/nodes","/api/fleet/nodes/a","/api/fleet/tokens","/api/fleet/pair"]],
+    {503,_} = post(Port,"/api/fleet/pair","application/json",<<"{}">>,[]),
     Body = json:encode(#{url => <<"https://example.invalid/file">>,node => <<"unknown">>}),
     {400,#{<<"error">> := <<"fleet_disabled">>}} = post(Port,"/api/downloads","application/json",Body,[]),
     Root = filename:join(Dir,<<"browse">>),

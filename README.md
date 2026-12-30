@@ -250,10 +250,11 @@ which handler owns it.
 | GET | `/api/health` | liveness probe |
 | GET | `/api/fs` | Folder picker roots, or a capped listing with `?path=` inside a configured root |
 | GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
-| GET | `/api/fleet/nodes` | Nodes with connection state, capacity, protocols and labels |
+| GET | `/api/fleet/nodes` | Controller role and workers with connection state, capacity, protocols and labels |
 | GET | `/api/fleet/nodes/:id/fs` | Browse the member's configured roots or supply `?path=` |
 | GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |
 | GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |
+| GET/POST | `/api/fleet/pair` | Check pairing availability or sign an approved worker key and return a certificate-bound enrollment grant |
 | GET | `/api/openapi.json` | OpenAPI 3.1 description |
 | GET/PATCH | `/api/config` | download folder and global bandwidth limits (KiB/s; 0 = unlimited; applies to downloads added afterwards) |
 | GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
@@ -263,7 +264,7 @@ which handler owns it.
 | GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
 | POST | `/api/downloads/:id/pause` | pause |
 | POST | `/api/downloads/:id/resume` | resume |
-| GET | `/api/events` | Server-Sent Events stream |
+| GET | `/api/events` | Server-Sent Events stream with 15-second keepalives that reset the HTTP idle timeout |
 
 Add a BitTorrent download:
 
@@ -413,6 +414,20 @@ requires a bearer token and TLS or an explicitly trusted private proxy.
 The [operations guide](docs/operations.md#fleet-enrollment) describes
 certificate creation, enrollment and limits.
 
+For a **dedicated controller**, set `EDL_FLEET_ENABLED=true` and
+`EDL_ROLE=control_only` along with the normal controller TLS and API
+settings. Run each download worker with `EDL_ROLE=node`. Only workers
+download, store and seed files. The controller starts no download session,
+peer listeners, DHT, eDonkey services or file relay. It handles control
+traffic including URLs, torrent metadata, placement records and status.
+Worker-to-worker transfers require a direct connection.
+
+In this mode, `/api/fleet` and `/api/fleet/nodes` report
+`role: "control_only"`. Local `/api/fs` and `/api/config` operations
+return `403 control_only`. Use the worker folder picker and configure
+download defaults on each worker. Changing the server role requires a
+restart. Existing local files and jobs are not migrated.
+
 | Key | Default | Environment override |
 | --- | --- | --- |
 | `edl_fleet.enabled` | false | `EDL_FLEET_ENABLED` |
@@ -431,6 +446,7 @@ certificate creation, enrollment and limits.
 | `edl_fleet.control_listen` | loopback, port 37879 | `EDL_FLEET_CONTROL_LISTEN` |
 | `edl_fleet.control_addr` | from join | `EDL_CONTROL_ADDR` |
 | `edl_fleet.tls_dir` | `./fleet` | `EDL_FLEET_TLS_DIR` |
+| `edl_fleet.pairing_address` | disabled | `EDL_FLEET_PAIRING_ADDRESS` sets the worker-reachable control address and opts in to [online issuance](docs/operations.md#docker-worker-pairing) |
 | `edl_fleet.name` | edl | `EDL_FLEET_NAME` |
 | `edl_fleet.labels` | empty | `EDL_FLEET_LABELS` as comma-separated key=value pairs |
 | `edl_fleet.token_ttl` | 600 seconds | `EDL_FLEET_TOKEN_TTL` |
@@ -500,8 +516,10 @@ Set `EDL_FLEET_DATA_ENABLED=true` on both members for proxy and fetch-back.
 
 On the control API, add `"node":"<member-id-or-name>"` or
 `"node_labels":{"role":"worker"}` to a JSON download request. A selector
-chooses the least loaded eligible member. Omit both fields for local
-execution. The control merges member snapshots with its own downloads.
+chooses the least loaded eligible member. Without either field,
+`control_only` selects the least loaded eligible worker or returns
+`409 no_node_match`. The combined `control` role defaults to local
+execution and merges member snapshots with its own downloads.
 Use `?node=<owner-id>` for detail, files, pause, resume, limits and removal.
 Ambiguous IDs return 409. An unknown target returns 404. A drained,
 offline or full target returns 409. An unreachable member returns 503 for
@@ -601,6 +619,9 @@ clients (e.g. transmission-daemon) are planned for CI.
 - **Bandwidth limits apply to new downloads** when changed globally; use the
   per-download endpoint for running ones. Upload limits apply to BitTorrent and ed2k.
 - **API without TLS**: terminate TLS at a reverse proxy for remote use.
+- **[Native Windows worker](docs/operations.md#native-windows-worker)** —
+  choose **Windows native** in Fleet for PowerShell setup, a portable
+  runtime and a per-user task that starts at sign-in.
 - **Windows service**: scripts are provided in `packaging/windows/`; verify
   on a real Windows host before deployment.
 
@@ -628,7 +649,7 @@ Detailed stage plans, specs and acceptance criteria:
 9. ✅ **M10 optional** — web seeds, IPv6 transport and explicit FTPS are integrated. uTP and MSE/PE are opt-in. Peer obfuscation, credits and native part migration have tests. Server obfuscation has a loopback login test. Kad TCP, UDP and buddy callbacks pass on loopback. The aMule test verifies signed credits.
 10. **M11 distributed fleet** — control plane + nodes over an authenticated
     mTLS control mesh, placement, static HTTP/FTP peers and managed exchange.
-    Relay, delegation and encrypted recovery have packaged loopback tests. Windows enrollment is deferred. See [docs/FLEET.md](docs/FLEET.md).
+    Relay, delegation and encrypted recovery have packaged loopback tests. Native Windows verification is pending. See [docs/FLEET.md](docs/FLEET.md).
 11. ✅ **M12 MCP server** — agent management over MCP 2026-07-28 (Streamable
     HTTP, dual-era legacy support): download and configuration tools,
     `edl://` resources and subscription streams. Design:

@@ -1,7 +1,8 @@
 %% Release extension. No secrets or local paths in command output.
 %% Invoke OpenSSL directly, without constructing a shell command.
 -module(edl_fleet_cli).
--export([main/0,run/1]).
+-export([main/0,run/1,pairing_enabled/0,pair/1]).
+-include_lib("public_key/include/public_key.hrl").
 
 main() ->
     case run(init:get_plain_arguments()) of
@@ -51,6 +52,71 @@ options([K,V|Rest],O) when K =:= "--dir"; K =:= "--host"; K =:= "--name";
 
 valid_name(Name) ->
     re:run(Name,"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$",[{capture,none}]) =:= match.
+
+%% The authenticated controller handler runs in a request process. Never
+%% forward a worker-supplied subject or X.509 extensions to the signer.
+pairing_enabled() ->
+    try
+        {ok,Address} = application:get_env(edl_fleet,pairing_address),
+        {_,P} = edl_fleet:address(Address),
+        Dir = application:get_env(edl_fleet,tls_dir,<<"./fleet">>),
+        P > 0 andalso filelib:is_regular(filename:join(Dir,"ca-key.pem"))
+            andalso os:find_executable("openssl") =/= false
+    catch _:_ -> false end.
+
+pair(M) ->
+    case pairing_enabled() of
+        false -> {error,fleet_disabled};
+        true ->
+            case pairing_key(M) of
+                {ok,Name,Pem} ->
+                    try sign_worker(Name,Pem)
+                    catch _:_ -> {error,node_unavailable} end;
+                error -> {error,invalid_request}
+            end
+    end.
+
+pairing_key(#{<<"name">> := Name,<<"public_key">> := Data} = M)
+        when map_size(M) =:= 2,is_binary(Name),is_binary(Data),byte_size(Data) =< 400 ->
+    try
+        true = valid_name(Name) andalso binary:match(Name,<<"\n">>) =:= nomatch,
+        Key = #'RSAPublicKey'{modulus = N,publicExponent = 65537} =
+            public_key:der_decode('RSAPublicKey',base64:decode(Data)),
+        true = N >= (1 bsl 2047) andalso N < (1 bsl 2048) andalso N rem 2 =:= 1,
+        Pem = public_key:pem_encode([public_key:pem_entry_encode('SubjectPublicKeyInfo',Key)]),
+        {ok,Name,Pem}
+    catch _:_ -> error end;
+pairing_key(_) -> error.
+
+sign_worker(Name,Pem) ->
+    {ok,Address} = application:get_env(edl_fleet,pairing_address),
+    Dir = filename:absname(application:get_env(edl_fleet,tls_dir,<<"./fleet">>)),
+    State = application:get_env(edl_engine,state_dir,<<"./state">>),
+    Serial = binary:encode_hex(crypto:strong_rand_bytes(16)),
+    Work = filename:join(State,<<"pair-",Serial/binary>>),
+    ok = file:make_dir(Work),
+    try
+        ok = file:change_mode(Work,8#700),
+        ok = file:write_file(filename:join(Work,"public.pem"),Pem,[exclusive]),
+        Ext = <<"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=DNS:fleet-data.invalid\n">>,
+        ok = file:write_file(filename:join(Work,"leaf.cnf"),Ext,[exclusive]),
+        CA = filename:join(Dir,"ca.pem"),
+        ok = invoke(openssl(),Work,["x509","-new","-force_pubkey","public.pem",
+                    "-subj","/CN=edl-worker","-days","365","-sha256",
+                    "-CA",CA,"-CAkey",filename:join(Dir,"ca-key.pem"),
+                    "-set_serial","0x" ++ binary_to_list(Serial),
+                    "-extfile","leaf.cnf","-out","node.pem"]),
+        {ok,Cert} = file:read_file(filename:join(Work,"node.pem")),
+        {ok,Authority} = file:read_file(CA),
+        [{'Certificate',Der,_}] = public_key:pem_decode(Cert),
+        Pin = binary:encode_hex(crypto:hash(sha256,Der),lowercase),
+        case edl_fleet_registry:call({mint,{Pin,Name}}) of
+            {ok,#{token := Token}} ->
+                {ok,#{name => Name,control => Address,ca => Authority,certificate => Cert,token => Token}};
+            Error -> Error
+        end
+    after file:del_dir_r(Work) end.
 
 openssl() ->
     case os:find_executable("openssl") of false -> throw(no_openssl); P -> P end.

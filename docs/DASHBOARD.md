@@ -63,9 +63,10 @@ edl-dashboard BFF (FastAPI)
 edl daemon (standalone) or control plane (fleet, M11)
 ```
 
-- The BFF is stateless apart from signed sessions: it holds the edl token,
-  shapes UI-friendly responses, fans out one upstream SSE subscription to
-  many browsers, and maps edl errors to UI errors.
+- The BFF holds the edl token, shapes UI-friendly responses, fans out one
+  upstream SSE subscription to many browsers and maps edl errors to UI
+  errors. When pairing is enabled it keeps up to 64 requests in memory
+  for five minutes. Restarting the dashboard cancels pending approvals.
 - In fleet mode the BFF points at the control plane; fleet endpoints 503
   on a standalone daemon and the UI hides fleet views gracefully.
 - The SPA is built statically and served by the same FastAPI process in
@@ -83,7 +84,7 @@ uv lockfile.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | BFF + upstream reachability |
-| POST | `/api/session` | log in with the edl token (or dashboard password) |
+| POST | `/api/session` | sign in with the dashboard username and password |
 | DELETE | `/api/session` | log out |
 | GET | `/api/downloads` | list (fleet-aware merge from upstream) |
 | POST | `/api/downloads` | add (URL/base64 torrent, dir, peers, placement fields) |
@@ -94,12 +95,17 @@ uv lockfile.
 | GET/PATCH | `/api/config` | global config |
 | GET | `/api/fleet/nodes` | nodes (fleet enabled only) |
 | GET/PATCH | `/api/fleet/nodes/{id}` | node detail, drain, labels |
+| GET/POST | `/api/fleet/pair` | inspect installer availability and digests (`powershell_sha256`, `native_sha256`, `worker_sha256`) or approve a pending worker code with an operator session |
+| GET | `/worker/install.py` | public Python installer for Docker workers on Linux and macOS |
+| GET | `/worker/install.ps1` | public PowerShell installer for Docker Desktop in Linux container mode |
+| GET | `/worker/install-native.ps1` | optional PowerShell installer for [native Windows workers](operations.md#native-windows-worker) |
+| POST | `/worker/pair` | worker polling with proof, public key and optional `native` flag, 1 KiB request limit. Only a successful native claim includes the application package |
 | GET | `/api/fs` | directory listing for the picker (`node` optional; roots/listing) |
 | GET | `/api/events` | SSE stream (cookie auth) |
 | GET | `/api/version` | BFF/edl versions |
 
-**Auth.** Login accepts the edl bearer token (or a dashboard password that
-maps to it); the BFF creates a signed HttpOnly session (`SameSite=Strict`,
+**Auth.** Local login requires the dashboard operator's username and password.
+The BFF creates a signed HttpOnly session (`SameSite=Strict`,
 `Secure` under TLS) and keeps the token server-side. Every mutation
 requires a CSRF token. Reverse-proxy authentication (trusted header) is an
 alternative mode for private deployments. The SPA never sees the edl
@@ -132,8 +138,18 @@ Vitest + Testing Library, Playwright for E2E, ESLint + Prettier.
   navigation, client-side filter, recent folders, virtualized list and an
   offline-node state. The same picker targets the local daemon in
   standalone mode; paths are opaque strings from the API.
-- **Fleet:** node list/detail, labels, capacity, drain/undrain; hidden
-  with a clear empty state when the fleet is disabled.
+- **Fleet** shows the controller, worker connectivity, last check-ins and
+  free download slots. Each worker offers scoped downloads, key/value
+  placement labels and pause/resume assignments (drain/undrain).
+  [Docker pairing](operations.md#docker-worker-pairing) and the manual
+  [release CLI](operations.md#fleet-enrollment) keep enrollment secrets
+  outside the browser. The dashboard tracks
+  the live event feed independently of worker health. Standalone mode
+  hides Fleet.
+- With `EDL_ROLE=control_only`, the controller is excluded from download
+  destinations. The picker selects an available worker and keeps the
+  selected folder tied to that worker. Settings explains where to configure
+  worker defaults. The UI disables submission when no worker is available.
 - **Settings:** download dir, remember-last-dir, global limits.
 - **Events:** live event log from SSE with filtering.
 
@@ -167,10 +183,14 @@ family (deep-ink frame, cool-gray workspace, single accent).
 | `EDL_URL` | `http://127.0.0.1:37878` | upstream edl/control plane |
 | `EDL_TOKEN` | — | edl bearer token (server-side) |
 | `DASHBOARD_SECRET` | — | session-signing secret |
-| `DASHBOARD_PASSWORD` | — | optional login password mapped to the token |
+| `DASHBOARD_USERNAME` | — | operator name required for local sign-in |
+| `DASHBOARD_PASSWORD` | — | dashboard password required for local sign-in |
 | `DASHBOARD_BIND` | `127.0.0.1:8080` | BFF bind |
 | `DASHBOARD_ALLOWED_ORIGINS` | same-origin | extra browser origins |
 | `DASHBOARD_SESSION_TTL` | `86400` | seconds |
+| `DASHBOARD_NATIVE_WORKER` | disabled | set to `1` for native-only pairing with a staged Windows worker package |
+| `DASHBOARD_WORKER_IMAGE` | disabled | trusted worker image available on the target Docker host |
+| `DASHBOARD_WORKER_NETWORK` | Docker default | optional shared network for local tests |
 | `DASHBOARD_TRUSTED_PROXY_AUTH` | `false` | accept reverse-proxy identity |
 | `DASHBOARD_SSE_QUEUE` | `100` | per-client bounded queue |
 

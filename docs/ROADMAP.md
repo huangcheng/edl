@@ -970,7 +970,20 @@ fleet path uses M8.
       join, hello labels/capacity, kill → `node_lost`, restart → same
       identity re-admitted; drain/undrain honoured by placement; join
       tooling (`edl fleet init|issue|join`) produces a working fleet.
-- [ ] A Windows node completes the same join flow (deferred).
+- [x] Optional [Docker worker pairing](operations.md#docker-worker-pairing)
+      with a locally generated worker key, dashboard approval, explicit
+      online issuance and a certificate-bound grant. The dashboard supports
+      Python and PowerShell installers for Linux containers. The Docker test
+      verifies worker identity across restart with either installer.
+- [x] Dedicated `control_only` role with worker-only placement, no transfer
+      services or relay on the controller, and no local fallback when
+      workers are unavailable. The combined `control` role remains available.
+- [x] [Native Windows installer](operations.md#native-windows-worker) with
+      a portable runtime, operator-approved package delivery and sign-in
+      task. PowerShell on a portable OTP host passed pairing, reconnect,
+      download and checksum rejection tests.
+- [ ] Confirm the portable runtime, per-user permissions, sign-in task
+      and reconnect on an actual Windows x64 host.
 - [x] With recovery enabled, restarting both roles replays a missing active
       direct task. The completed task stays lost. The member checkpoint
       excludes replay data. Changed keys and altered entries fail closed.

@@ -110,7 +110,15 @@ run(Node,Id,Action) ->
     end.
 
 add(Type,Data,Opts) ->
-    case edl_fleet:role() of
+    case edl_config:fleet_role() of
+        control_only ->
+            %% An empty label selector uses the normal eligible worker
+            %% ranking. Failure to find a worker must never start a local job.
+            Target = case maps:get(target,Opts,local) of
+                local -> #{};
+                T -> T
+            end,
+            place(Type,Data,Opts#{target => Target});
         control -> place(Type,Data,Opts);
         _ -> start(Type,Data,Opts)
     end.
@@ -131,7 +139,13 @@ place(Type,Data,Opts) ->
                 _ -> none
             end,
             case edl_fleet_egress:plan(Owner,Protocol,Explicit,Rule,Nodes) of
-                local -> start(Type,Data,maps:remove(delegation,Opts));
+                local ->
+                    %% Pin the selected worker across rule evaluation and dispatch.
+                    TargetOpts = case Owner =:= Local of
+                        true -> Opts;
+                        false -> Opts#{target => Owner}
+                    end,
+                    start(Type,Data,maps:remove(delegation,TargetOpts));
                 {ok,Plan} -> delegate(Type,Data,Opts,Plan);
                 Error -> Error
             end;

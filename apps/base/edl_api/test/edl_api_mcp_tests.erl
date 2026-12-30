@@ -179,16 +179,17 @@ await_cleanup(N) ->
         _ -> timer:sleep(20),await_cleanup(N-1)
     end.
 
-fleet_control_test_() -> {timeout,60,fun control/0}.
+fleet_control_test_() -> {timeout,60,fun() -> with_control(control,fun control/1) end}.
+control_only_test_() -> {timeout,60,fun() -> with_control(control_only,fun control_only/1) end}.
 
-control() ->
+with_control(Role,Test) ->
     Dir = edl_api_test_support:mk_tmp_dir(),
     TLS = filename:join(Dir,<<"control">>),
     Token = binary:encode_hex(crypto:strong_rand_bytes(24)),
-    Settings = [{edl_fleet,enabled,true},{edl_fleet,role,control},{edl_fleet,tls_dir,TLS},
+    Settings = [{edl_fleet,enabled,true},{edl_fleet,role,Role},{edl_fleet,tls_dir,TLS},
                 {edl_fleet,control_listen,{{127,0,0,1},0}},
                 {edl_api,auth_token,Token},{edl_api,trusted_proxy,true},{edl_api,port,0},
-                {edl_mcp,enabled,true},{edl_mcp,fleet_admin,false},{edl_dht,enabled,false},
+                {edl_mcp,enabled,true},{edl_mcp,fleet_admin,false},{edl_dht,enabled,Role =:= control_only},
                 {edl_engine,download_dir,Dir},{edl_engine,state_dir,Dir},{edl_engine,listen_port,0}],
     try
         ok = edl_fleet_cli:run(["init","--dir",binary_to_list(TLS)]),
@@ -199,39 +200,62 @@ control() ->
         Port = edl_api_http:port(),
         put(auth,[{"authorization","Bearer "++binary_to_list(Token)}]),
         put(url,"http://127.0.0.1:"++integer_to_list(Port)++"/mcp"),
-        {200,#{<<"role">> := <<"control">>}} = rest(get,"",#{}),
-        {404,#{<<"error">> := <<"node_not_found">>}} = rest(get,"/nodes/unknown",#{}),
-        {201,#{<<"token">> := Join}} = rest(post,"/tokens",#{}),
-        {200,#{<<"tokens">> := Descriptors}} = rest(get,"/tokens",#{}),
-        ?assert(lists:all(fun(D) -> not maps:is_key(<<"token">>,D) end,Descriptors)),
-        Bundle = filename:join(TLS,<<"bundle-worker">>),
-        Addr = {"localhost",ranch:get_port(edl_fleet_ctl)},
-        NodeOpts = #{address => Addr,state_dir => Bundle,name => <<"worker">>,tls => edl_fleet:tls(Bundle),
-                     labels => #{},capacity => 4,token => Join},
-        {ok,N} = edl_fleet_node:start_link(NodeOpts),
-        try
-            Id = wait_node(100),
-            Path = "/nodes/" ++ binary_to_list(Id),
-            {200,#{<<"connected">> := true}} = rest(get,Path,#{}),
-            {200,#{<<"drained">> := true}} = rest(patch,Path,#{drained => true,labels => #{role => <<"worker">>}}),
-            Url = <<"ed2k://|file|abc.bin|3|a448017aaf21d8525fc10ae87aa6729d|/">>,
-            {409,#{<<"error">> := <<"node_drained">>}} = api(post,"/downloads",#{url => Url,node => Id}),
-            #{<<"nodes">> := [_]} = tool(<<"list_fleet_nodes">>,#{}),
-            #{<<"drained">> := true} = tool(<<"get_fleet_node">>,#{id => Id}),
-            Args = #{id => Id,drained => false},
-            {400,_,_} = modern(<<"tools/call">>,#{name => <<"drain_fleet_node">>,arguments => Args}),
-            application:set_env(edl_mcp,fleet_admin,true),
-            #{<<"drained">> := false} = tool(<<"drain_fleet_node">>,Args),
-            #{<<"contents">> := [_]} = result(<<"resources/read">>,#{uri => <<"edl://fleet/nodes">>}),
-            federation(Id,Path,Url),
-            {200,#{<<"revoked">> := true}} = rest(patch,Path,#{revoked => true})
-        after unlink(N),exit(N,shutdown) end
+        Test(TLS)
     after
         application:stop(edl_api),
         application:stop(edl_engine),
         [application:unset_env(A,K) || {A,K,_} <- Settings],
         edl_api_test_support:rm_rf(Dir)
     end.
+
+control_only(_) ->
+    ?assertEqual([edl_events],[Id || {Id,_,_,_} <- supervisor:which_children(edl_engine_sup)]),
+    ?assertEqual(undefined,whereis(edl_fleet_relay)),
+    ?assertEqual(undefined,ets:info(edl_downloads)),
+    {200,#{<<"role">> := <<"control_only">>}} = rest(get,"",#{}),
+    {200,#{<<"role">> := <<"control_only">>,<<"nodes">> := []}} = rest(get,"/nodes",#{}),
+    {200,#{<<"downloads">> := []}} = api(get,"/downloads",#{}),
+    {403,#{<<"error">> := <<"control_only">>}} = api(get,"/fs",#{}),
+    {403,_} = api(get,"/config",#{}),
+    {403,_} = api(patch,"/config",#{max_download_rate => 1}),
+    Magnet = <<"magnet:?xt=urn:btih:",(binary:copy(<<"1">>,40))/binary>>,
+    lists:foreach(fun(Body) ->
+        {409,#{<<"error">> := <<"no_node_match">>}} = api(post,"/downloads",Body)
+    end,[#{url => <<"https://example.invalid/file">>},#{magnet => Magnet},
+         #{torrent => base64:encode(<<"invalid">>)}]),
+    ?assertEqual({error,no_node_match},edl_api_mcp:execute(<<"add_download">>,#{<<"url">> => Magnet})),
+    ?assertEqual({error,control_only},edl_engine:add_magnet(Magnet,#{})),
+    ?assertEqual({error,control_only},edl_engine:resume(<<"missing">>)),
+    ?assertEqual(undefined,whereis(edl_engine_session)).
+
+control(TLS) ->
+    {200,#{<<"role">> := <<"control">>}} = rest(get,"",#{}),
+    {404,#{<<"error">> := <<"node_not_found">>}} = rest(get,"/nodes/unknown",#{}),
+    {201,#{<<"token">> := Join}} = rest(post,"/tokens",#{}),
+    {200,#{<<"tokens">> := Descriptors}} = rest(get,"/tokens",#{}),
+    ?assert(lists:all(fun(D) -> not maps:is_key(<<"token">>,D) end,Descriptors)),
+    Bundle = filename:join(TLS,<<"bundle-worker">>),
+    Addr = {"localhost",ranch:get_port(edl_fleet_ctl)},
+    NodeOpts = #{address => Addr,state_dir => Bundle,name => <<"worker">>,tls => edl_fleet:tls(Bundle),
+                 labels => #{},capacity => 4,token => Join},
+    {ok,N} = edl_fleet_node:start_link(NodeOpts),
+    try
+        Id = wait_node(100),
+        Path = "/nodes/" ++ binary_to_list(Id),
+        {200,#{<<"connected">> := true}} = rest(get,Path,#{}),
+        {200,#{<<"drained">> := true}} = rest(patch,Path,#{drained => true,labels => #{role => <<"worker">>}}),
+        Url = <<"ed2k://|file|abc.bin|3|a448017aaf21d8525fc10ae87aa6729d|/">>,
+        {409,#{<<"error">> := <<"node_drained">>}} = api(post,"/downloads",#{url => Url,node => Id}),
+        #{<<"nodes">> := [_]} = tool(<<"list_fleet_nodes">>,#{}),
+        #{<<"drained">> := true} = tool(<<"get_fleet_node">>,#{id => Id}),
+        Args = #{id => Id,drained => false},
+        {400,_,_} = modern(<<"tools/call">>,#{name => <<"drain_fleet_node">>,arguments => Args}),
+        application:set_env(edl_mcp,fleet_admin,true),
+        #{<<"drained">> := false} = tool(<<"drain_fleet_node">>,Args),
+        #{<<"contents">> := [_]} = result(<<"resources/read">>,#{uri => <<"edl://fleet/nodes">>}),
+        federation(Id,Path,Url),
+        {200,#{<<"revoked">> := true}} = rest(patch,Path,#{revoked => true})
+    after unlink(N),exit(N,shutdown) end.
 
 rest(Method,Path,Body) -> api(Method,"/fleet" ++ Path,Body).
 

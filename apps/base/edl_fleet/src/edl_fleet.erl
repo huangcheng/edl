@@ -4,11 +4,9 @@
 -export([role/0,children/0,control/1,api_transport/1,address/1,tls/1]).
 
 role() ->
-    case {get_env(enabled,false),get_env(role,standalone)} of
-        {Enabled,R} when is_boolean(Enabled), (R =:= standalone orelse R =:= <<"standalone">>) -> standalone;
-        {true,R} when R =:= control; R =:= <<"control">> -> control;
-        {true,R} when R =:= node; R =:= <<"node">> -> node;
-        _ -> error(invalid_fleet_role)
+    case edl_config:fleet_role() of
+        control_only -> control;
+        Role -> Role
     end.
 
 children() ->
@@ -53,7 +51,7 @@ children() ->
     end.
 
 control(#{bind := Bind,port := Port,tls := TLS,max_nodes := Max} = Opts) ->
-    Relay = get_env(relay_enabled,true),
+    Relay = edl_config:fleet_role() =/= control_only andalso get_env(relay_enabled,true),
     Relays = case Relay of
         true -> [#{id => edl_fleet_relay,start => {edl_fleet_relay,start_link,[]}}];
         false -> []

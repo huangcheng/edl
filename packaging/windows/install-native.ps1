@@ -1,0 +1,219 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+Install a native edl worker for the current Windows user.
+.DESCRIPTION
+Use the command from Fleet. The default installation includes portable
+Erlang and starts at sign-in. Use -Foreground to skip task registration
+or -ErlPath to select an existing OTP 27 runtime.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string] $Server,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}\z')][string] $WorkerHash,
+    [string] $InstallDir,
+    [string] $ErlPath,
+    [switch] $Foreground
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$origin = $null
+if (-not [Uri]::TryCreate($Server, [UriKind]::Absolute, [ref] $origin) -or
+    $origin.UserInfo -or $origin.Query -or $origin.Fragment -or $origin.AbsolutePath -ne '/' -or
+    ($origin.Scheme -ne 'https' -and -not ($origin.Scheme -eq 'http' -and $origin.IsLoopback))) {
+    throw 'Use an HTTPS dashboard origin or loopback for testing.'
+}
+$windowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+if (-not $windowsHost -and (-not $Foreground -or -not $ErlPath)) {
+    throw 'Use Windows x64 or specify -Foreground and -ErlPath for a portable test.'
+}
+if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'edl-worker' }
+$root = [IO.Path]::GetFullPath($InstallDir)
+if (Test-Path -LiteralPath $root) { throw 'Install folder already exists. Resume the installed worker or use a new folder.' }
+if ($ErlPath) {
+    $ErlPath = (Get-Item -LiteralPath $ErlPath -ErrorAction Stop).FullName
+} elseif (-not [Environment]::Is64BitOperatingSystem) {
+    throw 'The portable runtime requires 64-bit Windows.'
+}
+$task = 'edl-worker'
+if (-not $Foreground) {
+    if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
+        throw 'The edl-worker scheduled task is already installed.'
+    }
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+}
+
+Add-Type -AssemblyName System.Net.Http
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Install-EdlArchive([string] $Uri, [string] $Digest, [string] $Destination, [int] $Redirects) {
+    $zip = Join-Path $root 'package.zip'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $zip -MaximumRedirection $Redirects -TimeoutSec 600
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $Digest) {
+            throw 'Package checksum mismatch. Refresh Fleet and try again.'
+        }
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Destination)
+    } finally {
+        [IO.File]::Delete($zip)
+    }
+}
+
+function Invoke-EdlAction([string] $Action, [hashtable] $Variables = @{}) {
+    $settings = New-Object Diagnostics.ProcessStartInfo
+    $settings.FileName = $ErlPath
+    $settings.WorkingDirectory = $root
+    if ($Action -eq 'key') {
+        $exe = if ($windowsHost) { 'escript.exe' } else { 'escript' }
+        $settings.FileName = Join-Path (Split-Path -Parent $ErlPath) $exe
+        $settings.Arguments = 'key.escript'
+    } else {
+        $settings.Arguments = '-noshell -noinput -pa ebin -s edl_windows_worker join'
+    }
+    $settings.UseShellExecute = $false
+    $settings.CreateNoWindow = $true
+    $settings.RedirectStandardOutput = $true
+    $settings.RedirectStandardError = $true
+    foreach ($key in $Variables.Keys) { $settings.EnvironmentVariables[$key] = $Variables[$key] }
+    $settings.EnvironmentVariables['ERL_CRASH_DUMP_BYTES'] = '0'
+    $proc = [Diagnostics.Process]::Start($settings)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw 'Worker setup timed out.' }
+        $null = $stdout.GetAwaiter().GetResult()
+        $null = $stderr.GetAwaiter().GetResult()
+        if ($proc.ExitCode -ne 0) {
+            if ($Action -eq 'join') { throw 'Enrollment failed. Check connectivity to the fleet listener and its certificate.' }
+            throw 'Cannot run the native worker. Check the Erlang runtime and the Visual C++ runtime.'
+        }
+    } finally { $proc.Dispose() }
+}
+
+function Request-EdlPairing {
+    $body = [System.Net.Http.StringContent]::new($requestBody, [Text.Encoding]::UTF8, 'application/json')
+    $response = $null
+    try {
+        $response = $client.PostAsync([Uri]::new($origin, '/worker/pair'), $body).GetAwaiter().GetResult()
+        if (-not $response.IsSuccessStatusCode) { throw 'Pairing request failed.' }
+        return ($response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json)
+    } catch {
+        throw 'Could not pair. Check the dashboard URL, TLS and pairing settings.'
+    } finally {
+        if ($response) { $response.Dispose() }
+        $body.Dispose()
+    }
+}
+
+$handler = New-Object System.Net.Http.HttpClientHandler
+$handler.AllowAutoRedirect = $false
+$handler.UseCookies = $false
+$client = [System.Net.Http.HttpClient]::new($handler)
+$client.Timeout = [TimeSpan]::FromSeconds(25)
+$client.MaxResponseContentBufferSize = 4194304
+$created = $false
+$joined = $false
+try {
+    $null = New-Item -ItemType Directory -Path $root -ErrorAction Stop
+    $created = $true
+    if ($windowsHost) {
+        $acl = Get-Acl -LiteralPath $root
+        $acl.SetAccessRuleProtection($true, $false)
+        $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $owner, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+        Set-Acl -LiteralPath $root -AclObject $acl
+    } else {
+        & chmod 700 $root
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot protect worker files.' }
+    }
+    if (-not $ErlPath) {
+        Write-Output 'Downloading and verifying the portable Windows runtime...'
+        $runtime = Join-Path $root 'runtime'
+        Install-EdlArchive 'https://github.com/erlang/otp/releases/download/OTP-27.3.4.21/otp_win64_27.3.4.21.zip' '2859708c815e52ef8365da50925a97861286d6de0849c243b50f36e2cd85bd93' $runtime 5
+        $ErlPath = Join-Path $runtime 'bin\erl.exe'
+    }
+    foreach ($dir in 'fleet','state','downloads','log') {
+        $null = [IO.Directory]::CreateDirectory((Join-Path $root $dir))
+    }
+    # Only OTP is needed before approval. Keep the private key on this machine.
+    $keyScript = @'
+#!/usr/bin/env escript
+-include_lib("public_key/include/public_key.hrl").
+main(_) ->
+    {ok,_} = application:ensure_all_started(public_key),
+    Key = #'RSAPrivateKey'{modulus=N,publicExponent=E} =
+        public_key:generate_key({rsa,2048,65537}),
+    Pub = #'RSAPublicKey'{modulus=N,publicExponent=E},
+    Pem = public_key:pem_encode([public_key:pem_entry_encode('RSAPrivateKey',Key)]),
+    ok = file:write_file("fleet/node-key.pem",Pem,[exclusive,sync]),
+    ok = file:write_file("fleet/public.der",public_key:der_encode('RSAPublicKey',Pub),[exclusive]).
+'@
+    $keyFile = Join-Path $root 'key.escript'
+    [IO.File]::WriteAllText($keyFile, $keyScript)
+    Invoke-EdlAction key
+    [IO.File]::Delete($keyFile)
+    $public = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $root 'fleet/public.der')))
+    $random = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($random) } finally { $rng.Dispose() }
+    $proof = [BitConverter]::ToString($random).Replace('-', '').ToLowerInvariant()
+    $requestBody = @{ proof = $proof; public_key = $public; native = $true } | ConvertTo-Json -Compress
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $code = (Request-EdlPairing).code
+    if ($code -isnot [string] -or $code -cnotmatch '^[A-F0-9]{12}\z') { throw 'Invalid pairing response.' }
+    Write-Output 'Enter this code in Fleet > Connect worker within five minutes.'
+    Write-Output ($code -replace '^(.{4})(.{4})(.{4})$', '$1-$2-$3')
+    do {
+        Start-Sleep -Seconds 3
+        if ($clock.Elapsed.TotalSeconds -ge 300) { throw 'Pairing expired. Run the installer again.' }
+        $reply = Request-EdlPairing
+        if ($reply.code -and $reply.code -cne $code) { throw 'Pairing expired. Run the installer again.' }
+    } while ($reply.code)
+    foreach ($field in 'ca','certificate','name','control','token','package') {
+        if ($reply.$field -isnot [string] -or -not $reply.$field) { throw 'Incomplete pairing response.' }
+    }
+    $package = Join-Path $root 'worker.zip'
+    [IO.File]::WriteAllBytes($package, [Convert]::FromBase64String($reply.package))
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash -ne $WorkerHash) {
+        throw 'Worker checksum mismatch. Refresh Fleet and try again.'
+    }
+    [IO.Compression.ZipFile]::ExtractToDirectory($package, $root)
+    [IO.File]::Delete($package)
+    [IO.File]::WriteAllText((Join-Path $root 'fleet/ca.pem'), $reply.ca)
+    [IO.File]::WriteAllText((Join-Path $root 'fleet/node.pem'), $reply.certificate)
+    Invoke-EdlAction join @{
+        EDL_FLEET_JOIN_TOKEN = $reply.token
+        EDL_FLEET_NAME = $reply.name
+        EDL_CONTROL_ADDR = $reply.control
+    }
+    $joined = $true
+    $reply = $null
+} finally {
+    $client.Dispose()
+    if ($created -and -not $joined) { Remove-Item -LiteralPath $root -Force -Recurse }
+}
+
+$arguments = '-noshell -noinput -pa ebin -config worker -s edl_windows_worker start'
+if ($Foreground) {
+    Push-Location -LiteralPath $root
+    try {
+        Write-Output 'Starting native worker in foreground.'
+        & $ErlPath -noshell -noinput -pa ebin -config worker -s edl_windows_worker start
+        if ($LASTEXITCODE -ne 0) { throw 'Worker stopped unexpectedly.' }
+    } finally { Pop-Location }
+} else {
+    try {
+        $action = New-ScheduledTaskAction -Execute $ErlPath -Argument $arguments -WorkingDirectory $root
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Value
+        $principal = New-ScheduledTaskPrincipal -UserId $user.Value -LogonType Interactive -RunLevel Limited
+        $options = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1))
+        $null = Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $options
+        Start-ScheduledTask -TaskName $task
+        Start-Sleep -Seconds 5
+        if ((Get-ScheduledTask -TaskName $task).State -ne 'Running') { throw 'Worker stopped.' }
+        Write-Output 'Native worker started. It will start at sign-in. Check Fleet for its connection status.'
+    } catch {
+        throw 'Enrollment saved. Check the edl-worker task in Task Scheduler or start the installed worker manually.'
+    }
+}

@@ -133,6 +133,100 @@ Environment variables override `sys.config` at startup.
 | `EDL_LOG_DIR` | log directory (default `./log`) |
 | `EDL_LOG_LEVEL` | log level (for example `info`, `debug`) |
 
+## Native Windows worker
+
+Open **Fleet → Connect worker → Windows native** and run the copied
+command in Windows PowerShell 5.1 or PowerShell 7 on Windows x64. Use the
+account that should own the downloads. Keep the terminal open and enter
+its code and a new name in Fleet within five minutes.
+
+The command checks the installer digest. The installer downloads the
+[portable Erlang runtime](https://github.com/erlang/otp/releases/tag/OTP-27.3.4.21)
+from the official release, checks the pinned SHA-256, and generates a
+private key locally. Only the approved worker receives the application
+archive. The installer verifies the archive digest before extracting it.
+Docker, Python and a separate OpenSSL installation are unnecessary.
+An existing OTP 27 installation can be selected with `-ErlPath` and
+the full path to its `erl.exe`. Keep the matching `escript.exe` beside it.
+
+The default install directory is the `edl-worker` folder under the current
+account's local application data. Add `-InstallDir` to the installer call
+to choose a new folder. Existing folders are refused. The worker stores
+downloads in `downloads`, logs in `log` and identity in `state` and `fleet`.
+Keep the latter two private and together across restarts.
+
+The `edl-worker` scheduled task starts immediately, then at sign-in with
+limited privileges. It stops at sign-out. Use Task Scheduler to stop or
+start it. If task registration is unavailable, add `-Foreground` before
+installing. If already enrolled, run the following from the installation
+directory to resume with the included runtime.
+
+```powershell
+.\runtime\bin\erl.exe -noshell -noinput -pa ebin -config worker -s edl_windows_worker start
+```
+
+To retire the worker, drain it, let active jobs finish, stop and unregister
+the task, and revoke the member in Fleet. Preserve any needed downloads.
+The [Windows service](#windows-service) is a separate deployment option.
+
+### Prepare the dashboard
+
+On an OTP 27 build host run the following from the daemon repository.
+
+```sh
+rebar3 release
+escript packaging/windows/build-worker.escript
+python3 packaging/windows/check-worker.py _build/windows-worker.zip
+python3 packaging/windows/test-native.py _build/windows-worker.zip
+```
+
+Stage the verified zip as `native/worker.zip` and
+`packaging/windows/install-native.ps1` as `native/install-native.ps1`
+in the separate dashboard build context. Keep generated files out of Git.
+Rebuild the dashboard and enable online issuance as described below.
+Set `DASHBOARD_NATIVE_WORKER=1` for native-only pairing, or set
+`DASHBOARD_WORKER_IMAGE` to offer Docker as well. Both modes require a
+worker-reachable HTTPS dashboard and a separate mTLS fleet listener.
+
+## Docker worker pairing
+
+After initializing a control as described under [Fleet enrollment](#fleet-enrollment),
+operators can opt in to **Fleet → Connect worker**. This puts the fleet CA
+online. Only enable it on a trusted control with OpenSSL 3 and access to the
+CA key in its fleet TLS directory. Keep the existing manual issuance flow
+when the CA must stay offline.
+
+1. Set `EDL_FLEET_PAIRING_ADDRESS=<host>:<port>` on the control. Use the
+   fleet listener reachable from the worker, with a host covered by the
+   controller certificate. The HTTP API and the mTLS listener are separate.
+2. Set `DASHBOARD_WORKER_IMAGE` to a trusted edl Docker image available to
+   the worker, preferably pinned by digest. For a local Docker test only,
+   `DASHBOARD_WORKER_NETWORK` can specify the shared network. A remote
+   worker needs both HTTPS access to the dashboard and access to the
+   fleet listener. No inbound worker port is required.
+3. Open **Connect worker** and select the worker's platform. Review the
+   installer and copy the command to the worker. If the configured image
+   is available only as a local tag, first load the trusted archive with
+   `docker load --input worker.tar` and check that its tag matches.
+   - **Windows Docker** uses Windows PowerShell 5.1 or PowerShell 7
+     with Docker Desktop running Linux containers. The command verifies
+     the script's SHA-256 digest before execution. It respects the local
+     script execution policy. No Python or curl installation is needed.
+   - **Linux / macOS** uses Docker, Python 3 and curl.
+4. Enter the code displayed on the worker and a worker name in Fleet.
+   Approve within five minutes. The installer starts a Linux container
+   with automatic restart and a persistent volume. Downloads are confined
+   to its downloads directory.
+
+The authenticated control API reports availability with `GET /api/fleet/pair`.
+The dashboard submits an approved name and a base64 PKCS#1 DER RSA-2048
+public key to `POST /api/fleet/pair` (1 KiB limit). The controller fixes
+the certificate subject and extensions. Its response contains the CA
+certificate, worker certificate, controller address, name and single-use
+grant bound to that certificate and name. The worker claims the response
+using its original polling proof and joins through the usual mTLS protocol.
+The worker private key stays in its volume. Never cache enrollment responses.
+
 ## Fleet enrollment
 
 Build a release and use its `bin/edl fleet` extension. OpenSSL must be on
@@ -146,10 +240,13 @@ issuing machine. Never commit or log the contents of the identity directory.
    starting the control, transfer the value of `initial.token` through
    a private channel to the first member's secret store. At first boot
    the registry imports its digest and deletes the file.
-2. Set `EDL_FLEET_ENABLED=true`, `EDL_ROLE=control`, `EDL_FLEET_TLS_DIR`,
+2. Set `EDL_FLEET_ENABLED=true`, `EDL_ROLE=control_only`, `EDL_FLEET_TLS_DIR`,
    `EDL_FLEET_CONTROL_LISTEN`, `EDL_STATE_DIR` and `EDL_API_TOKEN`. Set
    the API certificate and key or explicitly set `EDL_API_TRUSTED_PROXY`
    on an isolated private listener behind a trusted TLS terminator.
+   Choose `EDL_ROLE=control` only if the server should also run a local
+   download engine and support relay. Before switching an existing server
+   to `control_only`, finish local jobs or arrange their transfer separately.
    Start the service. The enrollment window defaults to ten minutes.
    For further joins use authenticated `POST /api/fleet/tokens` with
    an empty JSON object. Outstanding tokens expire on control restart.
