@@ -124,4 +124,8 @@ def check(shell, package):
 
 
 if __name__ == "__main__":
+    # Windows PowerShell must discover its own built-in modules. In CI the
+    # parent is PowerShell Core, whose module search path targets another CLR.
+    if os.name == "nt":
+        os.environ.pop("PSModulePath", None)
     check("powershell.exe" if os.name == "nt" else "pwsh", Path(sys.argv[1]))
