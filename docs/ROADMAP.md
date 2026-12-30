@@ -1000,6 +1000,9 @@ fleet path uses M8.
 - [x] [Installation-aware worker updates](operations.md#worker-updates)
       with optional platform and installation method in the worker greeting,
       offline persistence and authenticated downloads for existing workers.
+- [x] [Operator-triggered application updates](operations.md#worker-updates)
+      for portable and Docker workers over Fleet with version checks, SHA-256
+      verification, restart, reconnect and rollback tests.
 - [ ] Confirm the portable runtime, per-user permissions, sign-in task
       and reconnect on an actual Windows x64 host.
 - [x] With recovery enabled, restarting both roles replays a missing active

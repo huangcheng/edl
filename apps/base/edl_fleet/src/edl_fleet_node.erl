@@ -74,6 +74,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"node_id">> => Id,<<"proto">> => 1,<<"token">> => Token,
           <<"name">> => Name,<<"capacity">> => Cap,<<"labels">> => Labels,
           <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
+          <<"auto_update">> => edl_fleet_upgrade:enabled(),
           <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
     {ok,_} = edl_fleet_wire:hello(H),
     ok = edl_fleet_session:send(S,hello,H),
@@ -82,6 +83,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
         {ok,admitted,#{<<"heartbeat_timeout">> := T}} ->
             ok = ssl:setopts(S,[{active,once}]),
             _ = edl_engine:subscribe(),
+            edl_fleet_upgrade:admitted(),
             Managed = maps:get(managed,Opts,false),
             case Managed of true -> register(edl_fleet_channel,self()); false -> ok end,
             self() ! {refresh,S},
@@ -146,12 +148,20 @@ loop(S,#{timeout := T,last := Last,jobs := Jobs,buf := Buf} = State) ->
                 {edl_event,_} -> loop(S,State);
                 {'DOWN',Ref,process,_,Result} ->
                     case maps:take(Ref,Jobs) of
-                        {{R,_},Rest} ->
+                        {{R,Kind},Rest} ->
+                            Next = State#{jobs := Rest},
                             case Result of
-                                {reply,Reply} -> ok = edl_fleet_session:send(S,op_reply,Reply);
-                                _ -> failed(S,R,<<"node_unavailable">>)
-                            end,
-                            loop(S,State#{jobs := Rest});
+                                {reply,#{<<"result">> := #{<<"status">> := <<"restarting">>}} = Reply}
+                                  when Kind =:= update ->
+                                    ok = edl_fleet_session:send(S,op_reply,Reply),
+                                    loop(S,Next#{restarting => true});
+                                {reply,Reply} ->
+                                    ok = edl_fleet_session:send(S,op_reply,Reply),
+                                    loop(S,Next);
+                                _ ->
+                                    failed(S,R,<<"node_unavailable">>),
+                                    loop(S,Next)
+                            end;
                         error -> loop(S,State)
                     end
             after Remaining -> connected end
@@ -200,7 +210,11 @@ dispatch(S,Type,#{<<"ref">> := R} = M,#{jobs := Jobs,capacity := Capacity,recent
     Browse = maps:get(<<"action">>,M,undefined) =:= <<"fs_list">>,
     Now = now_ms(),
     Recent = [X || X <- Times,X > Now-60000],
-    Busy = IsStart andalso lists:keymember(task_start,2,maps:values(Jobs)),
+    Updating = maps:get(<<"action">>,M,undefined) =:= <<"update">>,
+    Busy = (IsStart andalso lists:keymember(task_start,2,maps:values(Jobs)))
+        orelse (Updating andalso map_size(Jobs) > 0)
+        orelse lists:keymember(update,2,maps:values(Jobs))
+        orelse maps:get(restarting,State,false),
     case true of
         _ when IsStart, map_get(drained,State) -> failed(S,R,<<"node_drained">>), State;
         _ when Browse,length(Recent) >= 120 -> failed(S,R,<<"rate_limited">>), State;
@@ -209,7 +223,8 @@ dispatch(S,Type,#{<<"ref">> := R} = M,#{jobs := Jobs,capacity := Capacity,recent
             Request = case IsStart of true -> maps:remove(<<"action">>,M); false -> M end,
             {_,Ref} = spawn_monitor(fun() -> exit({reply,edl_fleet_ops:execute(Request,Capacity)}) end),
             New = case Browse of true -> [Now|Recent]; false -> Recent end,
-            State#{jobs := Jobs#{Ref => {R,Type}},recent := New}
+            Kind = case Updating of true -> update; false -> Type end,
+            State#{jobs := Jobs#{Ref => {R,Kind}},recent := New}
     end.
 
 failed(S,R,E) ->

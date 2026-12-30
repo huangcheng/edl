@@ -319,3 +319,17 @@ directory_test() ->
         ets:delete(edl_fleet_tasks),
         ets:delete(edl_fleet_meta)
     end.
+
+worker_release_test() ->
+    V = <<"1.12.3">>,
+    ?assertEqual([1,12,3],edl_fleet_upgrade:version(V)),
+    [?assertEqual(invalid,edl_fleet_upgrade:version(Bad))
+     || Bad <- [false,<<"01.2.3">>,<<"1.2">>,<<"1.0.0-dev">>,<<"1.0.0\n">>]],
+    Meta = <<"{application,edl_fleet,[{vsn, \"1.12.3\"}]}.">>,
+    {ok,{_,B}} = zip:create("worker.ez",[{"ebin/edl_fleet.app",Meta}],[memory]),
+    H = binary:encode_hex(crypto:hash(sha256,B),lowercase),
+    ?assertEqual(ok,edl_fleet_upgrade:verify(B,V,H)),
+    ?assertException(error,_,edl_fleet_upgrade:verify(B,<<"1.12.4">>,H)),
+    ?assertException(error,_,edl_fleet_upgrade:verify(<<B/binary,0>>,V,H)),
+    ?assertEqual({error,invalid_request},edl_fleet_upgrade:push(<<"x">>,#{<<"version">> => V,<<"path">> => <<>>})),
+    ?assertEqual({error,update_unavailable},edl_fleet_upgrade:part(#{})).

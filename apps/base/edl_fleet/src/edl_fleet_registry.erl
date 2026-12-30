@@ -98,6 +98,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
         [{_,#{connected := false}}] -> {reply,{error,node_unavailable},S};
+        [{_,N}] when map_get(<<"action">>,Msg) =:= <<"update">>,
+                     map_get(auto_update,N) =/= true ->
+            {reply,{error,update_unavailable},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
                      map_get(remove_files,N) =/= true ->
             {reply,{error,delete_failed},S};
@@ -204,7 +207,7 @@ patch(_,_,_,S) -> {reply,{error,invalid_patch},S}.
 persist(#{id := Id} = New,Op,From,#{file := File} = S) ->
     Nodes = [New|[Node || {I,Node} <- ets:tab2list(edl_fleet_nodes), I =/= Id]],
     {_,Ref} = spawn_monitor(fun() ->
-        Data = [maps:with([id,name,protocols,version,install_method,platform,
+        Data = [maps:with([id,name,protocols,version,install_method,platform,auto_update,
                            capacity,labels,cert,drained,revoked],N) || N <- Nodes],
         ok = filelib:ensure_dir(File),
         Tmp = <<File/binary,".tmp">>,
@@ -404,6 +407,7 @@ request(Id,Action,Args) ->
         task_start -> {task_start,Base,2000};
         delegated_start -> {task_start,Base#{delegated => true},2000};
         remove_files -> {op,Base#{<<"action">> => <<"remove_files">>},30000};
+        update -> {op,Base#{<<"action">> => <<"update">>},12000};
         fs_list -> {op,Base#{<<"action">> => <<"fs_list">>},5000};
         _ -> {op,Base#{<<"action">> => atom_to_binary(Action)},2000}
     end,

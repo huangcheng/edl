@@ -118,3 +118,14 @@ installation_hints_test() ->
                   P <- [<<"linux">>,<<"macos">>,<<"windows">>,null]]),
     ?assertMatch({ok,#{install_method := null,platform := null}},
                  edl_fleet_wire:hello(H#{<<"install_method">> => [1],<<"platform">> => <<"other">>})).
+
+update_test() ->
+    A = #{<<"version">> => <<"1.2.3">>,<<"size">> => 3,<<"offset">> => 0,
+          <<"data">> => <<"YWJj">>,<<"sha256">> => binary:copy(<<"b">>,64)},
+    M = #{<<"ref">> => binary:copy(<<"a">>,32),<<"action">> => <<"update">>,<<"args">> => A},
+    {ok,<<8:16,0:16,_:32,_/binary>> = B} = edl_fleet_wire:encode(op,M),
+    ?assertEqual({ok,op,M,<<>>},edl_fleet_wire:decode(B)),
+    [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,M#{<<"args">> := maps:merge(A,Bad)}))
+     || Bad <- [#{<<"offset">> => -1},#{<<"size">> => 2097153},#{<<"data">> => <<"x">>},
+                #{<<"sha256">> => <<"bad">>},#{<<"path">> => <<"other">>}]],
+    ?assertMatch({error,invalid_payload},edl_fleet_wire:encode(op,M#{<<"other">> => true})).

@@ -18,7 +18,11 @@ main([Lib,Output]) ->
     true = length(Entries) =:= map_size(Map),
     true = lists:all(fun(A) -> maps:is_key("ebin/" ++ A ++ ".app",Map) end,
                      Apps ++ ["edl_daemon","edl_api","edl_fleet","edl_engine"]),
-    Notices = [{"licenses/" ++ A ++ ".txt",read("_build/default/lib/" ++ A ++ "/LICENSE")} || A <- Apps],
+    Deps = case filelib:is_dir("_build/default/lib/cowboy") of
+        true -> "_build/default/lib";
+        false -> "_build/prod/lib"
+    end,
+    Notices = [{"licenses/" ++ A ++ ".txt",read(filename:join([Deps,A,"LICENSE"]))} || A <- Apps],
     {ok,_} = zip:create(Output,Entries ++ Notices ++
                         [{"worker.config",read("apps/base/edl_daemon/config/sys.config")}]),
     %% Include just the bootstrap source in the checksum-pinned installer so

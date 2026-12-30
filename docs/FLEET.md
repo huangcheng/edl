@@ -297,6 +297,14 @@ protocol-derived id; the fleet key is `{owner, id}`.
   `fetch_back`.
 - `GET /api/downloads/:id?node=<id>`; without `node` the id must be
   unique across the fleet, else `409 ambiguous_id`.
+- A worker may advertise `auto_update: true` in `hello`. Only capable
+  members receive the `update` operation. Its arguments are a stable
+  `version`, lowercase hexadecimal `sha256`, byte `size`, byte `offset` and
+  base64 `data`. The controller sends consecutive 45,000-byte chunks,
+  shortening only the last one. The worker accepts one transfer at a time
+  with a 2 MiB limit and a 60-second deadline. Offset zero starts a new
+  transfer. Each reply has status `receiving` or, after final verification,
+  `restarting`. A new authenticated hello reports the installed version.
 - Pause/resume/remove/file-selection/limits are forwarded as `op` frames
   with a 2 s timeout; the node applies them through its normal session
   API and replies `op_reply`. Timeout or node down →

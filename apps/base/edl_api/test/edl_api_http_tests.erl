@@ -1054,6 +1054,7 @@ folders(Port,Dir) ->
     [begin
         {503,#{<<"error">> := <<"fleet_disabled">>}} = get(Port,Path)
      end || Path <- ["/api/fleet","/api/fleet/nodes","/api/fleet/nodes/a","/api/fleet/tokens","/api/fleet/pair"]],
+    {503,_} = post(Port,"/api/fleet/nodes/a/update","application/json",<<"{}">>,[]),
     {503,_} = post(Port,"/api/fleet/pair","application/json",<<"{}">>,[]),
     Body = json:encode(#{url => <<"https://example.invalid/file">>,node => <<"unknown">>}),
     {400,#{<<"error">> := <<"fleet_disabled">>}} = post(Port,"/api/downloads","application/json",Body,[]),

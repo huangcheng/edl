@@ -2,7 +2,7 @@
 %% name because enrolled Windows tasks use it. All actions run from the
 %% installation directory. Never inherit a controller's role or credentials.
 -module(edl_windows_worker).
--export([join/0, start/0]).
+-export([join/0, start/0, docker/0]).
 
 join() ->
     try
@@ -15,6 +15,11 @@ join() ->
 start() ->
     true = filelib:is_regular("fleet/member.json"),
     [os:unsetenv(K) || {K,_} <- os:env(), lists:prefix("EDL_",string:uppercase(K))],
+    %% The folder-only installer can refresh this bootstrap on older releases.
+    Phase = case code:ensure_loaded(edl_fleet_upgrade) of
+        {module,edl_fleet_upgrade} -> edl_fleet_upgrade:boot("state");
+        _ -> ok
+    end,
     Downloads = download_root(),
     ok = application:set_env([
         {edl_engine,[{download_dir,Downloads},{allowed_dirs,[Downloads|extra_roots()]},
@@ -24,6 +29,21 @@ start() ->
                   {auth_token,binary:encode_hex(crypto:strong_rand_bytes(32))}]},
         {edl_dht,[{enabled,false}]}
     ],[{persistent,true}]),
+    launch(Phase).
+
+docker() ->
+    "node" = os:getenv("EDL_ROLE"),
+    State = os:getenv("EDL_STATE_DIR"),
+    true = filelib:is_regular(filename:join(State,"fleet.json")),
+    launch(edl_fleet_upgrade:boot(State)).
+
+launch(restarting) -> ok;
+launch(trial) ->
+    %% An invalid candidate must also recover in a foreground session where
+    %% no external service manager would relaunch the VM.
+    try launch(ready)
+    catch _:_ -> init:restart() end;
+launch(_) ->
     {ok,_} = application:ensure_all_started(edl_daemon,permanent),
     node = edl_config:fleet_role(),
     ok.

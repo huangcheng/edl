@@ -182,18 +182,42 @@ The supplied Docker images set `EDL_WORKER_INSTALL_METHOD=docker`. The
 installers set `EDL_WORKER_PLATFORM` to the host family. Set it explicitly
 with a manual Docker deployment. Without it the host family is unknown.
 
-Select **Update available** on a worker in Fleet. Choose any missing details
-for older workers. A signed-in operator can download the matching portable
-archive and verify its SHA-256, or save Docker instructions for the configured
-image. The download does not change the worker. The notice clears when the
-updated worker reconnects and Fleet refreshes.
+### Install from Fleet
 
-Pause assignments and let current downloads finish. Stop the worker and
-back up its configuration, identity and state. For a portable installation,
-replace the entire `ebin` directory with the one from the verified worker
-archive. For Docker, recreate the container with the new image and the
-original state volume, mounts and settings. Start the worker and confirm
-the version before resuming assignments. Preserve the original enrollment.
+Pause transfers and seeding. Select **Update available → Update worker**
+on a connected worker with `auto_update` enabled. The controller sends its
+local release over the existing mutually authenticated Fleet connection.
+The worker checks SHA-256, version and activity, stages the new application
+in its state directory and restarts Erlang. Check that the same worker
+returns with the new version. A failed startup or failure to reconnect
+within 45 seconds triggers rollback. Leave the worker running during this
+check. An interrupted trial reverts on the next start.
+
+This option is available to portable and installer-managed Docker workers
+from v0.5.0. The base runtime, container image and boot manager still require
+local maintenance. Keep the state volume across container replacements.
+The worker trusts its enrolled controller to publish executable code.
+Protect that controller, its release files and the worker state directory.
+Limit the management API to authorized operators.
+
+### Enable on older workers
+
+Back up the existing configuration, identity and state. For a native user
+service, download the one-time updater from the worker notice and run it
+under the installing account. The updater checks the local worker identity,
+replaces the application files and checks for a Fleet reconnect. For a
+foreground installation, stop the worker, verify the archive and replace
+the `ebin` folder. For Docker, use the guide in Fleet to recreate the worker
+with the supplied launcher, original state volume, mounts and settings.
+Keep the existing enrollment.
+
+### Publish a release
+
+Set `EDL_WORKER_PACKAGE` on the controller to a trusted, read-only portable
+worker archive (at most 2 MiB). The supplied images include this setting.
+The update API accepts only the requested version. The controller reads
+the version from the package, checks the request and rejects mismatches.
+A custom controller without a package cannot deliver updates.
 
 For each worker release, bump `vsn` in
 `apps/base/edl_fleet/src/edl_fleet.app.src` using major.minor.patch.

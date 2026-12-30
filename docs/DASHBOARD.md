@@ -96,8 +96,9 @@ uv lockfile.
 | GET/PATCH | `/api/downloads/{id}/files` | file priorities |
 | PATCH | `/api/downloads/{id}/limits` | per-download limits |
 | GET/PATCH | `/api/config` | global config |
-| GET | `/api/fleet/nodes` | nodes with last reported `version`, `install_method`, `platform` and `update_available`, plus nullable `latest_worker_version` and `worker_release` with the available ZIP digest and image |
-| GET | `/api/fleet/nodes/{id}/update` | Dashboard session required. Supply `version`, `method` and `platform` to download a matching portable ZIP or Docker guide for an enrolled worker with an update available. |
+| GET | `/api/fleet/nodes` | nodes with last reported `version`, `install_method`, `platform`, `auto_update` and `update_available`, plus nullable `latest_worker_version` and `worker_release` with the available ZIP digest and image |
+| GET | `/api/fleet/nodes/{id}/update` | Dashboard session required. Supply `version`, `method` and `platform` to download a matching portable ZIP or Docker guide for an enrolled worker with an update available. Add `migrate=true` for a one-time native service updater. |
+| POST | `/api/fleet/nodes/{id}/update` | Signed-in, CSRF-protected request with the advertised `version` only. 202 means restarting. Check the reconnected worker version for confirmation. |
 | DELETE | `/api/fleet/nodes/{id}` | Permanently revoke access and remove the worker from Fleet. Local data stays intact. |
 | GET/PATCH | `/api/fleet/nodes/{id}` | node detail, drain, labels |
 | GET/POST | `/api/fleet/pair` | inspect installer availability and digests (`python_sha256`, `powershell_sha256`, `native_sha256`, `worker_sha256`) or approve a pending worker code with an operator session |

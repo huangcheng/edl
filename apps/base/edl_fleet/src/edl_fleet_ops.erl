@@ -54,12 +54,13 @@ execute(#{<<"ref">> := Ref, <<"args">> := Args} = Request,Capacity) ->
         _ -> fail(Ref,too_large)
     end.
 
-errors() -> [delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
+errors() -> [update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
              already_exists,unsupported,invalid_limits,invalid_url,node_drained,
              node_unavailable,no_node_match,invalid_torrent,invalid_magnet].
 
 fail(Ref,E) -> #{<<"ref">> => Ref, <<"error">> => atom_to_binary(E)}.
 
+run(<<"update">>,Args,_) -> edl_fleet_upgrade:part(Args);
 run(<<"fs_list">>,M,_) ->
     case edl_fleet_fs:browse(maps:get(<<"path">>,M,undefined)) of
         {ok,#{entries := Rows} = Result} ->
@@ -212,6 +213,10 @@ unpack(_,#{<<"error">> := E}) ->
         [A] -> {error,A};
         [] -> {error,node_unavailable}
     end;
+unpack(#{<<"action">> := <<"update">>},#{<<"result">> := #{<<"status">> := Status} = Reply})
+  when map_size(Reply) =:= 1, (Status =:= <<"receiving">> orelse Status =:= <<"restarting">>) ->
+    {ok,Reply};
+unpack(#{<<"action">> := <<"update">>},_) -> {error,update_unavailable};
 unpack(#{<<"action">> := <<"fs_list">>,<<"args">> := Args},#{<<"result">> := R}) ->
     edl_fleet_fs:validate_reply(maps:get(<<"path">>,Args,undefined),R);
 unpack(#{<<"action">> := A},#{<<"result">> := #{<<"files">> := Files}})

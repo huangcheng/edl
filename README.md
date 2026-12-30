@@ -251,6 +251,7 @@ which handler owns it.
 | GET | `/api/fs` | Folder picker roots, or a capped listing with `?path=` inside a configured root |
 | GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
 | GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported `version`, `install_method` and `platform`, capacity, protocols and labels |
+| POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on an idle, connected member advertising `auto_update`. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
 | GET | `/api/fleet/nodes/:id/fs` | Browse the member's configured roots or supply `?path=` |
 | GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |
 | GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |

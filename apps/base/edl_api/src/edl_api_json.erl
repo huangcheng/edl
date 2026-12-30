@@ -94,6 +94,7 @@ status_for(fleet_full) -> 409;
 status_for(too_large) -> 413;
 status_for(request_timeout) -> 408;
 status_for(not_found) -> 404;
+status_for(update_unavailable) -> 409;
 status_for(already_exists) -> 409;
 status_for(unsupported) -> 404;
 status_for({engine_unavailable, _}) -> 503;

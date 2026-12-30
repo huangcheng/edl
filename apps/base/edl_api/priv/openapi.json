@@ -14,6 +14,12 @@
       "get": {"summary": "Browse local roots or list a directory (403 on a dedicated controller)", "parameters": [{"name":"path","in":"query","schema":{"type":"string"}}],
         "responses": {"200":{"description":"Roots or bounded directory listing"},"400":{"description":"Invalid path"},"403":{"description":"Outside roots"},"404":{"description":"Missing directory"},"429":{"description":"Browse rate exceeded"}}}
     },
+    "/api/fleet/nodes/{id}/update": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+      "post": {"summary":"Install the locally published worker release on an idle member",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["version"],"additionalProperties":false,"properties":{"version":{"type":"string"}}}}}},
+        "responses":{"202":{"description":"Worker restarting"},"400":{"description":"Invalid request"},"404":{"description":"Missing member"},"409":{"description":"Update unavailable"},"503":{"description":"Worker offline"}}}
+    },
     "/api/fleet/nodes/{id}/fs": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
       "get": {"summary":"Browse a member's roots or list a directory","parameters":[{"name":"path","in":"query","schema":{"type":"string"}}],

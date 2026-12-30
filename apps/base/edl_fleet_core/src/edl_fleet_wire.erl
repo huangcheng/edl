@@ -47,6 +47,14 @@ valid(rejected,#{<<"reason">> := Reason}) -> text(Reason,64);
 valid(error,#{<<"code">> := Code,<<"message">> := Msg}) -> text(Code,64) andalso text(Msg,256);
 valid(task_start,#{<<"ref">> := R, <<"args">> := M}) ->
     hex(R,32) andalso is_map(M);
+valid(op,#{<<"ref">> := R,<<"action">> := <<"update">>,
+           <<"args">> := #{<<"version">> := V,<<"sha256">> := H,<<"size">> := Size,
+                           <<"offset">> := Offset,<<"data">> := Chunk} = Args} = M) ->
+    map_size(M) =:= 3 andalso map_size(Args) =:= 5 andalso hex(R,32) andalso hex(H,64)
+        andalso text(V,32) andalso is_integer(Size) andalso Size > 0 andalso Size =< 2097152
+        andalso is_integer(Offset) andalso Offset >= 0 andalso Offset < Size
+        andalso Offset rem 45000 =:= 0 andalso is_binary(Chunk)
+        andalso byte_size(Chunk) =:= 4*((min(45000,Size-Offset)+2) div 3);
 valid(op,#{<<"ref">> := R,<<"action">> := <<"remove_files">>,<<"args">> := #{<<"id">> := Id} = A}) ->
     map_size(A) =:= 1 andalso hex(R,32) andalso task_id(Id);
 valid(op,#{<<"ref">> := R, <<"action">> := Action, <<"args">> := M}) ->
@@ -171,6 +179,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       version => V,protocols => Protocols,
                       install_method => reported(Hello,<<"install_method">>,[<<"native">>,<<"docker">>]),
                       platform => reported(Hello,<<"platform">>,[<<"windows">>,<<"macos">>,<<"linux">>]),
+                      auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
                       remove_files => maps:get(<<"remove_files">>,Hello,false) =:= true}};
         false -> {error,invalid_hello}
     end;

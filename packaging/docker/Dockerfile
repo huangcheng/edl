@@ -11,7 +11,7 @@
 FROM erlang:27 AS build
 WORKDIR /src
 COPY . .
-RUN rebar3 release
+RUN rebar3 release && escript packaging/windows/build-worker.escript _build/default/rel/edl/lib worker.ez
 
 FROM erlang:27
 RUN useradd --system --create-home --home-dir /var/lib/edl --shell /usr/sbin/nologin edl \
@@ -30,7 +30,9 @@ COPY packaging/docker/live-test.escript /opt/edl-live/live-test.escript
 # form of edl_api.allowed_hosts) is refused. Override EDL_API_HOST_CHECK=
 # auto or off to restore the old behaviour.
 # The DHT node is off: a container here is a daemon, not a peer.
-ENV EDL_WORKER_INSTALL_METHOD=docker
+COPY --from=build /src/worker.ez /edl-worker.ez
+COPY --from=build /src/apps/base/edl_daemon/config/sys.config /edl-worker.config
+ENV EDL_WORKER_INSTALL_METHOD=docker EDL_WORKER_PACKAGE=/edl-worker.ez
 ENV EDL_DOWNLOAD_DIR=/var/lib/edl/downloads \
     EDL_LOG_DIR=/var/lib/edl/log \
     EDL_STATE_DIR=/var/lib/edl/state \

@@ -25,6 +25,7 @@ init([]) ->
             {"/api/fs", edl_api_fs, #{}},
             {"/api/fleet", edl_api_fleet, summary},
             {"/api/fleet/nodes", edl_api_fleet, nodes},
+            {"/api/fleet/nodes/:id/update", edl_api_fleet, update},
             {"/api/fleet/nodes/:id/fs", edl_api_fs, remote},
             {"/api/fleet/nodes/:id", edl_api_fleet, node},
             {"/api/fleet/tokens", edl_api_fleet, tokens},
