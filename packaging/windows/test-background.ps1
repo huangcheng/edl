@@ -127,8 +127,22 @@ try {
 -module(edl_windows_worker).
 -export([start/0]).
 start() ->
-    ok = file:write_file("started", os:getpid()),
-    wait(200).
+    D = "state/worker-updates",
+    Next = filename:join(D,"next"),
+    Trial = filename:join(D,"trial"),
+    case {filelib:is_regular(Next),filelib:is_regular(Trial)} of
+        {true,false} ->
+            ok = file:rename(Next,Trial),
+            ok = file:write_file("candidate",os:getpid()),
+            halt(1);
+        {false,true} ->
+            ok = file:delete(Trial),
+            ok = file:write_file("recovered",os:getpid()),
+            wait(200);
+        {false,false} ->
+            ok = file:write_file("started", os:getpid()),
+            wait(500)
+    end.
 wait(0) -> halt(1);
 wait(N) ->
     case filelib:is_regular("finish") of
@@ -158,6 +172,17 @@ wait(N) ->
         Assert-Worker ([IO.File]::Exists($marker) -and -not $hostProcess.HasExited)
         $child = Get-Process -Id ([int][IO.File]::ReadAllText($marker))
         Assert-Worker ($child.MainWindowHandle -eq [IntPtr]::Zero)
+        # Simulate a stalled runtime restart followed by an early trial exit.
+        $updates = Join-Path $root 'state/worker-updates'
+        $null = [IO.Directory]::CreateDirectory($updates)
+        [IO.File]::WriteAllText((Join-Path $updates 'next'), 'fixture')
+        $recovered = Join-Path $root 'recovered'
+        for ($n=0; $n -lt 400 -and -not [IO.File]::Exists($recovered) -and -not $hostProcess.HasExited; $n++) {
+            [Threading.Thread]::Sleep(100)
+        }
+        Assert-Worker ($child.HasExited -and -not $hostProcess.HasExited)
+        Assert-Worker ([IO.File]::Exists($recovered) -and [IO.File]::Exists((Join-Path $root 'candidate')))
+        Assert-Worker (-not [IO.File]::Exists((Join-Path $updates 'trial')))
         [IO.File]::WriteAllText((Join-Path $root 'finish'), 'stop')
         Assert-Worker ($hostProcess.WaitForExit(10000) -and $hostProcess.ExitCode -eq 17)
     } finally {

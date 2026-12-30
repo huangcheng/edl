@@ -143,6 +143,8 @@ function Stop-EdlTask {
 function Set-EdlBackgroundTask($Existing) {
     # The scheduler must track the lifetime and exit code of the worker.
     # Launching erl.exe directly opens a console in an interactive session.
+    # The authenticated repair download uses this same launcher.
+    $previousLauncherHash = 'e34136e9f12d9df0e69727ee12acb058d0b131e3558c21e8f4365f3e817e5960'
     $launcher = @'
 param([Parameter(Mandatory)][string] $Runtime)
 $ErrorActionPreference = 'Stop'
@@ -152,14 +154,52 @@ $start.WorkingDirectory = $PSScriptRoot
 $start.Arguments = '-noshell -noinput -pa ebin -config worker -s edl_windows_worker start'
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
-$worker = [Diagnostics.Process]::Start($start)
-try {
-    $worker.WaitForExit()
-    $result = $worker.ExitCode
-} finally {
-    $worker.Dispose()
+# Watch only this launcher's child. A scheduled task can otherwise stay
+# Running forever if a runtime restart stalls after staging the release.
+$updates = Join-Path $PSScriptRoot 'state/worker-updates'
+$next = Join-Path $updates 'next'
+$trial = Join-Path $updates 'trial'
+function Get-UpdateStage {
+    if ([IO.File]::Exists($next)) { return 'next' }
+    if ([IO.File]::Exists($trial)) { return 'trial' }
+    return ''
 }
-exit $result
+$restarts = 0
+while ($true) {
+    $worker = [Diagnostics.Process]::Start($start)
+    try {
+        $stage = Get-UpdateStage
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $worker.WaitForExit(1000)) {
+            $now = Get-UpdateStage
+            if ($now -ne $stage) {
+                $stage = $now
+                $watch.Restart()
+            }
+            if (-not $stage) {
+                $restarts = 0
+                continue
+            }
+            # Leave time for the worker's own 45 second trial and rollback.
+            $deadline = if ($stage -eq 'next') { 20 } else { 75 }
+            if ($watch.Elapsed.TotalSeconds -lt $deadline) { continue }
+            if ($worker.HasExited -or (Get-UpdateStage) -ne $stage) { continue }
+            if ($restarts -ge 2) { break }
+            # Updates are staged only when transfers and seeding are paused.
+            # The process object is the original child, never a PID lookup.
+            try { $worker.Kill() } catch { if (-not $worker.HasExited) { throw } }
+            if (-not $worker.WaitForExit(10000)) { throw 'Worker shutdown timed out.' }
+            break
+        }
+        if (-not $worker.HasExited) { $worker.WaitForExit() }
+        $result = $worker.ExitCode
+        if (-not (Get-UpdateStage) -or $restarts -ge 2) { exit $result }
+        $restarts++
+        [Threading.Thread]::Sleep(500)
+    } finally {
+        $worker.Dispose()
+    }
+}
 '@
     $file = Join-Path $root 'edl-background.ps1'
     $hostExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
@@ -185,7 +225,12 @@ exit $result
     }
 
     if ([IO.File]::Exists($file)) {
-        if ([IO.File]::ReadAllText($file) -cne $launcher) {
+        $installedLauncher = [IO.File]::ReadAllText($file).Replace("`r`n","`n")
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $oldHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($installedLauncher))).Replace('-','')
+        } finally { $sha.Dispose() }
+        if ($installedLauncher -cne $launcher.Replace("`r`n","`n") -and $oldHash -ne $previousLauncherHash) {
             throw 'Unexpected background launcher. No changes made.'
         }
     } else {

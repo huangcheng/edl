@@ -203,6 +203,24 @@ The worker trusts its enrolled controller to publish executable code.
 Protect that controller, its release files and the worker state directory.
 Limit the management API to authorized operators.
 
+### Recover a Windows worker after a stalled update
+
+A running task can still be waiting for a stalled runtime. The Windows
+background launcher monitors the local update markers. If an update
+has not started its trial after 20 seconds or has not finished a trial
+after 75 seconds, the launcher can restart its own child. It retries
+at most twice while an update is pending. An ordinary exit outside an
+update keeps its original exit code.
+
+Existing application updates leave the launcher unchanged. If a scheduled
+worker remains offline, open **Fleet → Reconnect help → Download repair
+script**. Run the downloaded script under the installing account. The
+repair verifies the original launcher and identity, restarts the worker
+and waits for Fleet. Check the reported version before resuming work.
+A trial that cannot reconnect can return to the previous version. No
+new enrollment is required. For a connected worker, pause transfers and
+seeding and use **Fleet → Manage** to access the same repair.
+
 ### Enable on older workers
 
 Back up the existing configuration, identity and state. For a native user
