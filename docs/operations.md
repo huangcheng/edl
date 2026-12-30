@@ -145,7 +145,10 @@ always requires a code from the worker and a signed-in operator.
 | macOS | Python 3.9+, curl, Erlang/OTP 27+ with escript, launchd | Python 3.9+, curl and Docker Desktop |
 | Windows x64 | PowerShell 5.1 or 7, portable Erlang included | PowerShell 5.1 or 7 and Docker Desktop with Linux containers |
 
-**Host downloads folder** is a path on the worker. Use a dedicated writable
+**Host downloads folder** is a path on the worker. On Windows, Linux and macOS,
+native and Docker installers expand `~/Downloads` using the home directory of
+the account running setup. Use `~/Downloads/edl` to share only that subfolder.
+An absolute path also works. Use a dedicated writable
 directory, separate from the application and its private state. This setting
 is used to construct the local command. It is not sent with the pairing
 request. Fleet lists only configured roots and their subdirectories.

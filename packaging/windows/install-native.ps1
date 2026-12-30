@@ -43,9 +43,16 @@ $arguments = '-noshell -noinput -pa ebin -config worker -s edl_windows_worker st
 
 function Get-EdlDownloadFolder([string] $Downloads) {
     if (-not $Downloads) { return }
+    if ($Downloads -match '^~[\\/]') {
+        $relative = $Downloads.Substring(2)
+        if (-not $relative -or $relative -match '^[\\/]|:|(^|[\\/])\.{1,2}([\\/]|$)') {
+            throw 'Use a folder under your home directory, such as ~/Downloads.'
+        }
+        $Downloads = [IO.Path]::Combine($HOME, $relative.Replace('\','/'))
+    }
     if ([string]::IsNullOrWhiteSpace($Downloads) -or -not [IO.Path]::IsPathRooted($Downloads) -or
         ($windowsHost -and $Downloads -notmatch '^[a-zA-Z]:[\\/]')) {
-        throw 'Choose an absolute downloads folder.'
+        throw 'Choose an absolute downloads folder or use ~/Downloads.'
     }
     $sep = [IO.Path]::DirectorySeparatorChar
     $folder = [IO.Path]::GetFullPath($Downloads).TrimEnd($sep)

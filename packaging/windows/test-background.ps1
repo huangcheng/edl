@@ -93,6 +93,18 @@ try {
     try { & ([scriptblock]::Create($setup)) } catch { $refused = $true }
     Assert-Worker ($refused -and $script:stops -eq 2)
     $extra = $root + '-extra'
+    # Keep the home directory fixture separate from the installation.
+    $script:fixtureHome = $extra
+    & ([scriptblock]::Create($setup.Substring(0, $setup.IndexOf('function Select-EdlFolder')).Replace('$HOME', '$script:fixtureHome') + @'
+    $chosen = Get-EdlDownloadFolder '~/Downloads/My folder'
+    Assert-Worker ($chosen -eq [IO.Path]::GetFullPath((Join-Path $script:fixtureHome 'Downloads/My folder')))
+    foreach ($bad in '~/','~//bad','~/../bad','~/a/../b','~/./bad','~/bad:folder','~other/folder') {
+        $refused = $false
+        try { $null = Get-EdlDownloadFolder $bad } catch { $refused = $true }
+        Assert-Worker $refused
+    }
+'@
+    ))
     $Downloads = Join-Path $extra 'music'
     $script:fail = $true
     $refused = $false
