@@ -32,6 +32,10 @@ mesh() ->
         {ok,PB} = edl_fleet_node:start_link(B),
         try
             wait(fun() -> count() =:= 2 end),
+            {ok,Vsn} = application:get_key(edl_fleet,vsn),
+            Version = list_to_binary(Vsn),
+            ?assertMatch({match,_},re:run(Version,<<"^[0-9]+[.][0-9]+[.][0-9]+$">>)),
+            ?assertEqual([Version,Version],[maps:get(version,N) || N <- edl_fleet_registry:nodes()]),
             [Id] = [I || #{id := I,name := <<"a">>} <- edl_fleet_registry:nodes()],
             ?assertEqual({ok,[]},edl_fleet_registry:call(tokens)),
             {ok,#{token := Bound}} = edl_fleet_registry:call({mint,{<<"other">>,<<"c">>}}),
@@ -45,6 +49,7 @@ mesh() ->
             ?assertMatch({ok,#{drained := true}},edl_fleet_registry:call({patch,Id,#{<<"drained">> => true}})),
             stop(PA),
             wait(fun() -> count() =:= 1 end),
+            ?assertMatch({ok,#{connected := false,version := Version}},edl_fleet_registry:call({get,Id})),
             {ok,PA2} = edl_fleet_node:start_link(A),
             try
                 wait(fun() -> count() =:= 2 end),
@@ -58,7 +63,7 @@ mesh() ->
                 gen_server:stop(Sup),
                 Sup2 = start(Opts#{ttl := 1}),
                 try
-                    ?assertMatch({ok,#{revoked := true}},edl_fleet_registry:call({get,Id})),
+                    ?assertMatch({ok,#{revoked := true,version := Version}},edl_fleet_registry:call({get,Id})),
                     NewPort = ranch:get_port(edl_fleet_ctl),
                     rejected(A#{address := {"localhost",NewPort}},<<"invalid_token">>),
                     {ok,#{token := Expiring}} = edl_fleet_registry:call(mint),

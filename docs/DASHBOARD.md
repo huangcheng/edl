@@ -97,7 +97,7 @@ uv lockfile.
 | GET/PATCH | `/api/downloads/{id}/files` | file priorities |
 | PATCH | `/api/downloads/{id}/limits` | per-download limits |
 | GET/PATCH | `/api/config` | global config |
-| GET | `/api/fleet/nodes` | nodes (fleet enabled only) |
+| GET | `/api/fleet/nodes` | nodes with last reported `version` and `update_available`, plus nullable `latest_worker_version` (fleet enabled only) |
 | GET/PATCH | `/api/fleet/nodes/{id}` | node detail, drain, labels |
 | GET/POST | `/api/fleet/pair` | inspect installer availability and digests (`python_sha256`, `powershell_sha256`, `native_sha256`, `worker_sha256`) or approve a pending worker code with an operator session |
 | GET | `/worker/install.py` | public Python installer for native and Docker workers on Linux and macOS |
@@ -143,6 +143,7 @@ Vitest + Testing Library, Playwright for E2E, ESLint + Prettier.
   offline-node state. The same picker targets the local daemon in
   standalone mode; paths are opaque strings from the API.
 - **Fleet** shows the controller, worker connectivity, last check-ins and
+  [worker update notices](operations.md#worker-updates). It also shows
   free download slots. Each worker offers scoped downloads, key/value
   placement labels and pause/resume assignments (drain/undrain).
   [Docker pairing](operations.md#docker-worker-pairing) and the manual

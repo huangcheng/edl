@@ -250,7 +250,7 @@ which handler owns it.
 | GET | `/api/health` | liveness probe |
 | GET | `/api/fs` | Folder picker roots, or a capped listing with `?path=` inside a configured root |
 | GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
-| GET | `/api/fleet/nodes` | Controller role and workers with connection state, capacity, protocols and labels |
+| GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported worker `version`, capacity, protocols and labels |
 | GET | `/api/fleet/nodes/:id/fs` | Browse the member's configured roots or supply `?path=` |
 | GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |
 | GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |
@@ -623,7 +623,8 @@ clients (e.g. transmission-daemon) are planned for CI.
   native and Docker workers on Linux, macOS and Windows. Choose a host
   download directory or use Docker-managed storage. For a paired native
   worker, use [Add location](docs/operations.md#additional-download-locations)
-  in the folder picker to share another directory.
+  in the folder picker to share another directory. Fleet displays each
+  worker's version and [release notices](docs/operations.md#worker-updates).
 - **Windows service**: scripts are provided in `packaging/windows/`; verify
   on a real Windows host before deployment.
 

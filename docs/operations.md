@@ -152,6 +152,29 @@ request. Fleet lists only configured roots and their subdirectories.
 New native installations default to the worker's own downloads folder.
 Changing setup options does not move data from an existing worker.
 
+## Worker updates
+
+Workers report the `edl_fleet` application version at each connection.
+The controller keeps the last reported version for offline devices.
+The dashboard displays an update count beside Fleet. Select **Update
+available** on a worker for instructions. The notice clears when the
+updated worker reconnects and Fleet refreshes.
+
+Pause assignments and let current downloads finish. Stop the worker and
+back up its configuration, identity and state. For a portable installation,
+replace the entire `ebin` directory with the one from the verified worker
+archive. For Docker, recreate the container with the new image and the
+original state volume, mounts and settings. Start the worker and confirm
+the version before resuming assignments. Preserve the original enrollment.
+
+For each worker release, bump `vsn` in
+`apps/base/edl_fleet/src/edl_fleet.app.src` using major.minor.patch.
+Rebuild the worker image and native archive from the same revision.
+Deploy the dashboard with that archive and the corresponding image.
+The dashboard reads the release version at startup. For a Docker-only
+deployment, set `DASHBOARD_WORKER_VERSION` to the stable worker release
+when publishing the image. This setting overrides archive detection.
+
 ## Additional download locations
 
 1. Pause transfers. Select the paired native worker under **Add download**,
