@@ -15,9 +15,10 @@
 %% identified by its single part hash (MD4 of the content) and has no
 %% hashset.
 -module(edl_ed2k_hash).
--export([part_size/0, block_size/0, part_count/1, status_part_count/1,
+-export([status_bits/2,has_part/2,part_size/0, block_size/0, part_count/1, status_part_count/1,
          hashset_count/1, part_hashes/1, root_hash/1, assemble/2, answer_hashset/2,
-         validate_hashset/3, aich_part_hashes/1, aich_root/1, aich_blocks/1]).
+         validate_hashset/3, aich_part_hashes/1, aich_root/1, aich_blocks/1,
+         aich_part/3, aich_assemble/1]).
 
 -define(PART_SIZE, 9728000).
 -define(BLOCK_SIZE, 184320).
@@ -167,20 +168,68 @@ valid_hash_list(Hashes, Count) when is_list(Hashes) ->
 valid_hash_list(_, _) ->
     false.
 
+%% aMule SHAHashSet.cpp, CAICHHashTree::FindHash. The extra leaf of
+%% an odd subtree goes to the side of its parent branch. The root is
+%% left. At a part boundary the unit changes from PARTSIZE to EMBLOCKSIZE
+%% without resetting the branch direction.
 -spec aich_part_hashes(binary()) -> [binary()].
 aich_part_hashes(Data) ->
-    [crypto:hash(sha, Part) || Part <- chunks(Data, ?PART_SIZE)].
+    Parts = chunks(Data, ?PART_SIZE),
+    N = length(Parts),
+    [aich_part(Part, Index, N) || {Index, Part} <- lists:enumerate(0, Parts)].
+
+-spec aich_part(binary(), non_neg_integer(), pos_integer()) -> binary().
+aich_part(Data, Index, Count) when Index >= 0, Index < Count, byte_size(Data) =< ?PART_SIZE ->
+    tree([crypto:hash(sha, B) || B <- chunks(Data, ?BLOCK_SIZE)],
+         branch(Index, Count, left)).
+
+branch(0, 1, Side) -> Side;
+branch(I, N, Side) ->
+    K = split_at(N, Side),
+    case I < K of
+        true -> branch(I, K, left);
+        false -> branch(I - K, N - K, right)
+    end.
+
+split_at(N, left) -> (N + 1) div 2;
+split_at(N, right) -> N div 2.
+
+tree([Hash], _) -> Hash;
+tree([_, _ | _] = Hashes, Side) ->
+    {L, R} = lists:split(split_at(length(Hashes), Side), Hashes),
+    crypto:hash(sha, [tree(L, left), tree(R, right)]).
+
+-spec aich_assemble([binary()]) -> binary().
+aich_assemble(Parts) -> tree(Parts, left).
 
 -spec aich_root(binary()) -> binary().
-aich_root(Data) ->
-    crypto:hash(sha, iolist_to_binary(aich_part_hashes(Data))).
+aich_root(Data) -> aich_assemble(aich_part_hashes(Data)).
 
 -spec aich_blocks(binary()) -> [binary()].
 aich_blocks(Data) ->
-    [crypto:hash(sha, Block) || Block <- chunks(Data, ?BLOCK_SIZE)].
+    [crypto:hash(sha, Block) || Part <- chunks(Data, ?PART_SIZE),
+                               Block <- chunks(Part, ?BLOCK_SIZE)].
 
 chunks(Data, Size) when byte_size(Data) =< Size ->
     [Data];
 chunks(Data, Size) ->
     <<Chunk:Size/binary, Rest/binary>> = Data,
     [Chunk | chunks(Rest, Size)].
+
+%% aMule PartFile::WritePartStatus uses the least significant bit
+%% first. An exact multiple has a trailing status position but no data
+%% there. A completed file is signalled separately with count zero.
+status_bits(Size, Have) ->
+    Count = status_part_count(Size),
+    Bytes = (Count+7) div 8,
+    << <<(lists:foldl(fun(I,A) ->
+            case maps:is_key(Byte*8+I,Have) of
+                true -> A bor (1 bsl I);
+                false -> A
+            end
+        end,0,lists:seq(0,7)))>> || Byte <- lists:seq(0,Bytes-1) >>.
+
+has_part(all,_) -> true;
+has_part(Bits,I) when is_binary(Bits),is_integer(I),I >= 0,I div 8 < byte_size(Bits) ->
+    binary:at(Bits,I div 8) band (1 bsl (I rem 8)) =/= 0;
+has_part(_,_) -> false.

@@ -69,7 +69,9 @@
     store_ref :: reference(),
     have = #{} :: #{non_neg_integer() => true},
     part_done_blocks = #{} :: #{non_neg_integer() => #{non_neg_integer() => true}},
-    part_sources = #{} :: #{non_neg_integer() => #{term() => true}},
+    offer = undefined,
+    offering = undefined,
+    part_sources = #{} :: #{non_neg_integer() => map()},
     sources = #{} :: #{term() => map()},
     pending = #{} :: map(),
     peer_refs = #{} :: #{reference() => {pid(), term()}},
@@ -79,6 +81,22 @@
     tick_ref = undefined :: reference() | undefined,
     sched_cursor = {0, 0} :: {non_neg_integer(), non_neg_integer()},
     config :: map(),
+    kad = false,
+    kad_keywords = false,
+    kad_timer = undefined,
+    next_publication = undefined,
+    fleet_job = undefined,
+    fleet_enabled = false,
+    engine = false,
+    published = undefined,
+    down = 0,
+    up = 0,
+    up_bucket = unlimited,
+    uploaded = 0,
+    sample = undefined,
+    down_rate = 0,
+    up_rate = 0,
+    limiter = unlimited,
     last_error = undefined :: term()
 }).
 
@@ -95,6 +113,8 @@
 %%         bad_part_limit, connect_timeout_ms, handshake_timeout_ms,
 %%         block_timeout_ms}
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
+start_link(#{config := _} = Spec) ->
+    gen_server:start_link(?MODULE, edl_ed2k:options(Spec), []);
 start_link(Opts) when is_map(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
 
@@ -150,10 +170,16 @@ init(Opts) ->
         [Reason | _] ->
             {stop, Reason};
         [] ->
-            {ok, Store} = edl_ed2k_store:start_link(#{dir => Dir, name => Name, size => Size}),
+            {ok, Store} = edl_ed2k_store:start_link(#{dir => Dir, name => Name, size => Size, aich => Aich}),
             StoreRef = erlang:monitor(process, Store),
             {PartPath, _FinalPath} = edl_ed2k_store:paths(Store),
             Existed = filelib:is_regular(PartPath),
+            %% A sub-part file uses its root directly, so a local import
+            %% can be checked even when no peer is online.
+            Expected = case {Existed,edl_ed2k_hash:hashset_count(Size),maps:get(hashset,Opts,undefined)} of
+                {true,0,undefined} -> {Hash};
+                {_,_,Set} -> Set
+            end,
             PartCount = edl_ed2k_hash:part_count(Size),
             Parts = build_parts(Size),
             TotalBlocks = lists:foldl(fun({_Off, Len}, N) -> N + block_count(Len) end,
@@ -178,7 +204,19 @@ init(Opts) ->
                 my_port => maps:get(my_port, Opts, 0),
                 nickname => maps:get(nickname, Opts, <<"edl">>)
             },
+            Down = maps:get(down, Opts, 0),
+            Up = maps:get(up, Opts, 0),
             S = #state{
+                fleet_enabled = maps:get(engine,Opts,false) andalso
+                    application:get_env(edl_fleet,data_enabled,false) =:= true andalso
+                    not maps:is_key(offer,maps:get(opts,Opts,#{})),
+                engine = maps:get(engine, Opts, false),
+                kad = maps:get(kad, Opts, false),
+                kad_keywords = maps:get(kad_keywords, Opts, false),
+                down = Down, limiter = limiter(Down),
+                up = Up, up_bucket = upload_bucket(Up),
+                offer = maps:get(offer,maps:get(opts,Opts,#{}),undefined),
+                hashset = Expected,
                 id = Id, dir = Dir, name = Name, size = Size, hash = Hash,
                 aich = Aich,
                 share = maps:get(share, Opts, undefined),
@@ -192,40 +230,130 @@ init(Opts) ->
             S1 = validate_resume(S),
             S2 = add_sources_list(S1, maps:get(peers, Opts, [])),
             S3 = attach_server(S2, maps:get(server, Opts, undefined)),
-            {ok, schedule_tick(S3)}
+            S4 = case S3#state.hashset of
+                     undefined -> S3;
+                     _ -> maybe_start_hashing(S3)
+                 end,
+            {ok, publish(schedule_tick(S4))}
     end.
 
+handle_call({adopt_callback,Via,Hash,Addr},{Peer,_},
+            #state{state = Phase,server = Server,hash = Hash,sources = Sources,
+                   config = Config,peer_refs = Refs,kad = Kad} = S)
+  when ((is_pid(Server) andalso Via=:=Server) orelse (Via=:=kad andalso Kad)),
+       Phase =:= downloading orelse Phase =:= checking ->
+    case count_active(S) < maps:get(max_connected,Config) andalso
+         map_size(Sources)<maps:get(max_sources,Config) andalso not maps:is_key(Addr,Sources) of
+        true ->
+            Ref = monitor(process,Peer),
+            Src = #{state => connecting,peer => Peer,retry_at => undefined,
+                    fails => 0,bad_parts => 0,rank => undefined,callback => true},
+            {reply,{ok,S#state.size},S#state{sources = Sources#{Addr => Src},
+                                           peer_refs = Refs#{Ref => {Peer,Addr}}}};
+        false -> {reply,full,S}
+    end;
 handle_call(status, _From, S) ->
     {reply, build_status(S), S};
 handle_call(pause, _From, S = #state{state = State})
   when State =:= checking; State =:= downloading ->
+    withdraw_partial(S),
     S1 = disconnect_all(S),
-    {reply, ok, cancel_tick(S1#state{state = paused, paused_state = State})};
+    {reply, ok, publish(cancel_tick(S1#state{state = paused, paused_state = State}))};
 handle_call(pause, _From, S) ->
     {reply, ok, S};
 handle_call(resume, _From, S = #state{state = paused, paused_state = PS}) ->
     S1 = S#state{state = PS, paused_state = undefined},
-    {reply, ok, schedule_tick(S1)};
+    {reply, ok, publish(schedule_tick(share_partial(S1)))};
 handle_call(resume, _From, S) ->
     {reply, ok, S};
 handle_call({add_sources, List}, _From, S) ->
     S1 = add_sources_list(S, List),
     {reply, ok, maybe_schedule(S1)};
+handle_call({set_limits, Limits}, _From, S) when is_map(Limits) ->
+    case {maps:get(down, Limits, S#state.down), maps:get(up, Limits, S#state.up)} of
+        {Down, Up} when is_integer(Down), Down >= 0, is_integer(Up), Up >= 0 ->
+            D = case Down =:= S#state.down of true -> S#state.limiter; false -> limiter(Down) end,
+            U = case Up =:= S#state.up of true -> S#state.up_bucket; false -> upload_bucket(Up) end,
+            {reply, ok, publish(S#state{down = Down, up = Up, limiter = D, up_bucket = U})};
+        _ -> {reply, {error, invalid_limits}, S}
+    end;
+%% All sockets serving this root share the same budget. Only socket
+%% owners wait for credit, and limited uploads use small plain fragments.
+handle_call({upload_grant, Hash, Start, Len}, _, #state{state = State, hash = Hash} = S)
+  when is_integer(Len), Len > 0, is_integer(Start), Start >= 0,
+       Start+Len =< S#state.size, State =:= seeding orelse State =:= downloading ->
+    PartSize = edl_ed2k_hash:part_size(),
+    %% Check both ends before fragmenting a request for rate limiting.
+    %% MAX_BLOCK_REQUEST is shorter than a part.
+    case State =:= seeding orelse
+         (Len < PartSize andalso S#state.aich =:= undefined andalso
+          maps:is_key(Start div PartSize,S#state.have) andalso
+          maps:is_key((Start+Len-1) div PartSize,S#state.have)) of
+        true -> upload_grant(Len,S);
+        false -> {reply,unverified,S}
+    end;
+handle_call(get_files, _From, S) ->
+    {reply, {error, unsupported}, S};
+handle_call({set_files, _}, _From, S) ->
+    {reply, {error, unsupported}, S};
 handle_call(_Req, _From, S) ->
     {reply, {error, unknown_call}, S}.
 
+handle_cast(publish_status, S) ->
+    {noreply, publish(S#state{published = undefined})};
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
-handle_info({tick, Ref}, S = #state{tick_ref = Ref}) ->
+handle_info(Message, S) ->
+    {noreply, Next} = on_info(Message, S),
+    {noreply, publish(Next)}.
+
+on_info({timeout,Ref,fleet},#state{fleet_job = {timer,Ref}} = S) ->
+    {noreply,fleet(S#state{fleet_job = undefined})};
+on_info({'DOWN',Ref,process,Pid,Result},#state{fleet_job = {Pid,Ref}} = S) ->
+    Next = S#state{fleet_job = undefined},
+    case {S#state.state,Result} of
+        {State,{found,Peers}} when State=:=checking;State=:=downloading ->
+            Existing = [K || {fleet,K} <- maps:keys(S#state.sources)],
+            Room = max(0,4-length(Existing)),
+            New = lists:sublist(Peers -- Existing,Room),
+            Updated = lists:foldl(fun(A,Acc) -> add_source_key({fleet,A},Acc) end,Next,New),
+            {noreply,retry_fleet(Updated)};
+        _ -> {noreply,retry_fleet(Next)}
+    end;
+on_info({uploaded, Hash, Bytes}, #state{hash = Hash, uploaded = Old} = S) ->
+    {noreply, sample(0, Bytes, S#state{uploaded = Old + Bytes})};
+on_info({timeout, Ref, rates}, #state{sample = {Ref, Start, Down, Up}} = S) ->
+    Elapsed = max(1, erlang:monotonic_time(millisecond) - Start),
+    Next = S#state{sample = undefined, down_rate = Down*1000 div Elapsed,
+                   up_rate = Up*1000 div Elapsed},
+    case Down + Up of
+        0 -> {noreply, Next};
+        _ -> {noreply, sample(0, 0, Next)}
+    end;
+on_info({partial_ready, Share, Hash}, #state{share = Share,hash = Hash,kad = true,
+                                                state = downloading} = S) ->
+    {noreply, discover(S#state{next_publication = now_ms()})};
+on_info({timeout, Ref, kad}, S = #state{kad_timer = Ref}) ->
+    {noreply, discover(S#state{kad_timer = undefined})};
+on_info({ed2k_kad_sources, Hash, Sources}, S = #state{hash = Hash, kad = true, state = State})
+  when State =:= checking; State =:= downloading ->
+    {noreply, add_sources_list(S, Sources)};
+on_info({tick, Ref}, S = #state{tick_ref = Ref}) ->
     S1 = tick(S#state{tick_ref = undefined}),
     {noreply, schedule_tick_if_active(S1)};
-handle_info({tick, _}, S) ->
+on_info({tick, _}, S) ->
     {noreply, S};
-handle_info({ed2k_peer, Peer, Event}, S) ->
+on_info({ed2k_peer, Peer, Event}, S) ->
     S1 = peer_event(Peer, Event, S),
     {noreply, maybe_schedule(S1)};
-handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
+on_info({'DOWN',Ref,process,Pid,Result},#state{offering={Pid,Ref}}=S) ->
+    Next = S#state{offering=undefined},
+    case Result of
+        normal -> {noreply,Next};
+        _ -> {noreply,error_state(Next,offer_failed)}
+    end;
+on_info({'DOWN', Ref, process, Pid, Reason}, S) ->
     if
         Ref =:= S#state.store_ref ->
             {noreply, error_state(S, {store_down, Reason})};
@@ -241,27 +369,29 @@ handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
                     {noreply, S}
             end
     end;
-handle_info({ed2k_sources, Hash, Sources}, S = #state{hash = Hash}) ->
+on_info({ed2k_sources, Hash, Sources}, S = #state{hash = Hash}) ->
     S1 = add_server_sources(Sources, S),
     {noreply, maybe_schedule(S1)};
-handle_info({ed2k_sources, _OtherHash, _Sources}, S) ->
+on_info({ed2k_sources, _OtherHash, _Sources}, S) ->
     {noreply, S};
-handle_info({ed2k_callback_requested, Ip, Port}, S) ->
+on_info({ed2k_callback_requested, Ip, Port}, S) ->
     %% a low-ID client wants our file: its callback is a new source to dial
     S1 = case normalize_source({Ip, Port}) of
              {ok, SrcKey} -> add_source_key(SrcKey, S);
              error -> S
          end,
     {noreply, maybe_schedule(S1)};
-handle_info({edl_ed2k_hashed, Store, Hashes}, S = #state{store = Store, hashing = true}) ->
+on_info({edl_ed2k_hashed, Store, Hashes}, S = #state{store = Store, hashing = true}) ->
     {noreply, apply_hashed(Hashes, S#state{hashing = false})};
-handle_info({edl_ed2k_verified, Store, Part, Result}, S = #state{store = Store}) ->
+on_info({edl_ed2k_verified, Store, Part, Result}, S = #state{store = Store}) ->
     S1 = S#state{verifying = maps:remove(Part, S#state.verifying)},
     {noreply, maybe_schedule(part_verified(Part, Result, S1))};
-handle_info(_Info, S) ->
+on_info(_Info, S) ->
     {noreply, S}.
 
 terminate(_Reason, S) ->
+    case S#state.offering of {Pid,_} -> exit(Pid,kill); _ -> ok end,
+    cancel_discovery(S),
     cancel_tick(S),
     stop_all_peers(S),
     detach_server(S),
@@ -294,7 +424,12 @@ cancel_tick(S) ->
 
 tick(S = #state{state = State}) when State =:= checking; State =:= downloading ->
     Now = now_ms(),
-    S1 = retry_sources(Now, S),
+    S0 = case S of
+             #state{engine = true, server = undefined} ->
+                 attach_server(S, whereis(edl_ed2k_server));
+             _ -> S
+         end,
+    S1 = retry_sources(Now, S0),
     S2 = connect_new_sources(S1),
     maybe_schedule(S2);
 tick(S) ->
@@ -362,7 +497,8 @@ clamp_inflight(_) ->
 connect_new_sources(S) ->
     Max = maps:get(max_connected, S#state.config),
     Active = count_active(S),
-    Candidates = [K || {K, #{state := new}} <- maps:to_list(S#state.sources)],
+    Candidates = [K || {K, #{state := new} = Source} <- maps:to_list(S#state.sources),
+                       not is_map_key(callback,Source)],
     connect_loop(Candidates, Max - Active, S).
 
 connect_loop(_Keys, Room, S) when Room =< 0 ->
@@ -374,14 +510,20 @@ connect_loop([SrcKey | Rest], Room, S) ->
       connect_timeout_ms := ConnT, handshake_timeout_ms := HsT,
       block_timeout_ms := BlockT} = S#state.config,
     {Ip, Port} = SrcKey,
-    Opts = #{owner => self(), addr => {Ip, Port}, hash => S#state.hash, size => S#state.size,
+    Target = maps:get(target_user,maps:get(SrcKey,S#state.sources),undefined),
+    Public = #{owner => self(), target_user => Target, server => S#state.server, addr => {Ip, Port}, hash => S#state.hash, size => S#state.size,
              my_hash => MyHash, my_id => MyId, my_port => MyPort, nickname => Nick,
              connect_timeout_ms => ConnT, handshake_timeout_ms => HsT,
              block_timeout_ms => BlockT},
+    Opts = case Ip of
+        fleet -> Public#{fleet => S#state.hash,server => undefined,my_port => 0,
+                         my_id => 0,my_hash => crypto:strong_rand_bytes(16),nickname => <<"edl">>};
+        _ -> Public
+    end,
     case edl_ed2k_peer:start(Opts) of
         {ok, Peer} ->
             Ref = erlang:monitor(process, Peer),
-            Src = #{state => connecting, peer => Peer, retry_at => undefined,
+            Src = #{state => connecting, target_user => Target, peer => Peer, retry_at => undefined,
                     fails => maps:get(fails, maps:get(SrcKey, S#state.sources)),
                     bad_parts => maps:get(bad_parts, maps:get(SrcKey, S#state.sources)),
                     rank => undefined},
@@ -415,14 +557,16 @@ schedule_blocks(S) ->
 
 fill_source(SrcKey, S) ->
     case maps:find(SrcKey, S#state.sources) of
-        {ok, #{state := accepted, peer := Peer}} when is_pid(Peer) ->
+        {ok, #{state := accepted, peer := Peer, availability := Bits}} when is_pid(Peer) ->
             Room = maps:get(max_inflight_blocks, S#state.config) - pending_for_source(SrcKey, S),
             case Room =< 0 of
                 true ->
                     S;
                 false ->
                     Take = min(Room, ?MAX_BATCH),
-                    {Blocks, S1} = take_needed(S, Take),
+                    {Candidates, Next} = take_needed(S, Take, Bits),
+                    {Blocks, Bucket} = grant(Candidates, S#state.limiter, now_ms(), []),
+                    S1 = Next#state{limiter = Bucket},
                     case Blocks of
                         [] ->
                             S1;
@@ -457,17 +601,36 @@ pending_for_source(SrcKey, S) ->
                  (_, _, N) -> N
               end, 0, S#state.pending).
 
+sample(Down, Up, #state{sample = undefined} = S) ->
+    Ref = erlang:start_timer(1000, self(), rates),
+    S#state{sample = {Ref, erlang:monotonic_time(millisecond), Down, Up}};
+sample(Down, Up, #state{sample = {Ref, Start, D, U}} = S) ->
+    S#state{sample = {Ref, Start, Down + D, Up + U}}.
+
+upload_bucket(Up) -> edl_rate_limit:paced(Up * 1024, 10240).
+
+limiter(Down) ->
+    edl_rate_limit:new(Down * 1024, edl_ed2k_hash:block_size()).
+
+%% Reserve bytes before asking any peer, sharing a bucket across sockets.
+grant([], Bucket, _, Acc) -> {lists:reverse(Acc), Bucket};
+grant([{_, _, Start, End} = Block | Rest], Bucket, Now, Acc) ->
+    case edl_rate_limit:allow(Bucket, End - Start, Now) of
+        {true, Next} -> grant(Rest, Next, Now, [Block | Acc]);
+        {false, Next} -> {lists:reverse(Acc), Next}
+    end.
+
 %% Take up to Count block ranges that are neither verified, done, nor
 %% pending, scanning from the saved cursor (wrapping once).
-take_needed(S, Count) ->
-    {Blocks, Cursor} = take_needed_loop(S, S#state.sched_cursor, Count, S#state.total_blocks, []),
+take_needed(S, Count, Bits) ->
+    {Blocks, Cursor} = take_needed_loop(S, Bits, S#state.sched_cursor, Count, S#state.total_blocks, []),
     {Blocks, S#state{sched_cursor = Cursor}}.
 
-take_needed_loop(_S, Cursor, 0, _Left, Acc) ->
+take_needed_loop(_S, _Bits, Cursor, 0, _Left, Acc) ->
     {lists:reverse(Acc), Cursor};
-take_needed_loop(_S, Cursor, _Count, Left, Acc) when Left =< 0 ->
+take_needed_loop(_S, _Bits, Cursor, _Count, Left, Acc) when Left =< 0 ->
     {lists:reverse(Acc), Cursor};
-take_needed_loop(S, {Part, Block}, Count, Left, Acc) ->
+take_needed_loop(S, Bits, {Part, Block}, Count, Left, Acc) ->
     %% normalize the cursor to a live block position
     {Part1, Block1} = case Part >= S#state.part_count of
                           true -> {0, 0};
@@ -478,17 +641,20 @@ take_needed_loop(S, {Part, Block}, Count, Left, Acc) ->
                                   false -> {Part, Block}
                               end
                       end,
-    {Start, End} = block_range(S, Part1, Block1),
-    HavePart = maps:is_key(Part1, S#state.have),
-    Done = block_done(S, Part1, Block1),
-    Pending = maps:is_key({Start, End}, S#state.pending),
-    Next = next_block_pos(S, Part1, Block1),
-    case (not HavePart) andalso (not Done) andalso (not Pending) of
+    case maps:is_key(Part1,S#state.have) orelse not edl_ed2k_hash:has_part(Bits,Part1) of
         true ->
-            take_needed_loop(S, Next, Count - 1, Left - 1,
-                             [{Part1, Block1, Start, End} | Acc]);
+            %% Skip the entire unavailable part, including on wraparound.
+            {_,Size} = element(Part1+1,S#state.parts),
+            Next = {(Part1+1) rem S#state.part_count,0},
+            take_needed_loop(S,Bits,Next,Count,Left-(block_count(Size)-Block1),Acc);
         false ->
-            take_needed_loop(S, Next, Count, Left - 1, Acc)
+            {Start,End} = block_range(S,Part1,Block1),
+            Next = next_block_pos(S,Part1,Block1),
+            case block_done(S,Part1,Block1) orelse maps:is_key({Start,End},S#state.pending) of
+                true -> take_needed_loop(S,Bits,Next,Count,Left-1,Acc);
+                false -> take_needed_loop(S,Bits,Next,Count-1,Left-1,
+                                          [{Part1,Block1,Start,End}|Acc])
+            end
     end.
 
 next_block_pos(S, Part, Block) ->
@@ -522,6 +688,10 @@ peer_event(Peer, Event, S) ->
             S
     end.
 
+handle_peer_event(SrcKey, _Peer, {user_hash, User}, S) when byte_size(User)=:=16; byte_size(User)=:=32 ->
+    update_source(SrcKey,fun(Src) -> Src#{user_hash => User} end,S);
+handle_peer_event(_SrcKey, _Peer, {sources, Sources}, S) ->
+    add_sources_list(S, Sources);
 handle_peer_event(SrcKey, Peer, {hashset, Hashes}, S) ->
     case edl_ed2k_hash:validate_hashset(S#state.hash, S#state.size, Hashes) of
         {error, _} ->
@@ -540,8 +710,9 @@ handle_peer_event(SrcKey, Peer, {hashset, Hashes}, S) ->
                     drop_source(SrcKey, different_hashset, S)
             end
     end;
-handle_peer_event(SrcKey, _Peer, {status, _PartCount, _Bits}, S) ->
-    update_source(SrcKey, fun(Src) -> Src#{state => upload} end, S);
+handle_peer_event(SrcKey, _Peer, {status, Count, Bits}, S) ->
+    Availability = case Count of 0 -> all; _ -> Bits end,
+    update_source(SrcKey, fun(Src) -> Src#{state => upload,availability => Availability} end, S);
 handle_peer_event(SrcKey, _Peer, accepted, S) ->
     update_source(SrcKey, fun(Src) -> Src#{state => accepted, rank => undefined,
                                             retry_at => undefined, fails => 0} end, S);
@@ -592,7 +763,7 @@ block_arrived(SrcKey, Start, Data, S) ->
             S1 = S#state{pending = Pending1},
             case edl_ed2k_store:write(S1#state.store, Start, Data) of
                 ok ->
-                    S2 = mark_block(S1, Part, BlockIdx, QSrc),
+                    S2 = sample(byte_size(Data), 0, mark_block(S1, Part, BlockIdx, QSrc, byte_size(Data))),
                     case part_blocks_done(S2, Part) of
                         true -> verify_part(Part, S2);
                         false -> S2
@@ -606,11 +777,13 @@ block_arrived(SrcKey, Start, Data, S) ->
             S
     end.
 
-mark_block(S, Part, BlockIdx, SrcKey) ->
+mark_block(S, Part, BlockIdx, SrcKey, Bytes) ->
+    User = maps:get(user_hash,maps:get(SrcKey,S#state.sources,#{}),undefined),
+    K = {SrcKey,User},
     Done = maps:get(Part, S#state.part_done_blocks, #{}),
     Srcs = maps:get(Part, S#state.part_sources, #{}),
     S#state{part_done_blocks = (S#state.part_done_blocks)#{Part => Done#{BlockIdx => true}},
-            part_sources = (S#state.part_sources)#{Part => Srcs#{SrcKey => true}}}.
+            part_sources = (S#state.part_sources)#{Part => Srcs#{K => maps:get(K,Srcs,0)+Bytes}}}.
 
 part_blocks_done(S, Part) ->
     {_Off, Len} = element(Part + 1, S#state.parts),
@@ -632,13 +805,16 @@ verify_part(Part, S = #state{hashset = Hashset}) when is_tuple(Hashset) ->
     end.
 
 part_verified(Part, {ok, match}, S) ->
+    %% Never reward corrupt, duplicate or unsolicited bytes.
+    maps:foreach(fun({_,User},N) -> edl_ed2k_credits:add(User,N,0) end,
+                 maps:get(Part,S#state.part_sources,#{})),
     S1 = S#state{have = (S#state.have)#{Part => true},
                  part_done_blocks = maps:remove(Part, S#state.part_done_blocks),
                  part_sources = maps:remove(Part, S#state.part_sources)},
     _ = write_resume(S1),
     case map_size(S1#state.have) =:= S1#state.part_count of
         true -> complete(S1);
-        false -> S1
+        false -> share_partial(S1)
     end;
 part_verified(Part, {ok, mismatch}, S) ->
     part_failed(Part, S);
@@ -649,7 +825,7 @@ part_verified(_Part, {error, Reason}, S) ->
 %% block to it, drop those at the limit, and clear the part so all its blocks
 %% are requested again.
 part_failed(Part, S) ->
-    Contributors = maps:keys(maps:get(Part, S#state.part_sources, #{})),
+    Contributors = lists:usort([Key || {Key,_} <- maps:keys(maps:get(Part,S#state.part_sources,#{}))]),
     S1 = drop_bad_sources(Contributors, S),
     Pending1 = maps:filter(fun(_Range, #{part := P}) -> P =/= Part end, S1#state.pending),
     S1#state{part_done_blocks = maps:remove(Part, S1#state.part_done_blocks),
@@ -693,6 +869,8 @@ source_peer_down(SrcKey, PeerPid, S) ->
     Pending1 = maps:filter(fun(_Range, #{peer := P}) -> P =/= PeerPid end, S#state.pending),
     S1 = S#state{pending = Pending1},
     case maps:find(SrcKey, S1#state.sources) of
+        {ok,#{callback := true,peer := PeerPid}} ->
+            S1#state{sources = maps:remove(SrcKey,S1#state.sources)};
         {ok, Src = #{peer := PeerPid}} ->
             case maps:get(state, Src) of
                 dropped ->
@@ -735,7 +913,7 @@ apply_hashed(Hashes, S = #state{hashset = Expected}) when Expected =/= undefined
             complete(S1);
         false ->
             case S1#state.state of
-                checking -> S1#state{state = downloading};
+                checking -> share_partial(S1#state{state = downloading});
                 paused when S1#state.paused_state =:= checking ->
                     S1#state{paused_state = downloading};
                 _ -> S1
@@ -748,22 +926,54 @@ complete(S = #state{state = State}) when State =/= error ->
     case edl_ed2k_store:finalize(S#state.store) of
         ok ->
             S1 = disconnect_all(S),
-            S2 = detach_server(S1),
+            S2 = case S1#state.engine of
+                     true -> (detach_server(S1))#state{share = whereis(edl_ed2k_share)};
+                     false -> detach_server(S1)
+                 end,
             _ = maybe_add_to_share(S2),
             _ = write_resume(S2),
-            S2#state{state = seeding, paused_state = undefined, last_error = undefined};
+            offer(S2#state{state = seeding, paused_state = undefined, last_error = undefined});
         {error, Reason} ->
             error_state(S, {finalize, Reason})
     end;
 complete(S) ->
     S.
 
+offer(#state{offer = {Provider,Owner},dir = Dir,name = Name,id = Id} = S) ->
+    Job = spawn_opt(fun() ->
+        ok = Provider:offer(Id,filename:join(Dir,Name),Owner,read_file)
+    end,[link,monitor]),
+    S#state{offering = Job};
+offer(S) -> S.
+
+%% AICH links require the complete tree before any data is shared.
+%% A verified MD4 entry is backed by the store, never by a partial path.
+share_partial(#state{state = downloading,share = Share,aich = undefined,
+                     have = Have,hashset = Hashes,size = Size} = S)
+  when is_pid(Share),map_size(Have) > 0,is_tuple(Hashes) ->
+    Count = edl_ed2k_hash:status_part_count(Size),
+    case Count =< 65535 of
+        true ->
+            Entry = #{name => S#state.name,hash => S#state.hash,size => Size,
+                      store => S#state.store,
+                      status => {Count,edl_ed2k_hash:status_bits(Size,Have)},
+                      hashset => edl_ed2k_hash:answer_hashset(Size,tuple_to_list(Hashes))},
+            gen_server:cast(Share,{partial,self(),Entry});
+        false -> ok
+    end,
+    S;
+share_partial(S) -> S.
+
+withdraw_partial(#state{share = P,hash = H}) when is_pid(P) ->
+    gen_server:cast(P,{withdraw,self(),H});
+withdraw_partial(_) -> ok.
+
 %% A finished download enters the shared index when a share process is
 %% configured: the download coordinator holds the verified hashset, so the
 %% index gets the wire answer list without re-reading the file.
 maybe_add_to_share(S = #state{share = Share, hashset = Hashset})
   when is_pid(Share), is_tuple(Hashset) ->
-    Entry = #{path => filename:join(S#state.dir, S#state.name),
+    Entry = #{temporary => S#state.engine, path => filename:join(S#state.dir, S#state.name),
               name => S#state.name,
               size => S#state.size,
               hash => S#state.hash,
@@ -780,6 +990,7 @@ maybe_add_to_share(_S) ->
     ok.
 
 error_state(S, Reason) ->
+    withdraw_partial(S),
     logger:warning("edl: ed2k download ~s failed: ~0p", [S#state.id, Reason]),
     S1 = disconnect_all(S),
     _ = cancel_tick(S1),
@@ -794,7 +1005,7 @@ disconnect_all(S) ->
                              _ -> Src#{state => new, peer => undefined, retry_at => undefined,
                                        rank => undefined}
                          end
-                 end, S1#state.sources),
+                 end, maps:filter(fun(_,Src) -> not maps:is_key(callback,Src) end,S1#state.sources)),
     S1#state{sources = Sources1, pending = #{},
              part_done_blocks = #{}, part_sources = #{}, sched_cursor = {0, 0}}.
 
@@ -814,6 +1025,13 @@ add_sources_list(S, List) when is_list(List) ->
 add_sources_list(S, _Other) ->
     S.
 
+add_one_source({obfuscated,Addr,<<_:128>>=User},S) ->
+    case edl_ed2k_obfuscation:enabled() andalso normalize_source(Addr) of
+        {ok,K} when User=/= <<0:128>>,not is_map_key(K,S#state.sources) ->
+            Next = add_source_key(K,S),
+            update_source(K,fun(Src) -> Src#{target_user=>User} end,Next);
+        _ -> S
+    end;
 add_one_source(Entry, S) ->
     case normalize_source(Entry) of
         {ok, SrcKey} ->
@@ -858,6 +1076,16 @@ add_server_sources(Sources, S) when is_list(Sources) ->
                   is_integer(Id), Id >= ?LOW_ID_LIMIT, Id =< 16#FFFFFFFF,
                   is_integer(Port), Port > 0, Port =< 65535,
                   <<A, B, C, D>> <- [<<Id:32/little>>]],
+    case {S#state.server,maps:get(my_port,S#state.config),S#state.state} of
+        {Server,LocalPort,Phase} when is_pid(Server),LocalPort > 0,
+                                      (Phase =:= downloading orelse Phase =:= checking) ->
+            Room = max(0,maps:get(max_connected,S#state.config)-count_active(S)),
+            Low = [{I,P} || {I,P} <- Sources,is_integer(I),I>0,I < ?LOW_ID_LIMIT,
+                            is_integer(P),P>0,P=<65535],
+            [gen_server:cast(Server,{callback,self(),S#state.hash,I,P}) ||
+                 {I,P} <- lists:sublist(Low,Room)];
+        _ -> ok
+    end,
     add_sources_list(S, Entries);
 add_server_sources(_Sources, S) ->
     S.
@@ -937,7 +1165,9 @@ write_resume(S) ->
 %% accepted, and its parts list is never trusted (parts come from hashing
 %% the .part file).
 validate_resume(S) ->
-    case file:read_file(S#state.resume_file) of
+    case filelib:file_size(S#state.resume_file) =< 1048576 andalso
+         file:read_file(S#state.resume_file) of
+        false -> S;
         {ok, Bin} ->
             try json:decode(Bin) of
                 Doc when is_map(Doc) ->
@@ -983,16 +1213,91 @@ valid_parts(_, _) ->
 %% status and small helpers
 %%-----------------------------------------------------------------------------
 
+cancel_discovery(#state{kad_timer = undefined}) -> ok;
+cancel_discovery(S) ->
+    erlang:cancel_timer(S#state.kad_timer),
+    edl_ed2k_kad_node:cancel(edl_ed2k_kad_node, S#state.hash).
+
+discover(S = #state{kad = false}) -> S;
+discover(S = #state{state = State}) ->
+    cancel_discovery(S),
+    case State of
+        paused -> S#state{kad_timer = undefined,next_publication = undefined};
+        error -> S#state{kad_timer = undefined,next_publication = undefined};
+        _ ->
+            %% One lookup per hash. Alternate a source publication with
+            %% ordinary lookups until the download finishes.
+            Now = now_ms(),
+            Next = S#state.next_publication,
+            {Mode,Delay,Due} = case State of
+                seeding -> {publish,1800000,undefined};
+                downloading when is_integer(Next),Next =< Now ->
+                    case is_process_alive(S#state.share) of
+                        true -> {publish,60000,Now+1800000};
+                        false -> {find,60000,undefined}
+                    end;
+                _ -> {find,60000,Next}
+            end,
+            edl_ed2k_kad_node:discover(edl_ed2k_kad_node, S#state.hash, S#state.size, Mode),
+            case State =:= seeding andalso S#state.kad_keywords =:= true of
+                true -> edl_ed2k_kad_node:publish_keywords(edl_ed2k_kad_node, S#state.hash,
+                                                           S#state.name, S#state.size);
+                false -> ok
+            end,
+            S#state{kad_timer = erlang:start_timer(Delay, self(), kad),next_publication = Due}
+    end.
+
+%% Only engine children own registry rows. Status updates are local ETS
+%% writes, with events only for transitions, including asynchronous errors.
+publish(S = #state{engine = false}) -> S;
+publish(S = #state{id = Id, state = State, published = Previous}) ->
+    Key = {State, map_size(S#state.have), map_size(S#state.sources),
+           count_active(S), count_in_state(dropped, S), S#state.down, S#state.up,
+           S#state.uploaded, S#state.down_rate, S#state.up_rate},
+    case Previous of
+        Key -> S;
+        _ ->
+            try ets:insert(edl_downloads, {{status, Id}, build_status(S)})
+            catch error:badarg -> ok end,
+            case Previous of
+                undefined -> ok;
+                _ when element(1, Previous) =:= State -> ok;
+                _ ->
+                    Type = case State of
+                               seeding -> <<"download_completed">>;
+                               _ -> <<"state_changed">>
+                           end,
+                    edl_events:notify(#{<<"type">> => Type, <<"id">> => Id,
+                                        <<"protocol">> => <<"ed2k">>,
+                                        <<"state">> => atom_to_binary(State)})
+            end,
+            Updated = S#state{published = Key},
+            case Previous =:= undefined orelse element(1, Previous) =/= State of
+                true -> fleet(discover(Updated));
+                false -> Updated
+            end
+    end.
+
 build_status(S = #state{state = State}) ->
+    Bytes = downloaded_bytes(S),
     #{id => S#state.id,
       protocol => ed2k,
+      dir => S#state.dir,
+      total_size => S#state.size,
+      download_limit => S#state.down,
+      upload_limit => S#state.up,
+      uploaded => S#state.uploaded,
+      upload_rate => S#state.up_rate,
+      download_rate => S#state.down_rate,
+      progress => Bytes / S#state.size,
+      error => S#state.last_error,
       state => State,
       name => S#state.name,
       size => S#state.size,
       parts => S#state.part_count,
       parts_have => map_size(S#state.have),
-      downloaded => downloaded_bytes(S),
-      left => S#state.size - downloaded_bytes(S),
+      downloaded => Bytes,
+      left => S#state.size - Bytes,
       hashset => S#state.hashset =/= undefined,
       sources => #{total => map_size(S#state.sources),
                    connected => count_active(S),
@@ -1033,3 +1338,37 @@ block_range(S, Part, BlockIdx) ->
 
 now_ms() ->
     erlang:monotonic_time(millisecond).
+
+upload_grant(Len,S) ->
+    Bytes = case S#state.up of 0 -> Len; _ -> min(10240, Len) end,
+    {Ok, Bucket} = edl_rate_limit:allow(S#state.up_bucket, Bytes, erlang:monotonic_time(millisecond)),
+    Reply = case Ok of
+        true -> {ok, Bytes};
+        false -> {wait, min(500, edl_rate_limit:wait_ms(Bucket, Bytes))}
+    end,
+    {reply, Reply, S#state{up_bucket = Bucket}}.
+
+
+%% Managed sessions carry ordinary eDonkey frames over the authenticated
+%% socket. The provider installed by the fleet app is absent in standalone
+%% mode. Announce only finalized files in the local upload index.
+fleet(#state{fleet_enabled = false} = S) -> S;
+fleet(#state{state = Phase,hash = H,fleet_job = Job} = S) ->
+    try
+        Provider = ets:lookup_element(edl_fleet_share,ed2k_provider,2),
+        #{seed := Seed} = ets:lookup_element(edl_fleet_share,config,2),
+        case Phase of
+            seeding when Seed -> Provider:announce_ed2k(H),S;
+            paused -> Provider:announce_ed2k(undefined),S;
+            error -> Provider:announce_ed2k(undefined),S;
+            _ when Job =:= undefined,Phase =/= seeding ->
+                Work = spawn_monitor(fun() -> exit({found,Provider:lookup_ed2k(H)}) end),
+                S#state{fleet_job = Work};
+            _ -> S
+        end
+    catch error:badarg -> S end.
+
+retry_fleet(#state{state = Phase} = S) when Phase=:=checking;Phase=:=downloading ->
+    Delay = case count_active(S) of 0 -> 5000; _ -> 60000 end,
+    S#state{fleet_job = {timer,erlang:start_timer(Delay,self(),fleet)}};
+retry_fleet(S) -> S.

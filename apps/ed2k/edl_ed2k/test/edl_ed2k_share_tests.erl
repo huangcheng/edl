@@ -212,3 +212,28 @@ bad_slots_option_test() ->
     %% unlinked start: a rejected init must not take the test process down
     ?assertMatch({error, _},
                  gen_server:start(edl_ed2k_share, #{name => undefined, upload_slots => 0}, [])).
+
+temporary_owner_test() ->
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    Path = filename:join(Dir, <<"file.bin">>),
+    ok = file:write_file(Path, <<"abc">>),
+    {ok, Share} = edl_ed2k_share:start_link(#{name => undefined}),
+    Hash = edl_md4:hash(<<"abc">>),
+    Parent = self(),
+    Owner = spawn(fun() ->
+        Result = edl_ed2k_share:add_file(Share, #{name => <<"file.bin">>, size => 3,
+            path => Path, temporary => true, hash => Hash, hashset => []}),
+        Parent ! {registered, Result},
+        receive stop -> ok end
+    end),
+    try
+        receive {registered, Result} -> ?assertEqual(ok, Result) after 2000 -> error(timeout) end,
+        ?assertMatch({ok, _}, edl_ed2k_share:lookup(Share, Hash)),
+        Owner ! stop,
+        ?assert(edl_ed2k_test_server:wait_for(
+          fun() -> edl_ed2k_share:lookup(Share, Hash) =:= error end, 2000))
+    after
+        Owner ! stop,
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.

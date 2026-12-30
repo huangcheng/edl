@@ -8,7 +8,7 @@
 -module(edl_bt_listener).
 -behaviour(gen_server).
 
--export([start_link/0, port/0, reserved/1]).
+-export([start_link/0, port/0, reserved/1, accept_fleet/3, fleet_id/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(MAX_PENDING, 128).
@@ -27,31 +27,25 @@ port() ->
 %% Reserved bits we advertise, inbound and outbound, for a torrent that
 %% may use the DHT: the extension protocol (BEP-10, byte 5 bit 0x10) always;
 %% the DHT bit (BEP-5, byte 7 bit 0x01) only for a torrent that will send the
-%% port message, so the bit and its fulfilment share one condition. FAST
-%% (BEP-6) stays clear until it lands.
+%% port message, so the bit and its fulfilment share one condition.
+%% Fast (BEP-6) is negotiated independently.
 -spec reserved(boolean()) -> binary().
 reserved(Dht) ->
     Bit = case Dht of true -> 1; false -> 0 end,
-    <<0:40, 16#10:8, 0:8, Bit:8>>.
+    <<0:40, 16#10:8, 0:8, (Bit bor 4):8>>.
 
 init([]) ->
     ConfigPort = application:get_env(edl_engine, listen_port, 6881),
     case open_listener(ConfigPort, 10) of
         {ok, Sock, Actual} ->
-            persistent_term:put({edl, listen_port}, Actual),
-            self() ! accept,
-            {ok, #{sock => Sock, port => Actual, pending => 0,
-                   readers => #{}, ip_counts => #{}}};
+            start_acceptors(Sock, Actual);
         {error, Reason} when ConfigPort =/= 0 ->
             logger:warning("edl: configured listen port ~p unavailable (~0p); "
                            "falling back to an ephemeral port",
                            [ConfigPort, Reason]),
             case open_listener(0, 1) of
                 {ok, Sock, Actual} ->
-                    persistent_term:put({edl, listen_port}, Actual),
-                    self() ! accept,
-                    {ok, #{sock => Sock, port => Actual, pending => 0,
-                           readers => #{}, ip_counts => #{}}};
+                    start_acceptors(Sock, Actual);
                 {error, Reason2} ->
                     {stop, {listen_error, Reason2}}
             end;
@@ -78,45 +72,37 @@ open_listener(Port, Attempts) when Attempts > 0 ->
 %% Accept loop
 %%-----------------------------------------------------------------------------
 
-handle_info(accept, #{sock := Listen} = S) ->
-    case gen_tcp:accept(Listen) of
-        {ok, Sock} ->
-            case inet:peername(Sock) of
-                {ok, {Ip, _Port}} ->
-                    case allow(Ip, S) of
-                        true ->
-                            {Reader, Ref} = spawn_monitor(fun() -> reader_loop() end),
-                            ok = gen_tcp:controlling_process(Sock, Reader),
-                            Reader ! {handshake, Sock},
-                            S1 = S#{pending := maps:get(pending, S) + 1,
-                                    readers := maps:put(Ref, Ip, maps:get(readers, S)),
-                                    ip_counts := maps:update_with(Ip, fun(N) -> N + 1 end, 1,
-                                                                   maps:get(ip_counts, S))},
-                            self() ! accept,
-                            {noreply, S1};
-                        false ->
-                            gen_tcp:close(Sock),
-                            self() ! accept,
-                            {noreply, S}
-                    end;
-                {error, _Reason} ->
-                    gen_tcp:close(Sock),
-                    self() ! accept,
-                    {noreply, S}
+%% Separate v6-only and v4 sockets preserve the address family. Each
+%% acceptor waits for admission before accepting again. This keeps the
+%% pending limit global and lets the owner drain reader monitors promptly.
+start_acceptors(V4, Port) ->
+    V6 = case application:get_env(edl_bt, listen_ipv6, true) of
+        true ->
+            case gen_tcp:listen(Port, [inet6,binary,{ipv6_v6only,true},{active,false},
+                                       {reuseaddr,true},{backlog,256},{nodelay,true}]) of
+                {ok, Sock} -> [Sock];
+                {error, _} -> []
             end;
-        {error, closed} ->
-            {stop, normal, S};
-        {error, Reason} when Reason =:= emfile; Reason =:= enfile ->
-            %% out of descriptors: accept fails at once, so re-arm with a
-            %% delay instead of spinning a scheduler until an fd frees
-            logger:warning("edl: listener ran out of file descriptors (~p); retrying in ~pms",
-                           [Reason, ?ACCEPT_RETRY_MS]),
-            erlang:send_after(?ACCEPT_RETRY_MS, self(), accept),
-            {noreply, S};
-        {error, _Reason} ->
-            self() ! accept,
-            {noreply, S}
-    end;
+        _ -> []
+    end,
+    Owner = self(),
+    Sockets = [V4 | V6],
+    [spawn_link(fun() -> accept(Owner, Sock) end) || Sock <- Sockets],
+    persistent_term:put({edl, listen_port}, Port),
+    {ok, #{sockets => Sockets, port => Port, pending => 0, readers => #{}, ip_counts => #{}}}.
+
+accept(Owner, Listen) ->
+    case gen_tcp:accept(Listen) of
+        {ok,Sock} ->
+            case gen_tcp:controlling_process(Sock, Owner) of
+                ok -> gen_server:call(Owner, {admit,Sock}, infinity);
+                _ -> gen_tcp:close(Sock)
+            end,
+            accept(Owner, Listen);
+        {error, closed} -> ok;
+        {error, _} -> timer:sleep(?ACCEPT_RETRY_MS), accept(Owner, Listen)
+    end.
+
 handle_info({'DOWN', Ref, process, _Pid, _Reason},
             #{readers := Readers, ip_counts := Counts, pending := Pending} = S) ->
     {Readers2, Counts2} =
@@ -134,14 +120,32 @@ handle_info({'DOWN', Ref, process, _Pid, _Reason},
     {noreply, S#{pending := erlang:max(0, Pending - 1),
                  readers := Readers2, ip_counts := Counts2}}.
 
+handle_call({admit,Sock}, _From, S) ->
+    case edl_bt_socket:peername(Sock) of
+        {ok, {Ip,_}} ->
+            case allow(Ip,S) of
+                true ->
+                    {Reader, Ref} = spawn_monitor(fun reader_loop/0),
+                    case edl_bt_socket:transfer(Sock, Reader) of
+                        ok -> Reader ! {handshake,Sock};
+                        _ -> edl_bt_socket:close(Sock), exit(Reader, kill)
+                    end,
+                    {reply, ok, S#{pending := maps:get(pending,S)+1,
+                                   readers := maps:put(Ref,Ip,maps:get(readers,S)),
+                                   ip_counts := maps:update_with(Ip,fun(N) -> N+1 end,1,
+                                                                 maps:get(ip_counts,S))}};
+                false -> edl_bt_socket:close(Sock), {reply,ok,S}
+            end;
+        _ -> edl_bt_socket:close(Sock), {reply,ok,S}
+    end;
 handle_call(_Request, _From, S) ->
     {reply, {error, bad_request}, S}.
 
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
-terminate(_Reason, #{sock := Sock}) ->
-    gen_tcp:close(Sock),
+terminate(_Reason, #{sockets := Sockets}) ->
+    lists:foreach(fun gen_tcp:close/1, Sockets),
     ok;
 terminate(_Reason, _S) ->
     ok.
@@ -165,43 +169,53 @@ reader_loop() ->
     end.
 
 handshake(Sock) ->
-    case gen_tcp:recv(Sock, 68, ?HANDSHAKE_TIMEOUT) of
-        {ok, Data} ->
-            handle_handshake(Sock, Data);
+    case edl_bt_obfuscation:accept(Sock,?HANDSHAKE_TIMEOUT) of
+        {ok,Data,Cipher} ->
+            handle_handshake(Sock,Data,Cipher);
         {error, _Reason} ->
-            gen_tcp:close(Sock)
+            edl_bt_socket:close(Sock)
     end.
 
-handle_handshake(Sock, Data) ->
+peer_reserved(Sock, Spec) ->
+    Bits = maps:get(reserved, Spec, reserved(false)),
+    case edl_bt_socket:peername(Sock) of
+        {ok, {IP, _}} when tuple_size(IP) =:= 8 ->
+            case edl_bt_dht_node:port(inet6) of
+                undefined -> reserved(false);
+                _ -> Bits
+            end;
+        _ -> Bits
+    end.
+
+handle_handshake(Sock,Data,Cipher) ->
     case edl_bt_wire:decode_handshake(Data) of
         {ok, #{info_hash := InfoHash} = Handshake, Rest} ->
             case lookup_torrent(InfoHash) of
                 {ok, TorrentPid} ->
                     case edl_bt_torrent:peer_spec(TorrentPid) of
                         #{info_hash := InfoHash, peer_id := PeerId} = Spec ->
-                            case gen_tcp:send(Sock,
-                                              edl_bt_wire:encode_handshake(
-                                                maps:get(reserved, Spec, reserved(false)), InfoHash, PeerId)) of
+                            Reply = edl_bt_wire:encode_handshake(peer_reserved(Sock,Spec),InfoHash,PeerId),
+                            case edl_bt_socket:send(Sock,edl_bt_obfuscation:encode(Cipher,Reply)) of
                                 ok ->
                                     case edl_bt_peer:start_inbound(TorrentPid, Spec) of
                                         {ok, Peer} ->
-                                            ok = gen_tcp:controlling_process(Sock, Peer),
-                                            Peer ! {adopt_socket, Sock, Handshake, Rest},
+                                            ok = edl_bt_socket:transfer(Sock, Peer),
+                                            Peer ! {adopt_socket, Sock, Handshake, Rest,Cipher},
                                             ok;
                                         {error, _Reason} ->
-                                            gen_tcp:close(Sock)
+                                            edl_bt_socket:close(Sock)
                                     end;
                                 {error, _Reason} ->
-                                    gen_tcp:close(Sock)
+                                    edl_bt_socket:close(Sock)
                             end;
                         _ ->
-                            gen_tcp:close(Sock)
+                            edl_bt_socket:close(Sock)
                     end;
                 error ->
-                    gen_tcp:close(Sock)
+                    edl_bt_socket:close(Sock)
             end;
         {error, _Reason} ->
-            gen_tcp:close(Sock)
+            edl_bt_socket:close(Sock)
     end.
 
 lookup_torrent(InfoHash) ->
@@ -213,4 +227,22 @@ lookup_torrent(InfoHash) ->
                 [{_Id, Pid, _Protocol, _InfoHash} | _] -> {ok, Pid};
                 [] -> error
             end
+    end.
+
+fleet_id(<<_:8/binary,Random:12/binary>>) -> <<"-EDFL01-",Random/binary>>.
+
+%% Only a membership-checked data session can hand us a fleet socket.
+%% Recheck the torrent after reading the wire handshake, including
+%% changes to the active hash of a hybrid torrent.
+accept_fleet({fleet,_,_} = Socket,Torrent,Hash) ->
+    {ok,Bytes} = edl_bt_socket:recv(Socket,68,?HANDSHAKE_TIMEOUT),
+    {ok,#{info_hash := Hash,peer_id := <<"-EDFL01-",_:96>>} = Handshake,<<>>} =
+        edl_bt_wire:decode_handshake(Bytes),
+    #{fleet_allowed := true,info_hash := Hash,peer_id := Id} = Spec = edl_bt_torrent:peer_spec(Torrent),
+    Bits = reserved(false),
+    ok = edl_bt_socket:send(Socket,edl_bt_wire:encode_handshake(Bits,Hash,fleet_id(Id))),
+    {ok,Peer} = edl_bt_peer:start_inbound(Torrent,Spec#{reserved := Bits,transport => fleet}),
+    case edl_bt_socket:transfer(Socket,Peer) of
+        ok -> Peer ! {adopt_socket,Socket,Handshake,<<>>},{ok,Peer};
+        Error -> edl_bt_peer:stop(Peer),Error
     end.

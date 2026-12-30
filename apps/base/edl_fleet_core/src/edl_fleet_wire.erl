@@ -1,0 +1,217 @@
+%% docs/FLEET.md section 13.1. Reserved types remain errors until a
+%% handler can enforce their payload contract. No atom creation from JSON.
+-module(edl_fleet_wire).
+-export([encode/2,decode/1,hello/1,labels/1,hex/2,artifact/1,select/3,task_id/1,summary/1,spec_digest/1]).
+
+-define(MAX,65536).
+-define(TYPES,[{hello,1},{admitted,2},{rejected,3},{ping,4},{pong,5},
+               {task_start,6},{op,8},{op_reply,9},{snapshot,10},{event,11},
+               {task_list,12},{drain,13},{undrain,14},{peers,15},{authorize,16},{error,17},{relay_open,24},{relay_ready,25}]).
+
+encode(Type,Payload) ->
+    case lists:keyfind(Type,1,?TYPES) of
+        false -> {error,unknown_frame};
+        {_,N} ->
+            try
+                B = case Payload of empty -> <<>>; _ -> iolist_to_binary(json:encode(Payload)) end,
+                case byte_size(B) =< ?MAX andalso valid(Type,Payload) of
+                    true -> {ok,<<N:16,0:16,(byte_size(B)):32,B/binary>>};
+                    false -> {error,invalid_payload}
+                end
+            catch error:_ -> {error,invalid_payload} end
+    end.
+
+decode(<<_:16,Flags:16,Len:32,_/binary>>) when Flags =/= 0; Len > ?MAX -> {error,bad_header};
+decode(<<N:16,0:16,Len:32,Data/binary>>) ->
+    case lists:keyfind(N,2,?TYPES) of
+        false -> {error,unknown_frame};
+        _ when byte_size(Data) < Len -> more;
+        {Type,_} ->
+            <<Body:Len/binary,Rest/binary>> = Data,
+            try
+                P = case Body of <<>> -> empty; _ -> json:decode(Body) end,
+                case valid(Type,P) of
+                    true -> {ok,Type,P,Rest};
+                    false -> {error,invalid_payload}
+                end
+            catch error:_ -> {error,invalid_payload} end
+    end;
+decode(B) when is_binary(B) -> more;
+decode(_) -> {error,invalid_frame}.
+
+valid(T,empty) -> lists:member(T,[ping,pong,drain,undrain]);
+valid(hello,P) -> is_map(P);
+valid(admitted,#{<<"session_id">> := Id,<<"heartbeat_interval">> := I,<<"heartbeat_timeout">> := T}) ->
+    text(Id,64) andalso is_integer(I) andalso I > 0 andalso is_integer(T) andalso T > I andalso T =< 300;
+valid(rejected,#{<<"reason">> := Reason}) -> text(Reason,64);
+valid(error,#{<<"code">> := Code,<<"message">> := Msg}) -> text(Code,64) andalso text(Msg,256);
+valid(task_start,#{<<"ref">> := R, <<"args">> := M}) ->
+    hex(R,32) andalso is_map(M);
+valid(op,#{<<"ref">> := R, <<"action">> := Action, <<"args">> := M}) ->
+    hex(R,32) andalso is_map(M) andalso
+    lists:member(Action,[<<"fs_list">>,<<"pause">>,<<"resume">>,<<"remove">>,
+                         <<"files">>,<<"set_files">>,<<"limits">>]);
+valid(op_reply,#{<<"ref">> := R, <<"error">> := E} = M) ->
+    map_size(M) =:= 2 andalso hex(R,32) andalso text(E,64);
+valid(op_reply,#{<<"ref">> := R, <<"result">> := Result} = M) ->
+    map_size(M) =:= 2 andalso hex(R,32) andalso is_map(Result);
+valid(relay_open,#{<<"ref">> := R,<<"node">> := I,<<"peer">> := P,<<"key">> := K} = M) ->
+    map_size(M) =:= 4 andalso hex(R,32) andalso hex(I,32) andalso hex(P,32)
+    andalso I =/= P andalso artifact(K);
+valid(relay_ready,#{<<"ref">> := R,<<"node">> := I} = M) ->
+    map_size(M) =:= 2 andalso hex(R,32) andalso hex(I,32);
+valid(relay_ready,#{<<"ref">> := R,<<"peer">> := P,<<"pin">> := H} = M) ->
+    map_size(M) =:= 3 andalso hex(R,32) andalso hex(P,32) andalso hex(H,64);
+valid(snapshot,#{<<"shared">> := Rows,<<"data_port">> := Port} = M) ->
+    map_size(M) =:= 2 andalso port(Port) andalso is_list(Rows) andalso length(Rows) =< 256 andalso
+    lists:all(fun(#{<<"alias">> := A,<<"key">> := K,<<"complete">> := C} = Row) ->
+                      map_size(Row) =:= 3 andalso not is_tunnel(A) andalso pair(A,K) andalso is_boolean(C);
+                 (_) -> false end,Rows) andalso
+    length(Rows) =:= length(lists:usort([maps:get(<<"alias">>,R) || R <- Rows]));
+valid(peers,#{<<"ref">> := R,<<"alias">> := A} = M) ->
+    map_size(M) =:= 2 andalso hex(R,32) andalso artifact(A);
+valid(peers,#{<<"ref">> := R,<<"key">> := Key,<<"nodes">> := Nodes} = M) ->
+    map_size(M) =:= 3 andalso hex(R,32) andalso is_list(Nodes) andalso length(Nodes) =< 64 andalso
+    ((Key =:= null andalso Nodes =:= []) orelse artifact(Key)) andalso
+    lists:all(fun(#{<<"node_id">> := I,<<"address">> := A,<<"port">> := P,<<"pin">> := H} = N) ->
+                      map_size(N) =:= 4 andalso hex(I,32) andalso hex(H,64) andalso port(P)
+                      andalso is_binary(A) andalso byte_size(A) =< 45 andalso
+                      element(1,inet:parse_strict_address(binary_to_list(A))) =:= ok;
+                 (_) -> false end,Nodes);
+valid(authorize,#{<<"ref">> := R,<<"peer">> := I,<<"pin">> := H,
+                  <<"alias">> := A,<<"key">> := K,<<"purpose">> := Purpose} = M) ->
+    map_size(M) =:= 6 andalso hex(R,32) andalso hex(I,32) andalso hex(H,64)
+    andalso pair(A,K)
+    andalso lists:member(Purpose,[<<"share">>,<<"fetch_back">>,<<"tunnel">>]);
+valid(authorize,#{<<"ref">> := R,<<"result">> := Result} = M) ->
+    map_size(M) =:= 2 andalso hex(R,32) andalso
+    lists:member(Result,[<<"member">>,<<"owner">>,<<"denied">>]);
+valid(event,#{<<"type">> := <<"delegate_lost">>,<<"node">> := N,<<"id">> := Id} = M) ->
+    map_size(M) =:= 3 andalso hex(N,32) andalso task_id(Id);
+valid(event,#{<<"type">> := <<"node_revoked">>,<<"node">> := Id} = M) ->
+    map_size(M) =:= 2 andalso hex(Id,32);
+valid(snapshot,Data) -> summary(Data);
+valid(event,#{<<"type">> := Type, <<"id">> := Id}) ->
+    task_id(Id) andalso lists:member(Type,[<<"download_added">>,<<"download_removed">>,
+        <<"download_completed">>,<<"state_changed">>,<<"download_failed">>,<<"piece_verified">>]);
+valid(task_list,Rows) when is_list(Rows),length(Rows) =< 256 ->
+    lists:all(fun(#{<<"id">> := Id, <<"state">> := State, <<"bytes">> := B,
+                    <<"spec_digest">> := Digest} = M) ->
+                      map_size(M) =:= 4 andalso task_id(Id) andalso state(State)
+                      andalso bytes(B) andalso hex(Digest,64);
+                 (_) -> false end,Rows) andalso
+    length(Rows) =:= length(lists:usort([maps:get(<<"id">>,M) || M <- Rows]));
+valid(_,_) -> false.
+
+artifact(<<"tunnel:",Key/binary>>) -> hex(Key,64);
+artifact(<<"fetch:",Id/binary>>) -> hex(Id,40) orelse hex(Id,32);
+artifact(<<"ed2k:",Hash/binary>>) -> hex(Hash,32);
+artifact(<<"bt:",Hash/binary>>) -> hex(Hash,40);
+artifact(Key) -> edl_fleet_manifest:valid_key(Key).
+
+pair(<<"tunnel:",_/binary>> = A,A) -> artifact(A);
+pair(<<"fetch:",_/binary>> = A,K) -> artifact(A) andalso edl_fleet_manifest:valid_key(K);
+pair(<<"ed2k:",_/binary>> = A,A) -> artifact(A);
+pair(<<"bt:",_/binary>> = A,A) -> artifact(A);
+pair(A,K) -> edl_fleet_manifest:valid_key(A) andalso edl_fleet_manifest:valid_key(K).
+
+is_tunnel(<<"tunnel:",_/binary>>) -> true;
+is_tunnel(_) -> false.
+
+port(N) -> is_integer(N) andalso N >= 1 andalso N =< 65535.
+
+task_id(Id) -> hex(Id,32) orelse hex(Id,40) orelse hex(Id,64).
+
+%% Task IDs already bind the canonical URL or content hash. Include
+%% the destination in the identity, excluding mutable progress and limits.
+spec_digest(#{<<"id">> := Id, <<"protocol">> := Protocol} = M) ->
+    Bytes = json:encode([Protocol,Id,maps:get(<<"dir">>,M,null)]),
+    binary:encode_hex(crypto:hash(sha256,Bytes),lowercase).
+
+state(S) ->
+    lists:member(S,[<<"connecting">>,<<"metadata">>,<<"checking">>,<<"downloading">>,<<"seeding">>,
+                    <<"completed">>,<<"paused">>,<<"error">>]).
+
+bytes(N) -> is_integer(N) andalso N >= 0 andalso N < (1 bsl 64).
+
+summary(#{<<"id">> := Id, <<"protocol">> := P, <<"state">> := State} = M) ->
+    task_id(Id) andalso state(State) andalso
+    lists:member(P,[<<"http">>,<<"ftp">>,<<"ed2k">>,<<"bittorrent">>]) andalso
+    maps:fold(fun(K,V,Acc) -> Acc andalso field(K,V) end,true,M);
+summary(_) -> false.
+
+field(K,_) when K =:= <<"id">>; K =:= <<"protocol">>; K =:= <<"state">> -> true;
+field(<<"dir">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
+field(<<"name">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
+field(<<"info_hash">>,B) -> hex(B,40) orelse hex(B,64);
+field(<<"info_hash_v2">>,B) -> hex(B,64);
+field(<<"progress">>,N) -> is_number(N) andalso N >= 0 andalso N =< 1;
+field(<<"sources">>,M) when is_map(M) ->
+    maps:without([<<"total">>,<<"connected">>,<<"dropped">>],M) =:= #{} andalso
+    lists:all(fun bytes/1,maps:values(M));
+field(K,N) ->
+    lists:member(K,[<<"pieces">>,<<"have">>,<<"downloaded">>,<<"uploaded">>,<<"left">>,
+                    <<"total_size">>,<<"peers">>,<<"fleet_peers">>,<<"download_limit">>,<<"upload_limit">>,
+                    <<"announce_interval">>,<<"metadata_size">>,<<"metadata_pieces">>,
+                    <<"metadata_have">>,<<"parts">>,<<"parts_have">>,<<"upload_rate">>,
+                    <<"download_rate">>,<<"chunks">>,<<"mirrors">>,<<"done">>,<<"meta_version">>])
+    andalso bytes(N).
+
+hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := Name,
+        <<"labels">> := Labels,<<"protocols">> := Protocols,<<"capacity">> := Capacity,
+        <<"version">> := V}) ->
+    Known = [<<"bittorrent">>,<<"ed2k">>,<<"http">>,<<"https">>,<<"ftp">>],
+    case hex(Id,32) andalso hex(Token,64) andalso text(Name,64) andalso labels(Labels)
+        andalso is_integer(Capacity) andalso Capacity >= 1 andalso Capacity =< 64
+        andalso text(V,32) andalso is_list(Protocols) andalso Protocols =/= []
+        andalso length(Protocols) =< length(Known) andalso Protocols -- Known =:= [] of
+        true -> {ok,#{id => Id,name => Name,labels => Labels,capacity => Capacity,
+                      version => V,protocols => Protocols}};
+        false -> {error,invalid_hello}
+    end;
+hello(_) -> {error,invalid_hello}.
+
+hex(B,N) when byte_size(B) =:= N ->
+    lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,binary_to_list(B));
+hex(_,_) -> false.
+
+text(B,Max) when is_binary(B), byte_size(B) > 0, byte_size(B) =< Max ->
+    case unicode:characters_to_list(B) of
+        L when is_list(L) -> lists:all(fun(C) -> C >= 32 andalso (C < 127 orelse C > 159) end,L);
+        _ -> false
+    end;
+text(_,_) -> false.
+
+labels(M) when is_map(M),map_size(M) =< 32 ->
+    lists:all(fun({K,V}) -> text(K,64) andalso text(V,64) end,maps:to_list(M));
+labels(_) -> false.
+
+%% Always resolve an exact ID before a display name. Duplicate names are
+%% ambiguous. Compare utilization with cross-products for stable ties.
+select(Key,Protocol,Nodes) when is_binary(Key) ->
+    Matches = case [N || #{id := I} = N <- Nodes,I =:= Key] of
+        [] -> [N || #{name := Name} = N <- Nodes,Name =:= Key];
+        Exact -> Exact
+    end,
+    case Matches of
+        [] -> {error,node_not_found};
+        [N] -> eligible(N,Protocol);
+        _ -> {error,ambiguous_id}
+    end;
+select(Labels,Protocol,Nodes) when is_map(Labels) ->
+    Candidates = [N || #{labels := L} = N <- Nodes,maps:with(maps:keys(Labels),L) =:= Labels,
+                       eligible(N,Protocol) =:= {ok,N}],
+    case lists:sort(fun less/2,Candidates) of
+        [] -> {error,no_node_match};
+        [Best|_] -> {ok,Best}
+    end;
+select(_,_,_) -> {error,invalid_selector}.
+
+eligible(#{connected := false},_) -> {error,node_offline};
+eligible(#{drained := true},_) -> {error,node_drained};
+eligible(#{tasks := N,capacity := C},_) when N >= C -> {error,no_node_match};
+eligible(#{protocols := Ps} = N,P) ->
+    case lists:member(P,Ps) of true -> {ok,N}; false -> {error,protocol_unsupported} end.
+
+less(#{tasks := A,capacity := C,id := I},#{tasks := B,capacity := D,id := J}) ->
+    {A*D,I} =< {B*C,J}.

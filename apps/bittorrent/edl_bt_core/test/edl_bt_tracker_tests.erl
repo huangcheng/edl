@@ -103,3 +103,21 @@ warning_test() ->
     ?assertEqual(<<"busy">>, maps:get(warning, Resp)),
     ?assertEqual([], maps:get(peers, Resp)),
     ok.
+
+ipv6_test() ->
+    Address = {0,0,0,0,0,0,0,1},
+    Compact = <<1:128,6881:16>>,
+    Expected = [{Address,6881}],
+    Parse = fun(Dict) -> edl_bt_tracker:parse_response(edl_bt_bencode:encode_bin(Dict)) end,
+    ?assertMatch({ok,#{peers := Expected}}, Parse(#{<<"peers6">> => Compact})),
+    ?assertMatch({ok,#{peers := Expected}}, Parse(#{<<"peers">> =>
+        [#{<<"ip">> => <<"::1">>,<<"port">> => 6881}]})),
+    ?assertMatch({error,_}, Parse(#{<<"peers6">> => <<1:48>>})),
+    Header = <<1:32,123:32,1800:32,0:32,1:32>>,
+    ?assertMatch({ok,#{peers := Expected}},
+                 edl_bt_udp:parse_announce(<<Header/binary,Compact/binary>>,123,inet6)),
+    ?assertMatch({error,_}, edl_bt_udp:parse_announce(<<Header/binary,1:48>>,123,inet6)),
+    Pex = edl_bt_ext:encode_pex(#{added => <<>>,added6 => Compact,flags6 => <<2>>}),
+    ?assertMatch({ok,#{added6 := Compact,flags6 := <<2>>}}, edl_bt_ext:decode_pex(Pex)),
+    ?assertMatch({error,_}, edl_bt_ext:decode_pex(
+        edl_bt_bencode:encode_bin(#{<<"added6">> => <<1:48>>}))).

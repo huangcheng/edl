@@ -1,7 +1,7 @@
 %% UDP tracker wire format (BEP-15). Pure codec; I/O lives in edl_bt_announcer.
 -module(edl_bt_udp).
 
--export([connect_request/1, parse_connect/2, announce_request/1, parse_announce/2,
+-export([connect_request/1, parse_connect/2, announce_request/1, parse_announce/2, parse_announce/3,
          event_id/1]).
 
 -define(PROTOCOL_ID, 16#41727101980).
@@ -45,18 +45,23 @@ announce_request(#{connection_id := ConnId, transaction_id := TId, info_hash := 
 %% announce response: <action 4><transaction 4><interval 4><leechers 4>
 %%                   <seeders 4><peers 6*N>
 -spec parse_announce(binary(), pos_integer()) -> {ok, map()} | {error, term()}.
-parse_announce(<<?ACTION_ERROR:32, TransactionId:32, Msg/binary>>, TransactionId) ->
+parse_announce(Bin, TransactionId) -> parse_announce(Bin, TransactionId, inet).
+
+parse_announce(<<?ACTION_ERROR:32, TransactionId:32, Msg/binary>>, TransactionId, _) ->
     {error, {tracker_error, Msg}};
 parse_announce(<<?ACTION_ANNOUNCE:32, TransactionId:32, Interval:32,
-                 Leechers:32, Seeders:32, Peers/binary>>, TransactionId) ->
-    case byte_size(Peers) rem 6 of
-        0 ->
-            {ok, #{interval => Interval, leechers => Leechers, seeders => Seeders,
-                   peers => compact_peers(Peers)}};
-        _ ->
-            {error, {bad_announce_response, odd_peers_length}}
+                 Leechers:32, Seeders:32, Peers/binary>>, TransactionId, Family) ->
+    case Family of
+        inet6 -> Decoded = edl_bt_tracker:peers6(Peers);
+        inet when byte_size(Peers) rem 6 =:= 0 -> Decoded = {ok,compact_peers(Peers)};
+        _ -> Decoded = error
+    end,
+    case Decoded of
+        {ok,List} ->
+            {ok, #{interval => Interval, leechers => Leechers, seeders => Seeders, peers => List}};
+        _ -> {error, {bad_announce_response, odd_peers_length}}
     end;
-parse_announce(_, _) ->
+parse_announce(_, _, _) ->
     {error, bad_announce_response}.
 
 compact_peers(<<>>) ->

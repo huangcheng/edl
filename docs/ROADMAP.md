@@ -5,7 +5,24 @@ The README is the index; this file is the contract for each stage: scope,
 protocol requirements, module work, concurrency rules and acceptance
 criteria.
 
-Status: ✅ done · 🚧 next · ⬜ planned · 💤 optional
+Status: ✅ done · 🚧 in progress · ⬜ planned · 💤 optional
+
+## Milestone audit
+
+The checklists below record local acceptance evidence. Unchecked criteria
+still require implementation or verification. A local pass does not
+establish a hosted CI result or interoperability with a reference client.
+
+| Stage | Evidence and outstanding work |
+| --- | --- |
+| M1–M2 | Existing codec and loopback suites cover the initial download path. |
+| M3–M4 | Loopback checks cover slot rotation, churn, a live 128 MiB resume check, sustained pacing and file-selection boundaries. |
+| M5 | Health, ping, remote console, log filtering, rotation and shutdown passed locally. An offline Linux container passed compilation, xref, release packaging, service unit verification and the entire packaged test including health and shutdown. The Windows service scripts passed syntax checks. A disposable VM routed its bounded crash output into a pipe in the log directory. Hosted CI and manual Windows service checks remain outstanding. |
+| M6–M7 | Loopback coverage includes interrupted URL transfers, IPv6 FTP, trackerless metadata and private discovery rules. |
+| M8 | Direct transfers, low-ID callbacks, partial sharing, AICH, SX1/SX2, Kad source exchange, API and SSE are integrated. An isolated aMule transfer checks compressed blocks and signed credits. |
+| M9 | Fast, v2 and hybrid tracker and DHT transitions work on loopback. The packaged daemon downloaded v2-only and hybrid files and a trackerless v2 magnet from libtorrent. |
+| M10 | Web seeds, IPv6 DHT, tracker and peer transport and explicit FTPS have loopback coverage. FTPS checks require TLS 1.2 session ID and TLS 1.3 ticket reuse across ports. uTP has loopback loss and fallback tests. An encrypted aria2 download passes. Credit accounting, persistence and queue promotion pass locally. BitTorrent negotiation matches an independent fixed transcript. Native part migration and eMule peer obfuscation pass locally. Server stream login, Kad TCP callbacks and a verified UDP callback from a separate helper pass on loopback. Public NAT traversal remains unverified. |
+| M11–M13 | The mesh, placement, remote actions and folders, HTTP mirrors and dual-era MCP have loopback coverage. Compact restart records support reconciliation. Static peers exchange HTTP and checksummed FTP data over mTLS. Two members exchange verified torrents directly and through a relay. The release covers HTTPS delegation, fetch-back and executor loss. The release also covers direct and relayed ed2k exchange. Encrypted restart of active direct assignments is opt-in. The enrollment-only test verifies drain persistence on restart locally. Windows enrollment awaits verification. The separate dashboard passed native and Compose browser workflows. |
 
 ## Ground rules (all stages)
 
@@ -74,7 +91,7 @@ Known debts carried into M3/M4:
 
 ---
 
-## M3 — BitTorrent hardening (✅ done)
+## M3 — BitTorrent hardening (✅ acceptance tests)
 
 **Goal:** a correct BEP-3 v1 client that accepts incoming peers, uses
 standard choking / rarest-first / endgame scheduling, serves uploads
@@ -153,23 +170,23 @@ asynchronously, and fixes the concurrency debts above.
 
 ### Acceptance
 
-- [ ] Two edl instances over loopback (in-test seeder + leecher): inbound
+- [x] Two edl instances over loopback (in-test seeder + leecher): inbound
       handshake → download → verify → seed; resume after restart works.
-- [ ] Unit tests: rarest-first ordering, endgame duplication + cancel,
+- [x] Unit tests: rarest-first ordering, endgame duplication + cancel,
       choke/unchoke rotation (deterministic clock), slot accounting,
       invalid request handling.
-- [ ] `add` of a large torrent returns immediately (`checking` in status)
+- [x] `add` of a large torrent returns immediately (`checking` in status)
       and `GET /api/downloads` answers while hashing runs.
-- [ ] A tracker that raises/times out does not stop later announces.
-- [ ] Peer churn loop: no leaked peer processes or timers; mailbox bounded.
-- [ ] `rebar3 eunit` and `rebar3 xref` green.
+- [x] A tracker that raises/times out does not stop later announces.
+- [x] Peer churn loop: no leaked peer processes or timers; mailbox bounded.
+- [x] `rebar3 eunit` and `rebar3 xref` green.
 
 Out of scope: rate limits and API changes (M4), extension protocol / DHT /
 PEX (M7), encryption (M10).
 
 ---
 
-## M4 — API maturity (✅ done)
+## M4 — API maturity (✅ acceptance tests)
 
 **Goal:** the HTTP API is safe to expose beyond a trusted loopback, fully
 documented, and exposes bandwidth limits and BitTorrent file selection.
@@ -217,7 +234,7 @@ documented, and exposes bandwidth limits and BitTorrent file selection.
 - Enforcement: BitTorrent peer sockets (pace outgoing sends with a
   queue + timer; throttle incoming by gating `{active, once}` on tokens);
   HTTP/FTP workers use the same limiter (the coordinator grants each
-  chunk; ed2k is pending). Limits changed globally apply to downloads
+  chunk). ed2k applies shared budgets per file. Limits changed globally apply to downloads
   added afterwards; per-download limits apply at once. Omitted keys in a
   per-download PATCH keep their value.
 
@@ -250,19 +267,19 @@ documented, and exposes bandwidth limits and BitTorrent file selection.
 
 ### Acceptance
 
-- [ ] 401/200 matrix for REST and SSE; health stays open; constant-time
+- [x] 401/200 matrix for REST and SSE; health stays open; constant-time
       comparison.
-- [ ] CORS preflight test; no CORS headers when the list is empty.
-- [ ] Rate limiter unit tests with a fake clock; integration: capped
+- [x] CORS preflight test; no CORS headers when the list is empty.
+- [x] Rate limiter unit tests with a fake clock; integration: capped
       transfer stays within ±10 % of the cap; 0 = unlimited.
-- [ ] File selection: skipping one file of a multi-file torrent avoids its
+- [x] File selection: skipping one file of a multi-file torrent avoids its
       exclusive pieces, boundary pieces still fetched, live toggle works.
-- [ ] `GET`/`PATCH /api/config` round-trip and validation.
-- [ ] OpenAPI covers all routes; README endpoint table updated.
+- [x] `GET`/`PATCH /api/config` round-trip and validation.
+- [x] OpenAPI covers all routes; README endpoint table updated.
 
 ---
 
-## M5 — Daemon packaging (✅ done)
+## M5 — Daemon packaging (hosted CI and Windows verification pending)
 
 **Goal:** install as a managed service on Linux and Windows with real
 logging, environment configuration and remote diagnostics.
@@ -317,23 +334,23 @@ logging, environment configuration and remote diagnostics.
 
 ### Acceptance
 
-- [ ] `systemd-analyze verify` on the unit in a CI job; a Linux job starts
-      the release, hits `/api/health`, stops it.
+- [x] Local Linux run of `systemd-analyze verify`, release startup,
+      `/api/health` and shutdown in a disposable container.
+- [ ] Confirm those same steps on the hosted Linux CI job.
 - [ ] Windows service install/start/stop/uninstall verified manually and
-      documented.
-- [ ] Log file created, rotated at the configured size, level honored;
+      documented (deferred).
+- [x] Log file created, rotated at the configured size, level honored;
       crash dump lands in log dir.
-- [ ] Eunit tests for `edl_config` env precedence; README config table
+- [x] Eunit tests for `edl_config` env precedence; README config table
       matches the code.
-- [ ] Ping/remote_console/stop work against a running release.
+- [x] Ping/remote_console/stop work against a running release.
 
 ---
 
 ## M6 — HTTP/HTTPS + FTP (✅ done)
 
 **Goal:** URL-based downloads with resume and segmentation, and a generic
-protocol layer so `{"url": ...}` works for http, https, ftp (and ed2k once
-M8 lands).
+protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
 
 ### Spec
 
@@ -423,7 +440,11 @@ M8 lands).
       before the URL basename; unusable names fall back to the URL)
       (`edl_http_download_tests`: `disposition_names/1`, `redirects/1`,
       `chunked_body/1`).
-- [ ] Remaining: kill-and-resume per mode.
+- [x] Kill and restart during sequential and segmented HTTP and FTP
+      (`kill_resume/1` in both download suites). Verify the exact bytes,
+      HTTP Range requests and FTP REST offset.
+- [x] IPv6 FTP over loopback, with EPSV success and refusal covered by
+      the regular EUnit job (RFC 2428 §3). Hosted CI has not been run here.
 - [x] HTTPS test with a local CA: `verify_peer` stays on, an untrusted CA
       ends in a TLS alert, and the same certificate is accepted once its
       root is named in `edl_engine.https_ca_file` (hostname included;
@@ -435,12 +456,13 @@ M8 lands).
 - [x] `POST /api/downloads {"url": ...}` for http/https/ftp works; status
       and SSE carry the right `protocol`; duplicate URL → 409; bad scheme
       → 400.
-- [ ] A slow/stalled download does not block API or other downloads.
-- [ ] `rebar3 eunit`, `rebar3 xref` green.
+- [x] A stalled probe leaves the API responsive and an independent
+      download completes (`edl_api_http_tests:session_restart_url/1`).
+- [x] `rebar3 eunit`, `rebar3 xref` green.
 
 ---
 
-## M7 — DHT + magnet (BEP-5/42, BEP-10, BEP-9, BEP-11) (⬜)
+## M7 — DHT + magnet (BEP-5/42, BEP-10, BEP-9, BEP-11) (✅)
 
 **Goal:** magnet-only downloads and trackerless operation.
 
@@ -477,7 +499,7 @@ M8 lands).
 **Magnet parsing**
 
 - `btih` 40-hex and 32-char base32; repeated `tr`; `dn`; `x.pe` peer
-  addresses; `ws` stored for M10; `btmh` rejected until M9.
+  addresses; `ws` stored for M10; `btmh` supported by M9.
 
 **PEX (BEP-11)**
 
@@ -516,9 +538,8 @@ M8 lands).
 leftovers were closed on the way: `remaining_blocks` is cached per
 block-pick round, served blocks come from a pool of long-lived readers
 instead of a descriptor per block, and HTTP redirects/chunked/
-`Content-Disposition` have tests. The HTTPS local-CA test is ticked in
-M6; the only M6 `[ ]` left is the IPv6 FTP CI run (an infrastructure
-matter).
+`Content-Disposition` have tests. M6 also covers HTTPS with a local CA, crash
+recovery and IPv6 FTP in the regular test suite.
 
 **DHT status (2026-12-29):** codec, table, IDs and the node process have
 landed with loopback tests (`edl_bt_dht_node_tests`: three-node bootstrap,
@@ -567,13 +588,13 @@ requires, only without a place in the routing table.
 
 ---
 
-## M8 — ed2k (⬜)
+## M8 — ed2k (✅ local acceptance tests)
 
 **Goal:** eDonkey2000/eMule protocol family as first-class downloads:
 server + direct peer transfers, Kad sources, source exchange, sharing.
 
 New pure app `apps/ed2k/edl_ed2k_core` mirroring `edl_bt_core`; behavior
-app `apps/ed2k/edl_ed2k` replaces the placeholder module. Working design
+app `apps/ed2k/edl_ed2k` provides the network processes. Working design
 and delivery order: [ED2K.md](ED2K.md).
 
 ### 8.1 Codecs and hashing (offline)
@@ -649,20 +670,45 @@ and delivery order: [ED2K.md](ED2K.md).
 
 ### Acceptance
 
-- [ ] Known-answer tests for link parsing, MD4 part/root hash, AICH tree,
+- [x] Known-answer tests for link parsing, MD4 part/root hash, AICH tree,
       wire framing, Kad codec.
-- [ ] In-test ed2k server + two edl peers over loopback: download, queue
+- [x] In-test ed2k server + two edl peers over loopback: download, queue
       wait, resume after restart, corrupted part rejected and re-requested.
-- [ ] Loopback Kad cluster (3 nodes): publish source → find sources.
-- [ ] API add via ed2k link; status/pause/resume/remove; SSE events.
-- [ ] `rebar3 eunit`, `rebar3 xref` green.
+- [x] Loopback Kad cluster (3 nodes): publish source → find sources.
+- [x] API add via ed2k link; status/pause/resume/remove; SSE events.
+- [x] `rebar3 eunit`, `rebar3 xref` green.
+
+**Implementation audit.** The engine supervises an opt-in IPv4
+listener, share index, rotating server link and Kad node. SX2 negotiates
+version 4 with a 50-entry local cap. AICH is checked before the final
+rename. SX1 versions 1–4 and negotiated compression follow aMule
+[KnownFile.cpp](https://github.com/amule-project/amule/blob/master/src/KnownFile.cpp)
+and [UploadDiskIOThread.cpp](https://github.com/amule-project/amule/blob/master/src/UploadDiskIOThread.cpp).
+Loopback tests cover segmented plain and zlib packets, successful upload
+accounting, and changing a shared upload limit during a request.
+A combined loopback test covers server discovery, queueing,
+corruption and resume between edl peers. The isolated
+[aMule test](../packaging/test-amule.py) checks compression and signed
+credits. Extended server callbacks have encrypted loopback coverage.
+[Migration and Kad reachability](M10.md#7-ed2k-extras-after-m8) cover E1
+split imports, automatic helper selection, translated port voting and a
+buddy-assisted loopback transfer. Public NAT results remain unverified.
+Bounded restrictive Kad keyword
+queries have codec and loopback coverage.
+Single-word searches and optional filename publication have golden
+vectors and a three-node test with the publisher offline. The same-server
+[callback test](ED2K.md#24-source-model) checks one-use ownership and
+rejects a different server endpoint. Partial sources use the
+[aMule part map](https://github.com/amule-project/amule/blob/master/src/PartFile.cpp#L1372)
+and [verified range check](https://github.com/amule-project/amule/blob/master/src/UploadClient.cpp#L286).
+AICH transfers wait for the full tree before publication.
 
 Out of scope: eMule credits, native `.part.met` import/export, protocol
 obfuscation, NAT traversal (M10).
 
 ---
 
-## M9 — BitTorrent extras: BEP-6 + BEP-52 (⬜)
+## M9 — BitTorrent extras: BEP-6 + BEP-52 (✅ acceptance tests)
 
 Working design and delivery order: [BT_EXTRAS.md](BT_EXTRAS.md).
 
@@ -682,7 +728,27 @@ Working design and delivery order: [BT_EXTRAS.md](BT_EXTRAS.md).
 - Tests: codec vectors, negotiation on/off, reject emitted, have_all/none
   interop, allowed-fast request while choked.
 
+The [BEP-6 specification](https://www.bittorrent.org/beps/bep_0006.html)
+requires one initial availability message and defines a deterministic
+allowed-fast set. These supersede the earlier proposal for replacement
+availability and periodic rotation. The engine tests cover both directions
+of choked transfer, rejects, unnegotiated messages and duplicate availability.
+
 ### 9.2 BitTorrent v2 / hybrid (BEP-52)
+
+The [BEP-52 upgrade path](https://www.bittorrent.org/beps/bep_0052.html)
+allows joining both swarms. The engine selects one at a time. It prefers
+v1 and switches to v2 on a sweep without peers, writers or an outstanding
+announce. Storage reconstructs alignment bytes for v1 verification. V2
+wire requests exclude padding. File trees are limited to 4,096 files and
+the bencode decoder’s 32-level nesting limit, with at most 1,048,576 pieces and 1 MiB of hashes per layer.
+Loopback tests cover both swarms and a multi-file magnet that recovers
+from a bad proof and a corrupt piece. The optional `libtorrent` Python binding in
+`packaging/test-release.py` provides an independent seeder and metainfo
+generator. It exercises v2, hybrid and public v2 magnet downloads with
+discovery disabled, compares each task ID and verifies the output bytes.
+It is test-only. No Python code is shipped in the daemon. A separate isolated tracker and libtorrent DHT node check the v1 to
+truncated v2 announce transition.
 
 - Metainfo: accept `meta version` 2 — `file tree` (nested dict, leaves
   `{"": {"length", "pieces root"}}`), `piece layers` top-level dict (file
@@ -707,19 +773,33 @@ Working design and delivery order: [BT_EXTRAS.md](BT_EXTRAS.md).
 
 ### Acceptance
 
-- [ ] Golden vectors for fast messages; v2 info-hash, file tree, piece
+- [x] Golden vectors for fast messages; v2 info-hash, file tree, piece
       layers, Merkle proofs, hash request/hashes/reject.
-- [ ] Hybrid metainfo parses with both hashes; v2-only metainfo parses.
-- [ ] In-test v2 seeder/leecher completes a download using hash requests;
+- [x] Hybrid metainfo parses with both hashes; v2-only metainfo parses.
+- [x] In-test v2 seeder/leecher completes a download using hash requests;
       hybrid interoperates over both swarms.
-- [ ] v2 magnet metadata fetch works; `btmh` accepted.
-- [ ] `rebar3 eunit`, `rebar3 xref` green.
+- [x] v2 magnet metadata fetch works; `btmh` accepted.
+- [x] `rebar3 eunit`, `rebar3 xref` green.
 
 ---
 
-## M10 — Optional transports and extras (💤)
+## M10 — Optional transports and extras (✅ local acceptance tests)
 
-Working design and delivery order: [M10.md](M10.md).
+The delivery checklist is in [M10.md](M10.md).
+
+The HTTP client verifies web-seed response ranges and lengths before
+the torrent worker checks each piece. A loopback HTTP tracker verifies the truncated v2 hash and returns
+`peers6`. The TCP listener uses separate
+IPv4 and IPv6 sockets sharing one admission process. The UDP tracker
+codec selects its address width from the socket family. [BEP-32](https://www.bittorrent.org/beps/bep_0032.html)
+uses independent IPv4 and IPv6 socket owners and routing tables. Each
+has a distinct BEP-42 ID because the ID is address-bound. IPv6 lookup,
+announcement, mixed compact values and the 1024-byte reply cap have tests. FTPS uses explicit TLS with no plaintext fallback.
+See [BEP-19](https://www.bittorrent.org/beps/bep_0019.html),
+[BEP-17](https://www.bittorrent.org/beps/bep_0017.html),
+[BEP-7](https://www.bittorrent.org/beps/bep_0007.html),
+[BEP-15](https://www.bittorrent.org/beps/bep_0015.html) and
+[RFC 4217](https://www.rfc-editor.org/rfc/rfc4217).
 
 - **uTP (BEP-29):** transport behaviour for peer connections
   (`tcp | utp`); LEDBAT congestion control, framing/ack/timeout state
@@ -739,7 +819,7 @@ Working design and delivery order: [M10.md](M10.md).
 
 ---
 
-## M11 — Distributed fleet: control plane + nodes (⬜)
+## M11 — Distributed fleet: control plane + nodes (Windows enrollment deferred)
 
 **Goal:** one fleet of devices running the same release: a control plane
 places downloads on nodes, nodes join over an authenticated mTLS control
@@ -750,7 +830,7 @@ delegated downloads for nodes whose local network policy blocks a source
 
 Working design, message shapes and delivery order:
 [docs/FLEET.md](FLEET.md). Depends on M4 and M6 (both done); the ed2k
-fleet path tracks M8.
+fleet path uses M8.
 
 ### Spec
 
@@ -827,8 +907,8 @@ fleet path tracks M8.
   hash) and answers peer queries. A node missing pieces connects to a
   fleet peer's mTLS data listener and runs the standard BitTorrent wire
   protocol with a fleet peer-ID prefix (`-EDFL01-`); existing peer code
-  verifies every piece. ed2k fleet exchange follows the same shape once
-  M8 lands.
+  verifies every piece. ed2k uses its M8 peer protocol over the same
+  authenticated channel, with one authorized root per socket.
 - Direct-first with a bounded, rate-limited **control relay fallback**
   for NATed nodes (`edl_fleet.relay_enabled`); the control never
   persists relayed bytes.
@@ -886,40 +966,43 @@ fleet path tracks M8.
 
 ### Acceptance
 
-- [ ] Three-node loopback fleet over the mTLS control protocol: token
+- [x] Three-node loopback fleet over the mTLS control protocol: token
       join, hello labels/capacity, kill → `node_lost`, restart → same
       identity re-admitted; drain/undrain honoured by placement; join
-      tooling (`edl fleet init|issue|join`) produces a working fleet; a
-      Windows node completes the same join flow.
-- [ ] A task targeted at node B from the control API executes on B;
+      tooling (`edl fleet init|issue|join`) produces a working fleet.
+- [ ] A Windows node completes the same join flow (deferred).
+- [x] With recovery enabled, restarting both roles replays a missing active
+      direct task. The completed task stays lost. The member checkpoint
+      excludes replay data. Changed keys and altered entries fail closed.
+- [x] A task targeted at node B from the control API executes on B;
       control list/status/actions work; node loss is isolated.
-- [ ] Folder picker: browsing a node's directories works within its
+- [x] Folder picker: browsing a node's directories works within its
       roots, defaults to its download dir, rejects traversal and symlink
       escapes, caps entries, and falls back to the local daemon in
       standalone mode.
-- [ ] Label-selector placement and load tie-break; unknown node → 404; no
+- [x] Label-selector placement and load tie-break; unknown node → 404; no
       match → 409; drained/offline nodes never selected.
-- [ ] Fleet-private exchange: node B completes a BT download from node A
+- [x] Fleet-private exchange: node B completes a BT download from node A
       with no public peers; pieces hash-verified; the same works with
       direct connectivity blocked via the control relay; private torrents
       never exchanged.
-- [ ] Chunk scheduler and static-peer data plane: two mirrors interleave
+- [x] Chunk scheduler and static-peer data plane: two mirrors interleave
       by throughput and resume refetches only missing chunks; a mirror
       with a differing validator is dropped; node B completes an HTTP
       download from node A with the origin unreachable and no control
       plane; a partial copy serves only written-and-hashed chunks.
-- [ ] Delegation: a rule-matched HTTPS task streams through the executor
+- [x] Delegation: a rule-matched HTTPS task streams through the executor
       tunnel with local storage/resume; a BT task delegates and fetches
       back verified, resumable chunks; `fetch_back: false` keeps it
       remote; executor loss → `delegate_lost`.
-- [ ] Bad/expired/used tokens rejected; plaintext control/data refused;
+- [x] Bad/expired/used tokens rejected; plaintext control/data refused;
       unauthorized fetch/tunnel rejected; plaintext or unauthenticated
       control API refused; node API loopback-only.
-- [ ] Revocation and anchoring: a revoked node's certificate is refused
+- [x] Revocation and anchoring: a revoked node's certificate is refused
       on reconnect and on the data channel; static-peer mode refuses an
       unlisted fingerprint; a tampered manifest chunk is rejected and the
       serving peer dropped.
-- [ ] Golden vectors for framing, tokens, selectors, rule matching and
+- [x] Golden vectors for framing, tokens, selectors, rule matching and
       manifests; `rebar3 eunit`, `rebar3 xref` green; README fleet/config
       sections and operations docs updated.
 
@@ -929,7 +1012,7 @@ scheduling beyond explicit/selector placement.
 
 ---
 
-## M12 — MCP server for agent management (⬜)
+## M12 — MCP server for agent management (✅ acceptance tests)
 
 **Goal:** expose edl to AI agents as a Model Context Protocol server
 (revision 2026-07-28, Streamable HTTP) with dual-era legacy support:
@@ -1020,25 +1103,25 @@ and M6 (both done); fleet tools and resources track M11.
 
 ### Acceptance
 
-- [ ] A loopback modern client completes `server/discover`, `tools/list`
+- [x] A loopback modern client completes `server/discover`, `tools/list`
       and `tools/call` for every tool, `resources/list`,
       `resources/templates/list`, `resources/read` and
       `subscriptions/listen` (acknowledged first, updates and list changes
       delivered, cancellation works).
-- [ ] Header/body validation: missing or mismatched
+- [x] Header/body validation: missing or mismatched
       `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` → 400 + `-32020`;
       base64-sentinel names decode; missing `_meta` → `-32602`;
       unsupported version → `-32022` with `supported`; unknown method →
       404 + `-32601`.
-- [ ] Transport: notification POST → 202; GET/DELETE → 405; JSON and SSE
+- [x] Transport: notification POST → 202; GET/DELETE → 405; JSON and SSE
       response modes both work; request-scoped streams end with the final
       response.
-- [ ] A legacy `initialize` client gets a session and completes the
+- [x] A legacy `initialize` client gets a session and completes the
       legacy tool/resource flows while a modern client works concurrently.
-- [ ] Auth, Origin validation, rate limit and body cap are enforced; fleet
+- [x] Auth, Origin validation, rate limit and body cap are enforced; fleet
       tools appear only when the fleet is enabled and admin tools stay
       gated.
-- [ ] Golden vectors for JSON-RPC, headers and `_meta`; `rebar3 eunit`,
+- [x] Golden vectors for JSON-RPC, headers and `_meta`; `rebar3 eunit`,
       `rebar3 xref` and gitleaks green; README and operations docs updated.
 
 Out of scope: prompts, sampling/elicitation/roots, logging, MCP
@@ -1047,7 +1130,7 @@ authorization server, and the deprecated HTTP+SSE transport.
 
 ---
 
-## M13 — Dashboard client: FastAPI + React (⬜)
+## M13 — Dashboard client: FastAPI + React (✅ local acceptance tests)
 
 **Goal:** a separate client application for humans: a Python FastAPI
 backend-for-frontend (credential custody, session auth, SSE fan-out,
@@ -1110,18 +1193,18 @@ gracefully without it; M12 is not required.
 
 ### Acceptance
 
-- [ ] A user can log in, add a URL/torrent download, watch live progress,
+- [x] A user can log in, add a URL/torrent download, watch live progress,
       pause/resume/remove, manage file priorities and limits, and edit
       global config entirely through the UI.
-- [ ] Fleet views list nodes, labels and capacity and drain/undrain when
+- [x] Fleet views list nodes, labels and capacity and drain/undrain when
       M11 is enabled; they are hidden cleanly on a standalone daemon.
-- [ ] Sessions are HttpOnly with CSRF-protected mutations; the edl token
+- [x] Sessions are HttpOnly with CSRF-protected mutations; the edl token
       never appears in browser storage, URLs, logs or the bundle.
-- [ ] SSE updates arrive without manual refresh; reconnect and recovery
+- [x] SSE updates arrive without manual refresh; reconnect and recovery
       work after upstream restarts; slow clients do not block others.
-- [ ] The responsive sweep passes on every page with no horizontal
+- [x] The responsive sweep passes on every page with no horizontal
       overflow; cards share column tracks and equal heights.
-- [ ] Backend contract tests, frontend component tests and Playwright E2E
+- [x] Backend contract tests, frontend component tests and Playwright E2E
       pass; Docker images build; README and docs updated.
 
 Out of scope: download logic, MCP-based UI data, multi-user RBAC, native
@@ -1142,9 +1225,17 @@ mobile apps, and bundling into the edl release.
 | BEP-5 DHT + BEP-42 security | M7 |
 | eD2k/eMule server + client protocol, AICH, MD4 | M8 (8.1–8.2) |
 | eMule Kad, source exchange, sharing | M8 (8.3) |
-| BEP-6 fast extension | M9 (9.1) |
-| BEP-52 BitTorrent v2 / hybrid | M9 (9.2) |
-| BEP-29 uTP, MSE/PE, BEP-17/19 web seeds, IPv6 | M10 💤 |
-| Fleet distribution: control plane/nodes, placement, delegation | M11 |
-| MCP server for agent management (2026-07-28, dual-era) | M12 |
-| Dashboard client: FastAPI BFF + React SPA | M13 |
+| BEP-6 fast extension | M9.1 TCP negotiation, canonical sets and loopback tests |
+| BEP-52 BitTorrent v2 / hybrid | M9.2 file trees, dual digests, proof exchange, magnet cache and fallback tested on loopback |
+| BEP-17/19 web seeds | M10.1 HTTP ranges and piece requests |
+| BEP-7, BEP-15 and BEP-11 IPv6 | M10.2 peer discovery and TCP peer sockets |
+| RFC 4217 FTPS | M10.4 explicit control and data TLS, strict TLS 1.2 session ID and TLS 1.3 ticket reuse |
+| BEP-32 IPv6 DHT | M10.3 loopback and wire vectors |
+| BEP-29 uTP, MSE/PE | M10 opt-in, loopback and encrypted aria2 transfer. Independent negotiation vectors verified |
+| eMule credits | M10.7 verified parts, persistent totals and weighted upload queue. Native migration and peer obfuscation tested. Server obfuscation, extended callbacks, Kad reachability and buddy transfer tested on loopback. aMule signed credit transfer passed |
+| Fleet control, placement, remote actions and browsing | M11.1–2 loopback, compact restart reconciliation and opt-in encrypted replay for active direct assignments |
+| HTTP mirrors, fixed chunks and SHA-256 verification | M11.3a |
+| Pinned static HTTP data channel | M11.3b loopback mTLS, manifests, partial availability and opt-out |
+| Control-discovered exchange, relay and delegation | M11.3c–4 direct and relayed BitTorrent and ed2k exchange, HTTPS proxy resume, HTTP/FTP/ed2k fetch-back and loss handling |
+| MCP server for agent management (2026-07-28, dual-era) | M12 single-node tools, HTTP, subscriptions and legacy sessions. Fleet tools follow the control role and admin flag. |
+| Dashboard client: FastAPI BFF + React SPA | M13 separate repository, native standalone, fleet and Compose tests |

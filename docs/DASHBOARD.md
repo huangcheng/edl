@@ -1,10 +1,32 @@
 # edl dashboard — design and delivery plan
 
-Milestone: **M13 — Dashboard client (FastAPI + React)** (⬜ planned).
+Milestone: **M13 — Dashboard client (FastAPI + React)** (✅ local acceptance tests).
 A separate client application, not part of the edl daemon release. The
 daemon stays headless: this app is one more HTTP client of the public
 REST + SSE API (and the fleet API when M11 is enabled). MCP (M12) is for
 agents and is not used here.
+
+## Local acceptance evidence
+
+The separate `edl-dashboard` repository contains the FastAPI service,
+React client, Dockerfiles, Compose setup and tests. Its README covers
+configuration and commands. Build edl with `rebar3 release` first for
+the native browser tests.
+
+- Backend tests cover session rotation and logout, CSRF, action routing,
+  folder queries, upstream errors, slow subscribers and reconnect.
+- Frontend tests cover adding a source, pause rollback, priority changes,
+  node drain and stream cleanup.
+- Playwright exercises a standalone release, a control with a member and
+  a Compose deployment. It submits a URL and a torrent, observes progress,
+  pauses and resumes, changes limits, file priority and settings, and
+  removes tasks. The fleet run also exercises drain and undrain. The
+  layout check includes the five specified widths and 390 pixels.
+
+The UI uses Radix primitives and local styled components. A single
+process runs the event hub and owns session invalidation. Folder history
+is in memory and scoped to the selected member. The picker navigates by
+server-provided parent and root paths.
 
 ## 1. Goals
 
@@ -168,17 +190,17 @@ family (deep-ink frame, cool-gray workspace, single accent).
 
 ## 9. Delivery plan
 
-- [ ] **M13.1 Skeleton and BFF.** Separate repository, FastAPI app,
+- [x] **M13.1 Skeleton and BFF.** Separate repository, FastAPI app,
       config, session auth + CSRF, edl client, error mapping, health,
       Docker, contract tests with a fake edl.
-- [ ] **M13.2 React shell and design system.** Vite/React/TS app, routing,
+- [x] **M13.2 React shell and design system.** Vite/React/TS app, routing,
       TanStack Query, API client, SSE hook, login, layout grid, theme,
       build served by FastAPI.
-- [ ] **M13.3 Downloads UI.** List/detail/add/actions/files/limits,
+- [x] **M13.3 Downloads UI.** List/detail/add/actions/files/limits,
       live updates, loading/empty/error states, component tests.
-- [ ] **M13.4 Fleet UI.** Nodes list/detail, labels, drain, placement in
+- [x] **M13.4 Fleet UI.** Nodes list/detail, labels, drain, placement in
       the add dialog; graceful degradation when fleet is disabled.
-- [ ] **M13.5 Settings, events and polish.** Config page, event log,
+- [x] **M13.5 Settings, events and polish.** Config page, event log,
       responsive sweep, accessibility pass, Playwright E2E, packaging and
       docs.
 
@@ -188,21 +210,21 @@ dashboard and MCP are parallel clients.
 
 ## 10. Acceptance
 
-- [ ] A user can log in, add a URL/torrent download, watch live progress,
+- [x] A user can log in, add a URL/torrent download, watch live progress,
       pause/resume/remove, manage file priorities and limits, and edit
       global config entirely through the UI.
-- [ ] The folder picker lists the selected node's directories within its
+- [x] The folder picker lists the selected node's directories within its
       configured roots, defaults to that node's download dir, handles
       offline nodes, and never constructs paths client-side.
-- [ ] Fleet views list nodes, show labels/capacity and drain/undrain when
+- [x] Fleet views list nodes, show labels/capacity and drain/undrain when
       M11 is enabled; the UI hides them cleanly on a standalone daemon.
-- [ ] Sessions are HttpOnly with CSRF-protected mutations; the edl token
+- [x] Sessions are HttpOnly with CSRF-protected mutations; the edl token
       never appears in browser storage, URLs, logs or the bundle.
-- [ ] SSE updates arrive without manual refresh; reconnect and recovery
+- [x] SSE updates arrive without manual refresh; reconnect and recovery
       work after upstream restarts; slow clients do not block others.
-- [ ] Responsive sweep at 1900/1440/1280/1024/768 passes on every page
+- [x] Responsive sweep at 1900/1440/1280/1024/768 passes on every page
       with no horizontal overflow; cards share column tracks.
-- [ ] Backend contract tests, frontend component tests and Playwright E2E
+- [x] Backend contract tests, frontend component tests and Playwright E2E
       pass; Docker images build; README/docs updated.
 
 Out of scope: download logic, MCP-based UI data, multi-user RBAC, native

@@ -38,7 +38,7 @@
 -include("edl_ed2k_wire.hrl").
 
 -export([encode/1, encode_packed/1, decode_frame/1, frame_size/1,
-         decode_server/2, decode_client/3,
+         decode_server/2, decode_server_full/2, decode_client/3,
          encode_tags/1, decode_tags/2, tag/2,
          inflate/2]).
 
@@ -351,6 +351,9 @@ encode_message({callback_request, Id}) when Id >= 0, Id =< 16#FFFFFFFF ->
     {edonkey, ?OP_CALLBACKREQUEST, <<Id:32/little>>};
 encode_message({callback_requested, Ip, Port}) ->
     {edonkey, ?OP_CALLBACKREQUESTED, encode_ip_port({Ip, Port})};
+encode_message({callback_requested, Ip, Port, Flags, <<_:128>> = User})
+  when is_integer(Flags), Flags >= 0, Flags < 256 ->
+    {edonkey, ?OP_CALLBACKREQUESTED, <<(encode_ip_port({Ip,Port}))/binary,Flags,User/binary>>};
 encode_message(callback_fail) ->
     {edonkey, ?OP_CALLBACK_FAIL, <<>>};
 encode_message({server_status, Users, Files}) ->
@@ -368,6 +371,11 @@ encode_message({found_sources, Hash, Sources}) when byte_size(Hash) =:= 16,
        (iolist_to_binary([encode_source(S) || S <- Sources]))/binary>>};
 
 %% Client-connection messages, eDonkey namespace.
+%% aMule BaseClient::SendHelloTypePacket writes the same server tail
+%% in both greetings. Keep the older five-field codec for legacy peers.
+encode_message({hello, Hash, Id, Port, Tags, Server}) ->
+    {edonkey,?OP_HELLOANSWER,Body} = encode_message({hello_answer,Hash,Id,Port,Tags,Server}),
+    {edonkey,?OP_HELLO,<<16,Body/binary>>};
 encode_message({hello, Hash, Id, Port, Tags}) when byte_size(Hash) =:= 16 ->
     {edonkey, ?OP_HELLO,
      <<16:8, Hash:16/binary, Id:32/little, Port:16/little,
@@ -437,6 +445,46 @@ encode_message(ask_shared_dirs) ->
     {edonkey, ?OP_ASKSHAREDDIRS, <<>>};
 
 %% Client-connection messages, eMule namespace.
+%% BaseClient.cpp SendSecIdentStatePacket, SendPublicKeyPacket,
+%% SendSignaturePacket. The v2 IP kind follows the signature bytes.
+encode_message({sec_ident,State,C}) when is_integer(State),State>=0,State=<2,
+                                          is_integer(C),C>=0,C=<16#ffffffff,(State=:=0 orelse C>0) ->
+    {emule,?OP_SECIDENTSTATE,<<State,C:32/little>>};
+encode_message({public_key,Key}) when byte_size(Key)>0,byte_size(Key)=<80 ->
+    {emule,?OP_PUBLICKEY,<<(byte_size(Key)),Key/binary>>};
+encode_message({signature,Sig,0}) when byte_size(Sig)>0,byte_size(Sig)=<249 ->
+    {emule,?OP_SIGNATURE,<<(byte_size(Sig)),Sig/binary>>};
+encode_message({signature,Sig,K}) when byte_size(Sig)>0,byte_size(Sig)=<248,
+                                        (K=:=10 orelse K=:=20 orelse K=:=30) ->
+    {emule,?OP_SIGNATURE,<<(byte_size(Sig)),Sig/binary,K>>};
+%% KademliaUDPListener.cpp ProcessCallbackRequest forwards a uint32
+%% address in Kad host order. The UDP request itself carries no address.
+encode_message({buddy_callback,<<_:128>>=Buddy,<<_:128>>=File,<<Ip:32>>,Port})
+  when is_integer(Port),Port>0,Port=<65535 ->
+    {emule,?OP_CALLBACK,<<Buddy/binary,File/binary,Ip:32/little,Port:16/little>>};
+encode_message(buddy_ping) -> {emule,?OP_BUDDYPING,<<>>};
+encode_message(buddy_pong) -> {emule,?OP_BUDDYPONG,<<>>};
+encode_message({kad_udp_check,Internal,External,Verify})
+  when Internal>0,Internal=<65535,External>=0,External=<65535,Verify>=0,Verify=<16#ffffffff ->
+    {emule,?OP_FWCHECKUDPREQ,<<Internal:16/little,External:16/little,Verify:32/little>>};
+encode_message(kad_tcp_ack) -> {emule,?OP_KAD_FWTCPCHECK_ACK,<<>>};
+encode_message({request_sources,Hash}) when byte_size(Hash) =:= 16 ->
+    {emule,?OP_REQUESTSOURCES,Hash};
+encode_message({answer_sources,V,Hash,Sources})
+  when V >= 1, V =< 4, byte_size(Hash) =:= 16, length(Sources) =< ?SX_LIMIT ->
+    Data = iolist_to_binary([sx_entry(V,Src) || Src <- Sources]),
+    {emule,?OP_ANSWERSOURCES,<<Hash/binary,(length(Sources)):16/little,Data/binary>>};
+%% DownloadClient.cpp SendFileRequest. The file ID precedes subcommands.
+encode_message({multi_sources2, V, Options, Hash})
+  when is_integer(V),V>0,V=<255,is_integer(Options),Options>=0,Options=<65535,byte_size(Hash)=:=16 ->
+    {emule,?OP_MULTIPACKET,<<Hash/binary,?OP_REQUESTSOURCES2,V,Options:16/little>>};
+encode_message({request_sources2, V, Options, Hash})
+  when V > 0, V =< 255, Options >= 0, Options =< 65535, byte_size(Hash) =:= 16 ->
+    {emule, ?OP_REQUESTSOURCES2, <<V, Options:16/little, Hash/binary>>};
+encode_message({answer_sources2, V, Hash, Sources})
+  when V >= 1, V =< ?SX2_VERSION, byte_size(Hash) =:= 16, length(Sources) =< ?SX_LIMIT ->
+    Encoded = iolist_to_binary([sx_entry(V, Src) || Src <- Sources]),
+    {emule, ?OP_ANSWERSOURCES2, <<V, Hash/binary, (length(Sources)):16/little, Encoded/binary>>};
 encode_message({emule_info, Version, Tags}) ->
     {emule, ?OP_EMULEINFO,
      <<Version:8, 1:8, (length(Tags)):32/little, (encode_tags(Tags))/binary>>};
@@ -499,7 +547,14 @@ encode_ranges(Hash, Ranges, Width) when is_list(Ranges), length(Ranges) =< 3 ->
 %% --- message decoding -------------------------------------------------------
 
 -spec decode_server(byte(), binary()) -> {ok, term()} | {error, term()}.
-decode_server(Opcode, Payload) when is_integer(Opcode), is_binary(Payload) ->
+decode_server(Opcode, Payload) ->
+    %% Preserve the legacy subscriber shape even for extended callbacks.
+    case decode_server_full(Opcode, Payload) of
+        {ok,{callback_requested,Ip,Port,_,_}} -> {ok,{callback_requested,Ip,Port}};
+        Result -> Result
+    end.
+
+decode_server_full(Opcode, Payload) when is_integer(Opcode), is_binary(Payload) ->
     try
         {ok, server_message(Opcode, Payload)}
     catch
@@ -525,7 +580,11 @@ server_message(?OP_CALLBACKREQUEST, <<Id:32/little>>) ->
     {callback_request, Id};
 server_message(?OP_SERVERSTATUS, <<Users:32/little, Files:32/little, _/binary>>) ->
     {server_status, Users, Files};
-server_message(?OP_CALLBACKREQUESTED, <<Ip:4/binary, Port:16/little, _/binary>>) ->
+%% aMule ServerSocket.cpp, OP_CALLBACKREQUESTED. Never downgrade a
+%% partially transmitted extension to a plaintext callback.
+server_message(?OP_CALLBACKREQUESTED, <<Ip:4/binary, Port:16/little, Flags, User:16/binary, _/binary>>) ->
+    {callback_requested, Ip, Port, Flags, User};
+server_message(?OP_CALLBACKREQUESTED, <<Ip:4/binary, Port:16/little>>) ->
     {callback_requested, Ip, Port};
 server_message(?OP_CALLBACK_FAIL, <<>>) ->
     callback_fail;
@@ -561,7 +620,11 @@ decode_client(Protocol, Opcode, Payload)
 
 client_message(edonkey, ?OP_HELLO, <<16:8, Hash:16/binary, Id:32/little, Port:16/little,
                                      Count:32/little, TagBin/binary>>) ->
-    {hello, Hash, Id, Port, tags_all(TagBin, Count)};
+    case tags_all_rest(TagBin,Count) of
+        {Tags,<<>>} -> {hello,Hash,Id,Port,Tags};
+        {Tags,<<IP:4/binary,P:16/little>>} -> {hello,Hash,Id,Port,Tags,{IP,P}};
+        _ -> throw(bad)
+    end;
 client_message(edonkey, ?OP_HELLOANSWER, <<Hash:16/binary, Id:32/little, Port:16/little,
                                            Count:32/little, TagBin/binary>>) ->
     {Tags, Rest} = tags_all_rest(TagBin, Count),
@@ -622,6 +685,18 @@ client_message(edonkey, ?OP_QUEUERANK, <<Rank:32/little>>) ->
     {queue_rank, Rank};
 client_message(edonkey, ?OP_ASKSHAREDDIRS, <<>>) ->
     ask_shared_dirs;
+client_message(emule,?OP_BUDDYPING,<<>>) -> buddy_ping;
+client_message(emule,?OP_BUDDYPONG,<<>>) -> buddy_pong;
+client_message(emule,?OP_CALLBACK,<<Buddy:16/binary,File:16/binary,Ip:32/little,Port:16/little>>) when Port>0 ->
+    {buddy_callback,Buddy,File,<<Ip:32>>,Port};
+client_message(emule,?OP_SECIDENTSTATE,<<State,C:32/little>>) when State=<2,(State=:=0 orelse C>0) ->
+    {sec_ident,State,C};
+client_message(emule,?OP_PUBLICKEY,<<N,Key:N/binary>>) when N>0,N=<80 ->
+    {public_key,Key};
+client_message(emule,?OP_SIGNATURE,<<N,Sig:N/binary>>) when N>0,N=<249 ->
+    {signature,Sig,0};
+client_message(emule,?OP_SIGNATURE,<<N,Sig:N/binary,K>>) when N>0,N=<248,
+    (K=:=10 orelse K=:=20 orelse K=:=30) -> {signature,Sig,K};
 client_message(emule, ?OP_EMULEINFO, <<Version:8, 1:8, Count:32/little, TagBin/binary>>) ->
     {emule_info, Version, tags_all(TagBin, Count)};
 client_message(emule, ?OP_EMULEINFO, <<Version:8, 16#FF:8, Count:32/little, TagBin/binary>>) ->
@@ -631,6 +706,27 @@ client_message(emule, ?OP_EMULEINFOANSWER, <<Version:8, 1:8, Count:32/little, Ta
 client_message(emule, ?OP_EMULEINFOANSWER, <<Version:8, 16#FF:8, Count:32/little,
                                              TagBin/binary>>) ->
     {emule_info_answer_os, Version, tags_all(TagBin, Count)};
+client_message(emule,?OP_FWCHECKUDPREQ,<<In:16/little,Out:16/little,K:32/little>>) when In>0 ->
+    {kad_udp_check,In,Out,K};
+client_message(emule,?OP_KAD_FWTCPCHECK_ACK,<<>>) -> kad_tcp_ack;
+client_message(emule,?OP_REQUESTSOURCES,<<Hash:16/binary>>) ->
+    {request_sources,Hash};
+%% SX1 has no version byte. Versions two and three have the same entry
+%% width but different ID byte order, resolved by the hello negotiation.
+client_message(emule,?OP_ANSWERSOURCES,<<Hash:16/binary,Count:16/little,Data/binary>>)
+  when Count > 0, Count =< 501, byte_size(Data) rem Count =:= 0 ->
+    Width = byte_size(Data) div Count,
+    V = case Width of 12 -> 1; 28 -> 2; 29 -> 4; _ -> throw(bad) end,
+    {answer_sources,Width,Hash,[sx_decode(V,E) || <<E:Width/binary>> <= Data]};
+client_message(emule, ?OP_MULTIPACKET, <<Hash:16/binary,?OP_REQUESTSOURCES2,V,Opts:16/little>>) when V>0 ->
+    {multi_sources2,V,Opts,Hash};
+client_message(emule, ?OP_REQUESTSOURCES2, <<V, Options:16/little, Hash:16/binary>>) when V > 0 ->
+    {request_sources2, V, Options, Hash};
+client_message(emule, ?OP_ANSWERSOURCES2, <<V, Hash:16/binary, Count:16/little, Rest/binary>>)
+  when V >= 1, V =< ?SX2_VERSION, Count =< 501 ->
+    Width = element(V, {12, 28, 28, 29}),
+    byte_size(Rest) =:= Count * Width orelse throw(bad),
+    {answer_sources2, V, Hash, [sx_decode(V, Entry) || <<Entry:Width/binary>> <= Rest]};
 client_message(emule, ?OP_COMPRESSEDPART, <<Hash:16/binary, Start:32/little, Size:32/little,
                                             Data/binary>>) when byte_size(Data) > 0 ->
     {compressed_part, Hash, Start, Size, Data};
@@ -663,7 +759,7 @@ known_client_opcodes(edonkey) ->
      ?OP_REQUESTFILENAME, ?OP_REQFILENAMEANSWER, ?OP_QUEUERANK,
      ?OP_ASKSHAREDDIRS];
 known_client_opcodes(emule) ->
-    [?OP_EMULEINFO, ?OP_EMULEINFOANSWER, ?OP_COMPRESSEDPART,
+    [?OP_BUDDYPING,?OP_BUDDYPONG,?OP_CALLBACK,?OP_PUBLICKEY,?OP_SIGNATURE,?OP_SECIDENTSTATE,?OP_FWCHECKUDPREQ, ?OP_KAD_FWTCPCHECK_ACK, ?OP_REQUESTSOURCES, ?OP_ANSWERSOURCES, ?OP_REQUESTSOURCES2, ?OP_ANSWERSOURCES2, ?OP_EMULEINFO, ?OP_EMULEINFOANSWER, ?OP_COMPRESSEDPART,
      ?OP_QUEUERANKING, ?OP_COMPRESSEDPART_I64, ?OP_SENDINGPART_I64,
      ?OP_REQUESTPARTS_I64].
 
@@ -713,3 +809,24 @@ take_file_entries(<<Hash:16/binary, Id:32/little, Port:16/little, Count:32/littl
     take_file_entries(Rest, N - 1, [{Hash, Id, Port, Tags} | Acc]);
 take_file_entries(_, _, _) ->
     throw(bad).
+
+%% CKnownFile::CreateSrcInfoPacket and CPartFile::AddClientSources.
+%% ID is the numeric wire field (hybrid ID from v3 onward).
+sx_entry(V, {Id, Port, Server, ServerPort, User, Flags})
+  when Id >= 0, Id =< 16#FFFFFFFF, Port > 0, Port =< 65535,
+       Server >= 0, Server =< 16#FFFFFFFF, ServerPort >= 0, ServerPort =< 65535,
+       Flags >= 0, Flags =< 255 ->
+    Suffix = case V of
+                 1 -> <<>>;
+                 4 when byte_size(User) =:= 16 -> <<User/binary, Flags>>;
+                 _ when byte_size(User) =:= 16 -> User
+             end,
+    <<Id:32/little, Port:16/little, Server:32/little, ServerPort:16/little, Suffix/binary>>.
+
+sx_decode(V, <<Id:32/little, Port:16/little, Server:32/little, SP:16/little, Tail/binary>>) ->
+    {User, Flags} = case V of
+                        1 -> {undefined, 0};
+                        4 -> <<U:16/binary, F>> = Tail, {U, F};
+                        _ -> {Tail, 0}
+                    end,
+    {Id, Port, Server, SP, User, Flags}.

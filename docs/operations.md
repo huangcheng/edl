@@ -4,6 +4,32 @@
 
 - Erlang/OTP 27+ and rebar3.
 - A release built with `rebar3 release`.
+- Install the system trust store (`ca-certificates` on Debian) before
+  running the release. On minimal images OTP's HTTP client may try to
+  initialize the system CA store even for a plain HTTP probe.
+  `EDL_HTTPS_CA_FILE` adds trusted roots for edl's TLS connections.
+
+## Release verification
+
+After `rebar3 release`, run `python3 packaging/test-release.py` from the
+repository root with OpenSSL on the command path and standard process
+tools available. The test starts the packaged release with temporary
+state, checks FTPS session reuse under TLS 1.2 and TLS 1.3, restarts
+the control and a member, verifies encrypted recovery of a missing active
+task and exercises static chunk exchange and opt-out.
+When aria2c is available it checks an encrypted private torrent transfer.
+With the optional libtorrent 2 Python bindings it also tests v2, hybrid
+and v2 magnet downloads over loopback, then checks the hybrid tracker
+and DHT transition. Linux CI installs both clients and runs a separate
+aMule transfer in a container with external networking disabled.
+It checks HTTP health and exercises `ping`, `remote_console` and `stop`.
+The test disables burst suppression on its isolated log handler and
+checks the configured rotation threshold and level filtering. The daemon
+defaults `ERL_CRASH_DUMP` to the configured log directory. An explicit
+environment setting takes precedence. On systems with named pipes the
+release test sends at most 512 bytes from a disposable VM to a pipe at
+the configured location and discards them. CI also runs `systemd-analyze verify` against
+the unit with its executable pointed at the build.
 
 ## Linux (systemd)
 
@@ -45,8 +71,20 @@ Remove it with:
 .\packaging\windows\uninstall-service.ps1
 ```
 
-The scripts use `erlsrv` and start the service automatically. The release
-must already exist at `_build/default/rel/edl`.
+The scripts call the [relx service wrapper](https://github.com/erlware/relx/blob/main/priv/templates/extended_bin_windows#L290-L318)
+in `_build/default/rel/edl`. It registers the versioned display name
+with the bundled [erlsrv](https://github.com/erlang/otp/blob/OTP-27.3/erts/doc/references/erlsrv_cmd.md#L168-L238)
+and uses `init:stop().` for graceful shutdown. The service account needs
+write access to the configured download, log and state directories.
+Set configuration in the release before registering it. An interactive
+shell’s environment is separate from the service environment.
+
+Check the service reports Running and automatic startup, then confirm
+`GET /api/health` reports `ok` and the configured log receives entries.
+Stop the service, verify the listener closes, restart it and check
+health again. After uninstall, confirm the service is absent and the
+data is intact. The Windows CI job runs `packaging/windows/test-service.ps1`
+on a disposable runner. Manual validation remains outstanding.
 
 ## Environment variables
 
@@ -56,6 +94,24 @@ Environment variables override `sys.config` at startup.
 |---|---|
 | `EDL_DOWNLOAD_DIR` | default download directory |
 | `EDL_LISTEN_PORT` | BitTorrent listen port (`0` = ephemeral) |
+| `EDL_BT_LISTEN_IPV6` | enable the IPv6 peer listener when available (default true) |
+| `EDL_BT_WEB_SEEDS` | allow outbound HTTP(S) requests to torrent web seeds (default true) |
+| `EDL_FTP_STARTTLS` | opportunistic TLS for plain FTP URLs (default false). FTPS always requires TLS |
+| `EDL_ED2K_LISTEN_PORT` | TCP sharing and optional Kad UDP port. Zero disables both |
+| `EDL_ED2K_SERVERS` | comma-separated server endpoints in `host:port` form |
+| `EDL_ED2K_SHARED_DIR` | optional directory of files intended for public upload |
+| `EDL_ED2K_SERVER_OBFUSCATION` | require eMule server negotiation on every configured server endpoint, disabled by default. Use the server’s obfuscated port |
+| `EDL_ED2K_OBFUSCATION` | opt in to peer TCP obfuscation where the recipient hash is known |
+| `EDL_ED2K_SECURE_IDENT_FILE` | optional dedicated aMule `cryptkey.dat` identity. Use a private, service-readable file only for legacy queue credits. See [identity constraints](M10.md#7-ed2k-extras-after-m8) |
+| `EDL_ED2K_CREDITS` | keep a bounded peer ledger and weight the upload queue, enabled by default when listening |
+| `EDL_ED2K_UPLOAD_SLOTS` | simultaneous upload slots |
+| `EDL_ED2K_MAX_INFLIGHT_BLOCKS` | pending block requests per source |
+| `EDL_ED2K_KAD_KEYWORDS` | publish completed filenames and sizes to Kad, disabled by default |
+| `EDL_ED2K_KAD_FIREWALL_CHECKS` | enable Kad TCP checks and answer TCP and UDP callback requests, disabled by default |
+| `EDL_ED2K_KAD_UDP_HELPER` | `auto` or one trusted IPv4 helper’s TCP `host:port` for an inbound UDP check every 30 minutes. Set a nonzero listener port, enable Kad and firewall checks and use a helper outside the routing table. Automatic selection uses a separate Kad lookup. Empty by default. See [reachability limits](M10.md#7-ed2k-extras-after-m8) |
+| `EDL_ED2K_KAD_BUDDY` | `disabled` by default. Set `request` on a firewalled publisher or `serve` on a reachable relay. Enable Kad and a nonzero port. Serving requires successful TCP and UDP checks |
+| `EDL_ED2K_KAD_ENABLED` | opt in to Kad2 source discovery and publication |
+| `EDL_ED2K_KAD_BOOTSTRAP` | comma-separated Kad bootstrap endpoints in `host:port` form |
 | `EDL_MAX_PEERS_PER_TORRENT` | peer cap per torrent |
 | `EDL_UPLOAD_SLOTS` | upload slots for the choking algorithm |
 | `EDL_ALLOWED_DIRS` | comma-separated allowed `dir` roots; empty = unrestricted |
@@ -65,9 +121,10 @@ Environment variables override `sys.config` at startup.
 | `EDL_STATE_DIR` | resume-state directory for URL downloads |
 | `EDL_HTTP_CONNECTIONS` | segmented HTTP/HTTPS connection count |
 | `EDL_DHT_ENABLED` | run the BitTorrent DHT node (`true`/`false`; default `true`) |
+| `EDL_DHT_IPV6` | enable IPv6 DHT on an active global address when IPv6 listening is enabled (default `true`) |
 | `EDL_DHT_PORT` | DHT UDP port (default: the listen port; `0` = ephemeral) |
 | `EDL_DHT_EXTERNAL_IP` | the node's public IPv4 address, used for its BEP-42 node ID |
-| `EDL_DHT_BOOTSTRAP` | comma-separated `host:port` bootstrap routers |
+| `EDL_DHT_BOOTSTRAP` | comma-separated `host:port` or `[IPv6]:port` bootstrap routers |
 | `EDL_API_IP` | API bind address |
 | `EDL_API_PORT` | API port |
 | `EDL_API_TOKEN` | bearer token; unset disables auth |
@@ -75,6 +132,212 @@ Environment variables override `sys.config` at startup.
 | `EDL_API_MAX_BODY` | maximum request body bytes |
 | `EDL_LOG_DIR` | log directory (default `./log`) |
 | `EDL_LOG_LEVEL` | log level (for example `info`, `debug`) |
+
+## Fleet enrollment
+
+Build a release and use its `bin/edl fleet` extension. OpenSSL must be on
+the command path for issuance. Use a fresh, private directory for the
+control and a separate directory for each member. Keep the CA key on the
+issuing machine. Never commit or log the contents of the identity directory.
+
+1. Run `bin/edl fleet init --host <host> --dir <tls-dir>` to create a CA,
+   a server certificate with a matching DNS name or IPv4 address and a
+   one-time enrollment file. Existing destinations are refused. Before
+   starting the control, transfer the value of `initial.token` through
+   a private channel to the first member's secret store. At first boot
+   the registry imports its digest and deletes the file.
+2. Set `EDL_FLEET_ENABLED=true`, `EDL_ROLE=control`, `EDL_FLEET_TLS_DIR`,
+   `EDL_FLEET_CONTROL_LISTEN`, `EDL_STATE_DIR` and `EDL_API_TOKEN`. Set
+   the API certificate and key or explicitly set `EDL_API_TRUSTED_PROXY`
+   on an isolated private listener behind a trusted TLS terminator.
+   Start the service. The enrollment window defaults to ten minutes.
+   For further joins use authenticated `POST /api/fleet/tokens` with
+   an empty JSON object. Outstanding tokens expire on control restart.
+3. Run `bin/edl fleet issue --dir <tls-dir> --name <member>`. Deliver
+   only the new `bundle-<member>` directory securely to that member.
+4. On the member set `EDL_STATE_DIR` and provide `EDL_FLEET_JOIN_TOKEN`
+   through the secret store. Run `bin/edl fleet join --dir <bundle>
+   --control <host>:<port> --name <member>`. This authenticates once
+   and writes the identity and control address. Remove the enrollment
+   secret from the environment. Start with the same state directory,
+   `EDL_FLEET_TLS_DIR=<bundle>`, `EDL_FLEET_ENABLED=true` and
+   `EDL_ROLE=node`. Keep the node API on loopback.
+5. Check `GET /api/fleet/nodes`. A control stores identities, certificate
+   fingerprints, labels, drain state and revocations across restarts.
+   Changing the certificate requires a new identity and enrollment.
+   Revoke a lost member with `PATCH /api/fleet/nodes/:id` and
+   `{"revoked":true}`. Revocation is permanent.
+
+For Windows verification, issue the member bundle on the control, limit
+its ACL to the service account, grant that account write access to its
+state directory, and permit outbound traffic to the control listener.
+Verify the node ID survives a service restart. Confirm that a drain
+survives a reconnect, then revoke the test member and verify that it stays
+offline. The Windows CI job also runs
+`python packaging/test-release.py --enrollment-only` with temporary
+identities. This exercises the release CLI and checks member identity and
+drain state across a VM restart. The service lifecycle runs separately.
+
+## Managed data connections
+
+After enrollment, enable `EDL_FLEET_DATA_ENABLED=true` on each participating
+member. Use certificates issued with both TLS client and server usage.
+Earlier client-only bundles can still enroll. They cannot accept incoming
+data. Issue a new bundle and enroll a new identity before retiring the old
+one. Plan revocation after migration. Use a dedicated fleet CA.
+
+Choose the member interface with `EDL_FLEET_DATA_BIND` and port with
+`EDL_FLEET_DATA_PORT`. The control uses the source address it saw on
+the authenticated connection. Only enable this mode for a fleet trusted
+to receive the files. Disable HTTP, FTP and ed2k sharing globally with
+`EDL_FLEET_SEED_TO_FLEET=false` or per HTTP/FTP task with `seed_to_fleet`. The
+control resolves HTTP manifest hashes from member advertisements.
+Conflicting digests disable discovery. Independently verify sensitive
+content with a trusted checksum.
+
+An FTP or FTPS transfer can use peers when the task supplies
+`checksum` and the origin supplies SIZE. Verified chunks extend the
+existing file at its current byte offset. A missing chunk falls back
+to REST. The worker verifies the complete SHA-256 digest before
+publishing or reporting success. A peer-sourced FTP task still needs
+the origin for login and SIZE.
+
+Direct data connections require TLS 1.3, the fleet CA, and the exact
+enrolled leaf fingerprint. After two unreachable direct dials, both
+members can open dedicated mTLS connections to the control listener.
+The relay terminates TLS and can see the bytes. It does not store them.
+Set `EDL_FLEET_RELAY=false` on the control or either member to disallow
+relay. Certificate and authorization failures stop a transfer. Control
+loss closes managed connections. Private torrents and magnets awaiting
+metadata never enter this directory.
+
+## Egress rules
+
+Set `EDL_FLEET_EGRESS_RULES_FILE` on the control to a JSON file of up
+to 64 KiB and 256 rules. Invalid rules prevent startup. Use binary keys
+and values for an equivalent `edl_fleet.egress_rules` list in Erlang
+configuration. The first match wins. Explicit delegation overrides the
+list. An executor equal to the owner leaves the task local.
+
+```json
+[
+  {"match":{"host_suffix":"example.org"},"node":"worker"},
+  {"match":{"url_prefix":"https://example.net/files/"},"labels":{"role":"reader"}},
+  {"match":{"tracker_host":"tracker.example"},"node":"worker"}
+]
+```
+
+Use a host suffix for exact hosts and subdomains. A URL prefix is a
+literal byte prefix. Include the slash after the authority. Tracker
+matching inspects announce and web-seed hosts. The audit event records
+the one-based index and matcher name. Avoid putting credentials in rules.
+
+Set `EDL_FLEET_PROXY_PORTS` to a comma-separated allow-list on executors.
+An invalid list disables proxy destinations. Permit only necessary ports. Membership and a destination-specific
+grant are required. Apply outbound network policy on the executor as
+well. A granted hostname may resolve to an internal address. A proxy
+connection uses an isolated HTTP client profile and a temporary
+authenticated loopback forwarder on the owner. Four profiles are
+available. Idle tunnels close after 60 seconds. The control stores no
+URLs. Re-add a proxy task after losing its grant on control restart.
+For transfer mode, the executor uses its default directory during
+fetch-back. The owner applies the requested directory. For ed2k links,
+the owner stages the chunks and checks the size, MD4 root and optional
+AICH tree locally before publishing the finished file. Removing the
+task preserves completed data files on both machines. If the executor
+is unavailable, removal clears the owner. Inspect the physical executor
+record separately when it reconnects. An active owner reports
+`delegate_lost` on executor disconnect, task failure or missing task.
+
+## Static HTTP peers
+
+Generate a separate standalone identity on each daemon using the same
+state and TLS directories that the daemon will use.
+
+```sh
+bin/edl fleet identity --dir <tls-dir> --state <state-dir>
+```
+
+The command refuses to replace an existing TLS directory. Exchange the
+public leaf fingerprints over a trusted channel. Keep the private key
+local. Configure each side with the other side's address and fingerprint
+in `EDL_FLEET_PEERS` as `<host>:<port>@sha256:<hex>`. Set
+`EDL_FLEET_ENABLED=true`, `EDL_ROLE=standalone`, `EDL_FLEET_TLS_DIR`
+and `EDL_STATE_DIR`. The default data bind is loopback. To connect across
+hosts, set `EDL_FLEET_DATA_BIND` to a private interface and allow the data
+port only between those peers. Restart after changing pins. Plan a fresh
+identity and pin exchange before the one-year leaf lifetime ends.
+
+The static listener uses TLS 1.3 and accepts only configured pins. An
+empty list admits nobody. The first matching peer supplies the digest.
+Use an independently trusted SHA-256 checksum when origin authenticity
+matters. Restrict the download and state directories to the service user.
+On boot the registry reads up to 256 manifests for direct children of
+the download root. A custom destination outside that root can be shared
+during the current run only. A disabled seeding policy suppresses reload.
+
+## Fleet tasks and HTTP resume
+
+After enrollment, use the node ID returned by `GET /api/fleet/nodes` for
+placement, then keep the returned owner ID with the task ID. Drain stops
+new placements. Running tasks continue locally when the control is lost.
+Both roles checkpoint compact ownership and progress records to
+`fleet-tasks.json` every half second when changed. A restarted control
+shows offline tasks and reconciles them when the member returns.
+If the member has lost the task, the control reports `node_task_lost`.
+Re-add the original request to that member to resume from verified data.
+By default the control stores no source data.
+
+For automatic recovery set `EDL_FLEET_REPLAY_KEY_FILE` on the control
+before assigning tasks. Supply exactly 32 random bytes in a private file
+outside the state directory. Keep it separate from backups of the ledger.
+An unreadable key or invalid size prevents startup. Rotating the key makes
+earlier entries unusable. The controller encrypts up to 256 active direct
+starts, including the resolved destination, and tries each missing task
+once on the same authenticated member's first inventory after reconnect.
+Use the control API to remove tasks before taking a member offline.
+Pauses, changes to limits or file selection through control, delegation,
+changed egress rules and drained members prevent replay. Treat a lost task
+as requiring manual re-add if the attempt fails. A crash can lose changes
+since the last checkpoint. See [reconciliation](FLEET.md#43-identity-reconnect-reconciliation)
+for details.
+
+Remote actions time out after two seconds and remote folder browsing
+after five seconds. Check status before retrying a timed-out mutation.
+
+For range downloads, keep the checkpoint alongside its data file when
+restarting. A v2 checkpoint records complete 1 MiB chunks independently
+of the worker count. An incomplete chunk is requested again. A mirror
+must pass the size and strong ETag checks. Use an independently obtained
+SHA-256 digest when content integrity matters. Investigate a checksum
+mismatch before retrying.
+
+## Agent access
+
+MCP uses the API listener. For example, configure the client transport as
+`streamable-http`, the endpoint as `https://<host>/mcp`, and the bearer
+credential through the client’s secret store. Forward the Authorization,
+Accept, Content-Type and MCP headers through the proxy. Disable proxy
+buffering on this route. Only exact extra browser origins are accepted.
+Keep the API host check enabled on loopback.
+
+| Environment variable | Default and purpose |
+| --- | --- |
+| `EDL_MCP_ENABLED` | `false` mounts no MCP route |
+| `EDL_MCP_PATH` | `/mcp` on the API listener |
+| `EDL_MCP_TOKEN` | Falls back to the API bearer, required for all calls |
+| `EDL_MCP_ALLOWED_ORIGINS` | Empty, comma-separated additional exact origins |
+| `EDL_MCP_MAX_BODY` | 1000000 bytes including base64 overhead |
+| `EDL_MCP_RATE_LIMIT` | 120 requests per rolling minute for the configured bearer |
+| `EDL_MCP_MAX_SUBSCRIPTIONS` | 16 concurrent SSE streams |
+| `EDL_MCP_MAX_SUBSCRIPTION_URIS` | 64 resources per stream |
+| `EDL_MCP_LEGACY` | `true` permits legacy initialization and session streams |
+| `EDL_MCP_FLEET_ADMIN` | Permit MCP drain changes on a control, defaults to `false` |
+
+A 401 means the bearer header is missing or invalid, or no token is
+configured. A 429 indicates the admission limit has been reached.
+Legacy sessions expire after 30 minutes without requests. A new
+`initialize` handshake is required after expiry or a daemon restart.
 
 ## Remote console
 
@@ -107,3 +370,36 @@ release until the new one has been verified.
 - `EDL_LOG_LEVEL=debug` for verbose protocol logging.
 - If the configured BitTorrent port is unavailable, edl logs a warning and
   falls back to an ephemeral port; the actual port is advertised to trackers.
+
+## Native ed2k migration
+
+Use the Erlang shell on the destination member. Stop the relevant task
+and keep both source and destination directories private and quiescent.
+The migration functions perform disk I/O in the calling process and
+refuse to replace existing destinations. Keep the original pair until the
+download has been verified.
+
+```erlang
+{ok, Link} = edl_ed2k_met:import(<<"incoming/001.part.met">>, <<"downloads">>).
+{ok, Id} = edl_engine:add_url(Link, #{dir => <<"downloads">>}).
+```
+
+The import reads the adjacent `001.part`, checks the metadata and copies
+the bytes to the edl part file. Check the returned link against your
+trusted source before adding it. The normal storage worker rehashes the
+data. A multi-part download without a hashset waits for one from a peer.
+
+For export, keep the original trusted link. Include its `p=` hashset for
+files at least one full part long. Use a new output pair in a directory
+that already exists.
+
+```erlang
+ok = edl_ed2k_met:export(Link, <<"downloads">>, <<"outgoing/002.part.met">>).
+```
+
+Only complete MD4-verified parts are copied. Remaining ranges become gaps.
+Export writes classic or large-file metadata. Import also accepts split E1
+metadata with adjacent one-based files such as `001.1.part` or
+`001.0002.part`. Leave missing parts absent. Duplicate indices, links,
+oversized parts and empty sets are rejected. Client settings and sub-part
+progress are excluded.

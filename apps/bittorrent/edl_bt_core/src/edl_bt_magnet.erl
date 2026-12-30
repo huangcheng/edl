@@ -1,4 +1,4 @@
-%% Magnet URI parsing (v1 info_hash only; v2/btmh xt is rejected): xt
+%% Magnet URI parsing (BEP-9 and BEP-52): xt
 %% info hash, dn name, repeated tr trackers and x.pe explicit peer
 %% addresses. The metadata itself arrives over BEP-9 once peers are
 %% connected.
@@ -10,11 +10,20 @@
 parse(<<"magnet:?", Query/binary>>) ->
     KVs = [kv(P) || P <- binary:split(Query, <<"&">>, [global]), P =/= <<>>],
     Xts = [V || {<<"xt">>, V} <- KVs],
-    case xt_info_hash(Xts) of
-        {ok, InfoHash} ->
-            {ok, #{
-                info_hash => InfoHash,
+    V2s = [H || <<"urn:btmh:1220", Hex:64/binary>> <- Xts, {ok, H} <- [edl_hex:decode(Hex)]],
+    Topics = case {xt_info_hash(Xts), V2s} of
+                 {{ok, H1}, [H2 | _]} -> #{info_hash => H1, info_hash_v2 => H2, hybrid => true};
+                 {{ok, H1}, []} -> #{info_hash => H1};
+                 {_, [H2 | _]} -> #{info_hash => edl_bt_v2_hash:truncate(H2),
+                                     info_hash_v2 => H2, hybrid => false};
+                 {Error, []} -> Error
+             end,
+    case Topics of
+        #{} ->
+            {ok, Topics#{
                 name => first(<<"dn">>, KVs),
+                web_seeds => edl_bt_web_seed:parse(#{<<"url-list">> =>
+                                    [V || {<<"ws">>,V} <- KVs]}),
                 trackers => [V || {<<"tr">>, V} <- KVs],
                 %% x.pe addresses that do not parse are skipped, not fatal
                 peers => [P || {ok, P} <- [peer(V) || {<<"x.pe">>, V} <- KVs]]

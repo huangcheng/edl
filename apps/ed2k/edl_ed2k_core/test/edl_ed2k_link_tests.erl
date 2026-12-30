@@ -34,3 +34,15 @@ bad_link_test() ->
     ?assertEqual({error, bad_server_link}, edl_ed2k_link:parse(<<"ed2k://|server|h|70000|/">>)),
     ?assertEqual({error, bad_server_link}, edl_ed2k_link:parse(<<"ed2k://|server|h|abc|/">>)),
     ok.
+
+download_test() ->
+    Root = <<"a448017aaf21d8525fc10ae87aa6729d">>,
+    Prefix = <<"ed2k://|file|abc.bin|3|", Root/binary, "|">>,
+    Link = <<Prefix/binary, "h=VGMT4NSHA2AWVOR6EVYXQUGCNSONBWE5|/|sources,127.0.0.1:4662|/">>,
+    {ok, #{aich := Digest, peers := [{{127, 0, 0, 1}, 4662}]}} = edl_ed2k_link:download(Link),
+    ?assertEqual(crypto:hash(sha, <<"abc">>), Digest),
+    [?assertEqual({error, bad_file_link}, edl_ed2k_link:download(<<Prefix/binary, Bad/binary>>))
+     || Bad <- [<<"h=bad|/">>, <<"p=abcd|/">>, <<"sources,invalid:0|/">>,
+                <<"h=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|h=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/">>]],
+    ?assertEqual({error, bad_file_link},
+                 edl_ed2k_link:download(<<"ed2k://|file|big|18446744073709551615|", Root/binary, "|/">>)).

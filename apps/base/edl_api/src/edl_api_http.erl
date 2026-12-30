@@ -15,11 +15,19 @@ stop() ->
     gen_server:stop(?MODULE).
 
 init([]) ->
-    ok = edl_config:apply(),
+    %% Ranch owns the listener outside this supervisor. Run terminate/2
+    %% on application shutdown to drain streams and release its name.
+    process_flag(trap_exit,true),
     Ip = application:get_env(edl_api, ip, {127, 0, 0, 1}),
     Port = application:get_env(edl_api, port, 37878),
     Dispatch = cowboy_router:compile([
         {'_', [
+            {"/api/fs", edl_api_fs, #{}},
+            {"/api/fleet", edl_api_fleet, summary},
+            {"/api/fleet/nodes", edl_api_fleet, nodes},
+            {"/api/fleet/nodes/:id/fs", edl_api_fs, remote},
+            {"/api/fleet/nodes/:id", edl_api_fleet, node},
+            {"/api/fleet/tokens", edl_api_fleet, tokens},
             {"/api/health", edl_api_health, #{}},
             {"/api/config", edl_api_config, #{}},
             {"/api/downloads", edl_api_downloads, #{}},
@@ -28,13 +36,17 @@ init([]) ->
             {"/api/downloads/:id/:action", edl_api_download_action, #{}},
             {"/api/events", edl_api_events, #{}},
             {"/api/openapi.json", cowboy_static, {priv_file, edl_api, "openapi.json"}}
-        ]}
+        ] ++ mcp_routes()}
     ]),
-    {ok, _} = cowboy:start_clear(?MODULE, [{ip, Ip}, {port, Port}],
-                                 #{env => #{dispatch => Dispatch},
+    Protocol = #{env => #{dispatch => Dispatch},
                                    middlewares => [cowboy_router, edl_api_cors,
                                                    edl_api_auth, edl_api_default_ct,
-                                                   cowboy_handler]}),
+                                                   cowboy_handler]},
+    Socket = [{ip,Ip},{port,Port}],
+    {ok,_} = case edl_fleet:api_transport(Ip) of
+        clear -> cowboy:start_clear(?MODULE,Socket,Protocol);
+        {tls,TLS} -> cowboy:start_tls(?MODULE,Socket ++ TLS,Protocol)
+    end,
     ActualPort = case Port of
         0 -> ranch:get_port(?MODULE);
         _ -> Port
@@ -45,6 +57,13 @@ init([]) ->
 port() ->
     gen_server:call(?MODULE, port).
 
+handle_call(browse, _, S) ->
+    Now = erlang:monotonic_time(second),
+    Recent = [T || T <- maps:get(browse,S,[]), T > Now - 60],
+    case length(Recent) < 120 of
+        true -> {reply,ok,S#{browse => [Now|Recent]}};
+        false -> {reply,busy,S}
+    end;
 handle_call(port, _From, #{port := Port} = S) ->
     {reply, Port, S};
 handle_call(_Request, _From, S) ->
@@ -57,6 +76,7 @@ handle_info(_Msg, S) ->
     {noreply, S}.
 
 terminate(_Reason, _S) ->
+    edl_mcp_http:drain(),
     cowboy:stop_listener(?MODULE),
     ok.
 
@@ -65,3 +85,15 @@ code_change(_OldVsn, S, _Extra) ->
 
 ip_to_binary(Ip) ->
     iolist_to_binary(inet:ntoa(Ip)).
+
+mcp_routes() ->
+    case application:get_env(edl_mcp, enabled, false) of
+        false -> [];
+        true ->
+            Path = unicode:characters_to_binary(application:get_env(edl_mcp,path,<<"/mcp">>)),
+            %% Only literal paths. A route pattern could shadow a REST endpoint.
+            case re:run(Path, <<"^/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$">>, [{capture,none}]) of
+                match -> [{Path, edl_mcp_http, #{adapter => edl_api_mcp,read => fun edl_api_json:read_body/2}}];
+                nomatch -> error(invalid_mcp_path)
+            end
+    end.

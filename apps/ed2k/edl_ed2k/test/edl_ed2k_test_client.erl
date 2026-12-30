@@ -66,7 +66,7 @@ recv_match_loop(Sock, Pred, Deadline) ->
 %% Perform the downloader hello and wait for the hello answer.
 hello(Sock, MyHash) ->
     send(Sock, {hello, MyHash, 0, 0, [{?CT_NAME, {str, <<"raw-client">>}}]}),
-    recv_match(Sock, fun({hello_answer, _, _, _, _}) -> true; (_) -> false end, 2000).
+    recv_match(Sock, fun({hello_answer, _, _, _, _, {_,_}}) -> true; ({hello_answer, _, _, _, _}) -> true; (_) -> false end, 2000).
 
 close(Sock) ->
     _ = gen_tcp:close(Sock),

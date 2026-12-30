@@ -1,5 +1,6 @@
 %% GET/PATCH /api/config -- download folder behavior and global limits.
 -module(edl_api_config).
+-export([changes/1, config_json/1]).
 -export([init/2]).
 -export([allowed_methods/2, content_types_provided/2,
          content_types_accepted/2, to_json/2, from_json/2]).

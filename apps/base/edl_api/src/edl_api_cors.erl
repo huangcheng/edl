@@ -8,6 +8,28 @@
 
 -export([allowed/2, allowed_exact/2, execute/2]).
 
+execute(Req, #{handler := edl_mcp_http} = Env) ->
+    Origins = application:get_env(edl_mcp,allowed_origins,[]),
+    case cowboy_req:header(<<"origin">>, Req) of
+        undefined -> {ok,Req,Env};
+        Origin ->
+            case Origin =/= <<"null">> andalso (allowed_exact(Origin, Origins)
+                orelse edl_api_default_ct:same_origin(Origin, Req)) of
+                true ->
+                    R = cowboy_req:set_resp_headers(#{
+                        <<"access-control-allow-origin">> => Origin,
+                        <<"access-control-allow-methods">> => <<"GET, POST, DELETE, OPTIONS">>,
+                        <<"access-control-expose-headers">> => <<"Mcp-Session-Id">>,
+                        <<"access-control-allow-headers">> =>
+                            <<"authorization, content-type, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id">>
+                    }, Req),
+                    case cowboy_req:method(Req) of
+                        <<"OPTIONS">> -> {stop,cowboy_req:reply(204,R)};
+                        _ -> {ok,R,Env}
+                    end;
+                false -> {stop,cowboy_req:reply(403,Req)}
+            end
+    end;
 execute(Req, Env) ->
     case cowboy_req:header(<<"origin">>, Req) of
         undefined ->

@@ -60,3 +60,55 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Verify service unit and exercise the release
+        run: |
+          rebar3 release
+          # Verify against the build without installing the unit on the runner.
+          sed "s|^ExecStart=[^ ]*|ExecStart=$PWD/_build/default/rel/edl/bin/edl|" \
+            packaging/systemd/edl.service > "$RUNNER_TEMP/edl.service"
+          systemd-analyze verify "$RUNNER_TEMP/edl.service"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ca-certificates openssl procps aria2 python3-libtorrent
+          /usr/bin/python3 -c 'import libtorrent as lt; assert hasattr(lt.create_torrent, "v2_only")'
+          /usr/bin/python3 packaging/test-release.py
+
+      - name: Verify aMule transfer and signed credits in isolation
+        run: |
+          docker build --quiet -t edl-interop-otp - < packaging/amule.Dockerfile >/dev/null
+          docker run --rm --network none -i -w /test \
+            -v "$PWD/apps/base/edl_core:/test/base/edl_core:ro" \
+            -v "$PWD/apps/ed2k/edl_ed2k_core:/test/ed2k/edl_ed2k_core:ro" \
+            -v "$PWD/apps/ed2k/edl_ed2k:/test/ed2k/edl_ed2k:ro" \
+            edl-interop-otp python3 - < packaging/test-amule.py
+
+
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: "27"
+          rebar3-version: "3.24"
+
+      - name: Build and verify the Windows service
+        shell: pwsh
+        run: |
+          rebar3 release
+          if ($LASTEXITCODE -ne 0) { throw "Release failed." }
+          # Keep the disposable service off the public DHT and peer network.
+          $Root = "_build/default/rel/edl/releases"
+          $Version = ((Get-Content "$Root/start_erl.data" -Raw).Trim() -split '\s+')[1]
+          $Config = "$Root/$Version/sys.config"
+          $Settings = Get-Content $Config -Raw
+          $Settings = $Settings -replace '\{edl_engine,', '{edl_dht, [{enabled, false}]}, {edl_engine,'
+          $Settings = $Settings -replace '\{listen_port,\s*6881\}', '{listen_port, 0}'
+          Set-Content $Config $Settings -Encoding utf8NoBOM
+          ./packaging/windows/test-service.ps1
+
+      - name: Verify Windows fleet enrollment and reconnect
+        shell: pwsh
+        run: python packaging/test-release.py --enrollment-only

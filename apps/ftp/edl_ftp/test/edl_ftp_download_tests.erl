@@ -8,7 +8,13 @@ ftp_test_() ->
      fun() -> edl_ftp_test_support:mk_tmp_dir() end,
      fun(Dir) -> edl_ftp_test_support:rm_rf(Dir) end,
      fun(Dir) ->
-         [{"size and progress are reported during an EPSV transfer",
+         [{"checksum mismatch rejects the file", fun() -> checksum(Dir) end},
+          {"explicit TLS protects login and data", {timeout,60, fun() -> ftps(Dir) end}},
+          {"IPv6 uses EPSV on the control peer address",
+           {timeout, 20, fun() -> ipv6(Dir) end}},
+          {"killed coordinator resumes after restart",
+           {timeout, 30, fun() -> kill_resume(Dir) end}},
+          {"size and progress are reported during an EPSV transfer",
            {timeout, 60, fun() -> transfer_reports_progress(Dir) end}},
           {"PASV is used when EPSV is unavailable",
            {timeout, 60, fun() -> pasv_fallback(Dir) end}},
@@ -199,3 +205,128 @@ wait_until(Fun, Tries) ->
         false -> timer:sleep(50), wait_until(Fun, Tries - 1);
         Result -> Result
     end.
+
+kill_download(P) ->
+    unlink(P),
+    {monitors, Mons} = process_info(P, monitors),
+    Workers = [Pid || {process, Pid} <- Mons, is_pid(Pid)],
+    ?assert(Workers =/= []),
+    Refs = [monitor(process, Pid) || Pid <- [P | Workers]],
+    exit(P, kill),
+    [receive {'DOWN', Ref, process, _, _} -> ok after 2000 -> error(worker_survived) end
+     || Ref <- Refs].
+
+kill_resume(Dir) ->
+    Data = crypto:strong_rand_bytes(500000),
+    Server = edl_ftp_test_server:start(Data, #{chunk => 4096, pause => 8}),
+    try
+        Url = edl_ftp_test_server:url(Server, "/restart.bin"),
+        {P, _} = start_download(Dir, Url, #{}),
+        true = wait_until(fun() -> maps:get(downloaded, gen_server:call(P, status)) > 0 end, 100),
+        kill_download(P),
+        File = filename:join(Dir, <<"restart.bin">>),
+        Offset = filelib:file_size(File),
+        ?assert(Offset > 0 andalso Offset < byte_size(Data)),
+        {Restart, _} = start_download(Dir, Url, #{}),
+        try
+            _ = wait_state(Restart, completed, 100),
+            ?assertEqual({ok, Data}, file:read_file(File)),
+            ?assert(lists:member("REST " ++ integer_to_list(Offset),
+                                edl_ftp_test_server:commands(Server)))
+        after
+            gen_server:stop(Restart)
+        end
+    after
+        edl_ftp_test_server:stop(Server)
+    end.
+
+ipv6(Dir) ->
+    Data = <<"IPv6 EPSV">>,
+    [begin
+         Server = edl_ftp_test_server:start(Data, #{family => inet6, epsv => Enabled}),
+         try
+             Port = integer_to_binary(maps:get(port, Server)),
+             Url = <<"ftp://[::1]:", Port/binary, "/ipv6.bin">>,
+             {P, _} = start_download(Dir, Url, #{}),
+             try
+                 case Enabled of
+                     true ->
+                         _ = wait_state(P, completed, 50),
+                         ?assertEqual({ok, Data}, file:read_file(filename:join(Dir, <<"ipv6.bin">>)));
+                     false ->
+                         #{error := {ftp, error, epsv_required}} = wait_state(P, error, 50)
+                 end,
+                 Cmds = edl_ftp_test_server:commands(Server),
+                 ?assert(lists:member("EPSV", Cmds)),
+                 ?assertNot(lists:member("PASV", Cmds))
+             after
+                 gen_server:stop(P)
+             end
+         after
+             edl_ftp_test_server:stop(Server)
+         end
+     end || Enabled <- [false, true]].
+
+ftps(Dir) ->
+    {ok,_} = application:ensure_all_started(ssl),
+    San = {'Extension',{2,5,29,17},false,[{dNSName,"localhost"}]},
+    Chain = public_key:pkix_test_data(
+        #{root => [{key,{rsa,2048,65537}}], intermediates => [],
+          peer => [{key,{rsa,2048,65537}},{extensions,[San]}]}),
+    #{cert := Cert, key := Key, cacerts := Roots} = maps:from_list(Chain),
+    Tls = [binary,{active,false},{versions,['tlsv1.2']},{cert,Cert},{key,Key}],
+    CaFile = filename:join(Dir, <<"test-ca.pem">>),
+    ok = file:write_file(CaFile,public_key:pem_encode([{'Certificate',Der,not_encrypted} || Der <- Roots])),
+    OldCa = application:get_env(edl_engine,https_ca_file),
+    OldUpgrade = application:get_env(edl_ftp,starttls),
+    try
+        ?assertEqual(["AUTH TLS"], ftps_attempt(Dir, <<"ftps">>, #{}, error)),
+        ?assertEqual(["AUTH TLS"], ftps_attempt(Dir, <<"ftps">>, #{tls => Tls}, error)),
+        application:set_env(edl_engine,https_ca_file,CaFile),
+        Commands = ftps_attempt(Dir, <<"ftps">>, #{tls => Tls}, completed),
+        ?assertMatch(["AUTH TLS","USER " ++ _,"PASS " ++ _,"PBSZ 0","PROT P"|_], Commands),
+        Rejected = ftps_attempt(Dir, <<"ftps">>, #{tls => Tls, protect => false}, error),
+        ?assertNot(lists:member("EPSV",Rejected)),
+        _ = ftps_attempt(Dir, <<"ftps">>, #{tls => Tls, clear_data => true}, error),
+        application:set_env(edl_ftp,starttls,true),
+        ?assertMatch(["AUTH TLS"|_], ftps_attempt(Dir, <<"ftp">>, #{}, completed)),
+        ?assert(lists:member("PROT P",ftps_attempt(Dir, <<"ftp">>, #{tls => Tls}, completed)))
+    after
+        restore(edl_engine,https_ca_file,OldCa),
+        restore(edl_ftp,starttls,OldUpgrade),
+        file:delete(CaFile)
+    end.
+
+restore(App,Key,undefined) -> application:unset_env(App,Key);
+restore(App,Key,{ok,V}) -> application:set_env(App,Key,V).
+
+ftps_attempt(Dir, Scheme, Opts, Expected) ->
+    Data = crypto:strong_rand_bytes(65536),
+    Server = edl_ftp_test_server:start(Data, Opts),
+    try
+        Port = integer_to_binary(maps:get(port,Server)),
+        Name = <<"protected-", Port/binary, ".bin">>,
+        Url = <<Scheme/binary,"://localhost:", Port/binary,"/",Name/binary>>,
+        {Pid,_} = start_download(Dir, Url, #{}),
+        try
+            _ = wait_state(Pid,Expected,100),
+            case Expected of
+                completed -> ?assertEqual({ok,Data},file:read_file(filename:join(Dir,Name)));
+                error -> ?assertNot(filelib:is_file(filename:join(Dir,Name)))
+            end,
+            edl_ftp_test_server:commands(Server)
+        after gen_server:stop(Pid) end
+    after edl_ftp_test_server:stop(Server) end.
+
+checksum(Dir) ->
+    Server = edl_ftp_test_server:start(<<"abc">>,#{}),
+    try
+        Url = edl_ftp_test_server:url(Server,"/check.bin"),
+        Spec = #{id => edl_hex:encode(crypto:hash(sha,Url)),url => Url,dir => Dir,
+                 config => #{},opts => #{checksum => <<0:256>>}},
+        {ok,P} = edl_ftp_download:start_link(Spec),
+        try
+            Failed = wait_state(P,error,30),
+            ?assertEqual(checksum_mismatch,maps:get(error,Failed))
+        after gen_server:stop(P) end
+    after edl_ftp_test_server:stop(Server) end.

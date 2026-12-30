@@ -1,0 +1,213 @@
+%% Dedicated outbound socket owner. Keep the node ID, never the join
+%% secret, in the state file. The control pins the original certificate.
+-module(edl_fleet_node).
+-export([start_link/1,identity/2,join/2]).
+
+start_link(Opts) ->
+    {ok,spawn_link(fun() ->
+        Id = identity(maps:get(state_dir,Opts),maps:get(name,Opts)),
+        edl_fleet_records:start(maps:get(state_dir,Opts),node,Id),
+        connect(Opts,Id,1)
+    end)}.
+
+identity(StateDir,Name) ->
+    File = filename:join(StateDir,<<"fleet.json">>),
+    case file:read_file(File) of
+        {ok,B} when byte_size(B) =< 4096 ->
+            #{<<"node_id">> := Id} = json:decode(B),
+            true = edl_fleet_wire:hex(Id,32),
+            Id;
+        {error,enoent} ->
+            Id = binary:encode_hex(crypto:strong_rand_bytes(16),lowercase),
+            ok = filelib:ensure_dir(File),
+            Tmp = <<File/binary,".tmp">>,
+            ok = file:write_file(Tmp,json:encode(#{node_id => Id,name => Name}),[sync]),
+            ok = file:rename(Tmp,File),
+            Id;
+        _ -> error(invalid_identity)
+    end.
+
+connect(#{address := {Host,Port},tls := Tls} = Opts,Id,Backoff) ->
+    Result = case ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer},
+                                        {send_timeout,5000}|Tls],10000) of
+        {ok,S} ->
+            try handshake(S,Opts,Id)
+            catch _:_ -> failed
+            after ssl:close(S) end;
+        _ -> failed
+    end,
+    Next = case Result of connected -> 1; _ -> min(60,Backoff*2) end,
+    timer:sleep(min(60000,Backoff*1000+rand:uniform(250))),
+    connect(Opts,Id,Next).
+
+join(#{address := {Host,Port},tls := TLS} = Opts,Id) ->
+    {ok,S} = ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer}|TLS],10000),
+    try handshake(S,Opts#{join_only => true},Id)
+    after ssl:close(S) end.
+
+handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Opts,Id) ->
+    {ok,V} = application:get_key(edl_fleet,vsn),
+    H = #{<<"node_id">> => Id,<<"proto">> => 1,<<"token">> => Token,
+          <<"name">> => Name,<<"capacity">> => Cap,<<"labels">> => Labels,
+          <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
+          <<"version">> => list_to_binary(V)},
+    {ok,_} = edl_fleet_wire:hello(H),
+    ok = edl_fleet_session:send(S,hello,H),
+    case edl_fleet_session:receive_frame(S,10000) of
+        {ok,admitted,_} when is_map_key(join_only,Opts) -> ok;
+        {ok,admitted,#{<<"heartbeat_timeout">> := T}} ->
+            ok = ssl:setopts(S,[{active,once}]),
+            _ = edl_engine:subscribe(),
+            Managed = maps:get(managed,Opts,false),
+            case Managed of true -> register(edl_fleet_channel,self()); false -> ok end,
+            self() ! {refresh,S},
+            try loop(S,#{timeout => T*1000, last => now_ms(), capacity => Cap,
+                         jobs => #{}, queries => #{}, shared => undefined, managed => Managed,
+                         drained => false, buf => <<>>, recent => [], previous => undefined})
+            after
+                case Managed of
+                    true -> unregister(edl_fleet_channel),edl_fleet_share:disconnect(all);
+                    false -> ok
+                end,
+                _ = edl_engine:unsubscribe(),
+                flush_session()
+            end;
+        _ -> failed
+    end.
+
+now_ms() -> erlang:monotonic_time(millisecond).
+
+flush_session() ->
+    receive
+        {refresh,_} -> flush_session();
+        {edl_event,_} -> flush_session();
+        {'DOWN',_,process,_,_} -> flush_session();
+        {ssl_closed,_} -> flush_session();
+        {ssl_error,_,_} -> flush_session()
+    after 0 -> ok end.
+
+%% The socket remains responsive to pings while a directory lookup or
+%% engine operation is running. Each job exits with its bounded reply.
+loop(S,#{timeout := T,last := Last,jobs := Jobs,buf := Buf} = State) ->
+    Remaining = Last+T-now_ms(),
+    case Remaining > 0 of
+        false -> connected;
+        true ->
+            receive
+                {'$gen_call',From,{query,Type,#{<<"ref">> := R} = Msg}} ->
+                    Queries = maps:get(queries,State),
+                    case map_size(Queries) < 64 of
+                        true ->
+                            ok = edl_fleet_session:send(S,Type,Msg),
+                            Timer = erlang:send_after(4900,self(),{expire,R}),
+                            loop(S,State#{queries := Queries#{R => {From,Type,Timer}}});
+                        false -> gen_server:reply(From,{error,fleet_denied}),loop(S,State)
+                    end;
+                {expire,R} ->
+                    loop(S,answer(R,expired,{error,fleet_denied},State));
+                {ssl,S,Data} ->
+                    Next = frames(S,<<Buf/binary,Data/binary>>,State),
+                    ok = ssl:setopts(S,[{active,once}]),
+                    loop(S,Next);
+                {ssl_closed,S} -> connected;
+                {ssl_error,S,_} -> connected;
+                {refresh,S} ->
+                    Next = sync(S,State),
+                    erlang:send_after(500,self(),{refresh,S}),
+                    loop(S,Next);
+                {refresh,_} -> loop(S,State);
+                {edl_event,#{<<"id">> := _,<<"type">> := _} = E} when not is_map_key(<<"node">>,E) ->
+                    _ = edl_fleet_session:send(S,event,maps:with([<<"id">>,<<"type">>,<<"state">>],E)),
+                    loop(S,State);
+                {edl_event,_} -> loop(S,State);
+                {'DOWN',Ref,process,_,Result} ->
+                    case maps:take(Ref,Jobs) of
+                        {{R,_},Rest} ->
+                            case Result of
+                                {reply,Reply} -> ok = edl_fleet_session:send(S,op_reply,Reply);
+                                _ -> failed(S,R,<<"node_unavailable">>)
+                            end,
+                            loop(S,State#{jobs := Rest});
+                        error -> loop(S,State)
+                    end
+            after Remaining -> connected end
+    end.
+
+answer(R,Type,Result,#{queries := Queries} = State) ->
+    case maps:take(R,Queries) of
+        {{From,T,Timer},Rest} when Type =:= T; Type =:= expired ->
+            erlang:cancel_timer(Timer),
+            gen_server:reply(From,Result),
+            State#{queries := Rest};
+        _ -> State
+    end.
+
+frames(S,B,State) ->
+    case edl_fleet_wire:decode(B) of
+        more -> State#{buf := B};
+        {ok,ping,empty,Rest} ->
+            ok = edl_fleet_session:send(S,pong,empty),
+            frames(S,Rest,State#{last := now_ms()});
+        {ok,A,empty,Rest} when A =:= drain; A =:= undrain ->
+            edl_events:notify(#{<<"type">> => atom_to_binary(A)}),
+            frames(S,Rest,State#{drained := A =:= drain});
+        {ok,relay_open,M,Rest} when map_get(managed,State) ->
+            edl_fleet_share:relay(M),
+            frames(S,Rest,State);
+        {ok,event,#{<<"type">> := <<"delegate_lost">>,<<"node">> := Executor,<<"id">> := Task},Rest} ->
+            case ets:lookup(edl_downloads,Task) of
+                [{_,TaskPid,Proto,_}] when Proto =:= bittorrent; Proto =:= http; Proto =:= ftp; Proto =:= ed2k ->
+                    gen_server:cast(TaskPid,{executor_lost,Executor});
+                _ -> ok
+            end,
+            frames(S,Rest,State);
+        {ok,event,#{<<"type">> := <<"node_revoked">>,<<"node">> := Peer},Rest} ->
+            edl_fleet_share:disconnect(Peer),
+            frames(S,Rest,State);
+        {ok,Type,#{<<"ref">> := R} = M,Rest} when Type =:= peers; Type =:= authorize ->
+            frames(S,Rest,answer(R,Type,M,State));
+        {ok,Type,M,Rest} when Type =:= op; Type =:= task_start ->
+            frames(S,Rest,dispatch(S,Type,M,State));
+        _ -> error(invalid_frame)
+    end.
+
+dispatch(S,Type,#{<<"ref">> := R} = M,#{jobs := Jobs,capacity := Capacity,recent := Times} = State) ->
+    IsStart = Type =:= task_start,
+    Browse = maps:get(<<"action">>,M,undefined) =:= <<"fs_list">>,
+    Now = now_ms(),
+    Recent = [X || X <- Times,X > Now-60000],
+    Busy = IsStart andalso lists:keymember(task_start,2,maps:values(Jobs)),
+    case true of
+        _ when IsStart, map_get(drained,State) -> failed(S,R,<<"node_drained">>), State;
+        _ when Browse,length(Recent) >= 120 -> failed(S,R,<<"rate_limited">>), State;
+        _ when map_size(Jobs) >= 8; Busy -> failed(S,R,<<"node_unavailable">>), State;
+        _ ->
+            Request = case IsStart of true -> maps:remove(<<"action">>,M); false -> M end,
+            {_,Ref} = spawn_monitor(fun() -> exit({reply,edl_fleet_ops:execute(Request,Capacity)}) end),
+            New = case Browse of true -> [Now|Recent]; false -> Recent end,
+            State#{jobs := Jobs#{Ref => {R,Type}},recent := New}
+    end.
+
+failed(S,R,E) ->
+    ok = edl_fleet_session:send(S,op_reply,#{<<"ref">> => R,<<"error">> => E}).
+
+sync(S,#{previous := Previous} = State) ->
+    Rows = edl_fleet_ops:snapshots(),
+    Old = case Previous of undefined -> #{}; _ -> Previous end,
+    case Previous =:= undefined orelse maps:keys(Old) =/= maps:keys(Rows) of
+        true ->
+            List = [edl_fleet_records:row(D) || D <- maps:values(Rows)],
+            ok = edl_fleet_session:send(S,task_list,List);
+        false -> ok
+    end,
+    [ok = edl_fleet_session:send(S,snapshot,D) || {I,D} <- maps:to_list(Rows),
+        maps:get(I,Old,undefined) =/= D],
+    Shared = case maps:get(managed,State) of
+        true -> edl_fleet_directory:inventory();
+        false -> undefined
+    end,
+    case Shared =/= undefined andalso Shared =/= maps:get(shared,State) of
+        true -> ok = edl_fleet_session:send(S,snapshot,Shared);
+        false -> ok
+    end,
+    State#{previous := Rows,shared := Shared}.

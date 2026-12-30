@@ -124,6 +124,13 @@
 -define(OP_ANSWERSOURCES, 16#82).
 -define(OP_REQUESTSOURCES2, 16#83).
 -define(OP_ANSWERSOURCES2, 16#84).
+-define(OP_PUBLICKEY, 16#85).
+-define(OP_SIGNATURE, 16#86).
+-define(OP_SECIDENTSTATE, 16#87).
+-define(OP_MULTIPACKET, 16#92).
+-define(OP_CALLBACK, 16#99).
+-define(OP_BUDDYPING, 16#9F).
+-define(OP_BUDDYPONG, 16#A0).
 -define(OP_AICHREQUEST, 16#9B).
 -define(OP_AICHANSWER, 16#9C).
 -define(OP_AICHFILEHASHANS, 16#9D).
@@ -131,3 +138,16 @@
 -define(OP_COMPRESSEDPART_I64, 16#A1).
 -define(OP_SENDINGPART_I64, 16#A2).
 -define(OP_REQUESTPARTS_I64, 16#A3).
+
+%% aMule include/tags/ClientTags.h, BaseClient.cpp and
+%% include/protocol/ed2k/Constants.h
+-define(CT_EMULE_MISCOPTIONS1, <<16#FA>>).
+-define(CT_EMULE_MISCOPTIONS2, <<16#FE>>).
+-define(SUPPORTS_SX2, (1 bsl 10)).
+-define(SX2_VERSION, 4).
+-define(SX_LIMIT, 50).
+
+%% aMule protocol/kad2/Client2Client/TCP.h and tags/ClientTags.h
+-define(OP_FWCHECKUDPREQ, 16#A7).
+-define(OP_KAD_FWTCPCHECK_ACK, 16#A8).
+-define(CT_EMULE_UDPPORTS, <<16#F9>>).

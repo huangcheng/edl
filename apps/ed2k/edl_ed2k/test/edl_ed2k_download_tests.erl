@@ -142,7 +142,9 @@ end_to_end_two_parts_check() ->
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     StateDir = edl_ed2k_test_server:mk_tmp_dir(),
     {Peer, Port} = start_peer(Fix, #{}),
-    D = start_download(Fix, Dir, StateDir, [{{127, 0, 0, 1}, Port}]),
+    Opts = (base_opts(Fix, Dir, StateDir))#{peers => [{{127, 0, 0, 1}, Port}],
+                                           aich => edl_ed2k_hash:aich_root(maps:get(data, Fix))},
+    {ok, D} = edl_ed2k_download:start_link(Opts),
     try
         St = wait_state(D, seeding, 30000),
         ?assertEqual(2, maps:get(parts, St)),
@@ -235,6 +237,7 @@ always_corrupt_source_dropped_check() ->
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     StateDir = edl_ed2k_test_server:mk_tmp_dir(),
     {Peer, Port} = start_peer(Fix, #{mode => #{corrupt => #{part => 0, times => always}}}),
+    {ok,Ledger} = edl_ed2k_credits:start_link(StateDir),
     D = start_download(Fix, Dir, StateDir, [{{127, 0, 0, 1}, Port}]),
     try
         %% the source is dropped after three bad parts, leaving the download
@@ -244,11 +247,15 @@ always_corrupt_source_dropped_check() ->
         ?assertEqual(0, maps:get(connected, maps:get(sources, St))),
         %% part 1 (not corrupted) was verified and kept; part 0 never is
         ?assertEqual(1, maps:get(parts_have, St)),
+        sys:get_state(Ledger),
+        User = binary:copy(<<16#22>>,16),
+        ?assertEqual([{User,?MULTI_SIZE-?PART,0}],ets:lookup(edl_ed2k_credits,User)),
         Msgs = edl_ed2k_test_peer:messages(Peer),
         ?assertEqual(3, first_block_requests(Msgs)),
         ?assert(is_process_alive(D))
     after
         edl_ed2k_download:stop(D),
+        gen_server:stop(Ledger),
         edl_ed2k_test_peer:stop(Peer),
         edl_ed2k_test_server:rm_rf(Dir),
         edl_ed2k_test_server:rm_rf(StateDir)
@@ -659,10 +666,10 @@ share_wiring_check() ->
     Fix = fixture(small),
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     StateDir = edl_ed2k_test_server:mk_tmp_dir(),
-    {ok, Share} = edl_ed2k_share:start_link(#{name => undefined}),
+    {ok, Share} = edl_ed2k_share:start_link(#{}),
     {Peer, Port} = start_peer(Fix, #{}),
     Opts = maps:merge(base_opts(Fix, Dir, StateDir),
-                      #{peers => [{{127, 0, 0, 1}, Port}], share => Share}),
+                      #{peers => [{{127, 0, 0, 1}, Port}], share => Share, engine => true, up => 10}),
     {ok, D} = edl_ed2k_download:start_link(Opts),
     try
         ?assertEqual(error, edl_ed2k_share:lookup(Share, maps:get(root, Fix))),
@@ -672,7 +679,8 @@ share_wiring_check() ->
         ?assertEqual(maps:get(size, Fix), maps:get(size, Entry)),
         ?assertEqual(filename:join(Dir, <<"small.bin">>), maps:get(path, Entry)),
         %% a single-part file answers with an empty hashset list
-        ?assertEqual([], maps:get(hashset, Entry))
+        ?assertEqual([], maps:get(hashset, Entry)),
+        verify_upload_rate(D, Share, maps:get(root, Fix))
     after
         edl_ed2k_download:stop(D),
         edl_ed2k_test_peer:stop(Peer),
@@ -738,3 +746,366 @@ index_of(Pred, [H | T], N) ->
         true -> N;
         false -> index_of(Pred, T, N + 1)
     end.
+
+aich_mismatch_test() ->
+    Fix = fixture(small),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    {Peer, Port} = start_peer(Fix, #{}),
+    Opts = (base_opts(Fix, Dir, Dir))#{peers => [{{127, 0, 0, 1}, Port}], aich => <<0:160>>},
+    {ok, D} = edl_ed2k_download:start_link(Opts),
+    try
+        #{last_error := {finalize, aich_mismatch}} = wait_state(D, error, 3000),
+        ?assertNot(filelib:is_regular(filename:join(Dir, <<"small.bin">>))),
+        ?assert(filelib:is_regular(filename:join(Dir, <<"small.bin.part">>)))
+    after
+        edl_ed2k_download:stop(D),
+        edl_ed2k_test_peer:stop(Peer),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
+source_exchange_download_test() -> source_download(sx).
+legacy_source_download_test() -> source_download(sx1).
+multi_source_download_test() -> source_download(multi).
+
+dead_peer_test() ->
+    {P,M} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN',M,process,P,_} -> ok end,
+    ?assertEqual({error,peer_closed},edl_ed2k_peer:proceed(P)),
+    ?assertEqual({error,peer_closed},edl_ed2k_peer:retry_upload(P)),
+    ?assertEqual({error,peer_closed},edl_ed2k_peer:request_blocks(P,[{0,1}])).
+
+source_download(Mode) ->
+    Fix = fixture(small),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    {Seed, SeedPort} = start_peer(Fix, #{}),
+    Entry = {16#7F000001, SeedPort, 0, 0, <<7:128>>, 0},
+    {Peer, Port} = start_peer(Fix, #{mode => #{Mode => [Entry, Entry], queue => #{rank => 100, accept_after => 100}}}),
+    try
+        Opts = (base_opts(Fix, Dir, Dir))#{peers => [{{127,0,0,1}, Port}]},
+        {ok, D} = edl_ed2k_download:start_link(Opts),
+        try
+            #{sources := #{total := 2}} = wait_state(D, seeding, 3000),
+            case Mode of
+                multi -> ?assertEqual([4], [V || {multi_sources2,V,_,_} <- edl_ed2k_test_peer:messages(Peer)]);
+                sx -> ?assertEqual([4], [V || {request_sources2, V, _, _} <- edl_ed2k_test_peer:messages(Peer)]);
+                sx1 -> ?assertEqual([maps:get(root,Fix)], [H || {request_sources,H} <- edl_ed2k_test_peer:messages(Peer)])
+            end,
+            ?assertEqual(1, edl_ed2k_test_peer:connections(Seed))
+        after
+            edl_ed2k_download:stop(D)
+        end
+    after
+        edl_ed2k_test_peer:stop(Peer),
+        edl_ed2k_test_peer:stop(Seed),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
+server_queue_recovery_test_() ->
+    {timeout, 120, fun server_queue_recovery/0}.
+
+server_queue_recovery() ->
+    #{data := Data, root := Hash, hashes := Hashes, name := Name, size := Size} = Fix = fixture(multi),
+    Seed = edl_ed2k_test_server:mk_tmp_dir(),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    State = edl_ed2k_test_server:mk_tmp_dir(),
+    Path = filename:join(Seed, Name),
+    ok = file:write_file(Path, Data),
+    {ok, Share} = edl_ed2k_share:start_link(#{name => undefined, upload_slots => 1}),
+    ok = edl_ed2k_share:add_file(Share, #{path => Path, name => Name, hash => Hash,
+                                         size => Size, hashset => Hashes}),
+    Loop = {127,0,0,1},
+    {ok, Listener} = edl_ed2k_listen:start_link(#{name => undefined, ip => Loop, port => 0,
+                                                  share => Share, my_hash => <<55:128>>}),
+    Port = edl_ed2k_listen:port(Listener),
+    {ok, Fake} = edl_ed2k_test_server:start(#{mode => accept, id => 16#04030201}),
+    {ok, Server} = edl_ed2k_server:start_link(#{name => undefined, port => 4662,
+        servers => [{list_to_binary(inet:ntoa(Loop)),edl_ed2k_test_server:port(Fake)}],
+        client_hash => <<44:128>>, tick_ms => 10}),
+    Opts = (base_opts(Fix, Dir, State))#{server => Server, bad_part_limit => 1},
+    try
+        accept = edl_ed2k_share:request_upload(Share, self(), Hash),
+        %% The last part changes after indexing. The earlier part must
+        %% survive both the failed verification and the downloader restart.
+        <<Prefix:(Size-1)/binary, Last>> = Data,
+        ok = file:write_file(Path, <<Prefix/binary,(Last bxor 1)>>),
+        {ok, First} = edl_ed2k_download:start_link(Opts),
+        try
+            ?assert(edl_ed2k_test_server:wait_for(fun() ->
+                lists:any(fun({get_sources,H,_}) -> H =:= Hash; (_) -> false end,
+                          edl_ed2k_test_server:messages(Fake)) end, 5000)),
+            edl_ed2k_test_server:push(Fake, {found_sources, Hash, [{id_of_ip(Loop),Port}]}),
+            ?assert(edl_ed2k_test_server:wait_for(fun() ->
+                maps:get(queued, edl_ed2k_share:status(Share)) =:= 1 end, 5000)),
+            ok = edl_ed2k_share:release(Share, self()),
+            Failed = wait_sources(First, fun(Sources) -> maps:get(dropped,Sources) =:= 1 end, 40000),
+            ?assertMatch(#{state := downloading, parts_have := 1}, Failed),
+            ?assertNot(filelib:is_file(filename:join(Dir,Name)))
+        after
+            edl_ed2k_download:stop(First)
+        end,
+        ok = file:write_file(Path, Data),
+        {ok, Second} = edl_ed2k_download:start_link((maps:remove(server,Opts))#{hashset => list_to_tuple(Hashes)}),
+        try
+            ?assertMatch(#{parts_have := 1}, wait_state(Second, downloading, 30000)),
+            ok = edl_ed2k_download:add_sources(Second,[{Loop,Port}]),
+            ?assertMatch(#{parts_have := 2}, wait_state(Second, seeding, 30000)),
+            ?assertEqual({ok,Data}, file:read_file(filename:join(Dir,Name)))
+        after
+            edl_ed2k_download:stop(Second)
+        end
+    after
+        gen_server:stop(Server),
+        edl_ed2k_test_server:stop(Fake),
+        edl_ed2k_listen:stop(Listener),
+        edl_ed2k_share:stop(Share),
+        [edl_ed2k_test_server:rm_rf(Folder) || Folder <- [Seed,Dir,State]]
+    end.
+
+fragmented_transfer_test_() ->
+    [{timeout,20,fun() -> fragmented(Mode) end} || Mode <- [plain,packed]].
+
+fragmented(Mode) ->
+    Fix = fixture(small),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    StateDir = edl_ed2k_test_server:mk_tmp_dir(),
+    {Peer,Port} = start_peer(Fix,#{mode => #{fragment => Mode}}),
+    D = start_download(Fix,Dir,StateDir,[{{127,0,0,1},Port}]),
+    try
+        #{parts_have := 1} = wait_state(D,seeding,15000),
+        ?assertEqual({ok,maps:get(data,Fix)},file:read_file(filename:join(Dir,<<"small.bin">>)))
+    after
+        edl_ed2k_download:stop(D),
+        edl_ed2k_test_peer:stop(Peer),
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(StateDir)
+    end.
+
+verify_upload_rate(D, Share, Hash) ->
+    {ok, Listener} = edl_ed2k_listen:start_link(#{name => undefined, port => 0,
+        ip => {127,0,0,1}, share => Share, my_hash => <<77:128>>}),
+    Client = edl_ed2k_test_client,
+    {ok, Sock} = Client:connect(edl_ed2k_listen:port(Listener)),
+    try
+        ok = Client:send(Sock, {hello, <<42:128>>, 0, 4662, []}),
+        ok = Client:send(Sock, {start_upload_req, Hash}),
+        {ok, accept_upload_req} = Client:recv_match(Sock, fun(M) -> M =:= accept_upload_req end, 2000),
+        ok = Client:send(Sock, {request_parts, Hash, [{0, 30000}]}),
+        Block = fun({sending_part, _, _, _}) -> true; (_) -> false end,
+        {ok, {sending_part, Hash, 0, First}} = Client:recv_match(Sock, Block, 2000),
+        ?assertEqual(10240, byte_size(First)),
+        ?assertEqual(timeout, Client:recv_match(Sock, Block, 150)),
+        ok = gen_server:call(D, {set_limits, #{up => 0}}),
+        {ok, {sending_part, Hash, 10240, Rest}} = Client:recv_match(Sock, Block, 2000),
+        ?assertEqual(30000, byte_size(First) + byte_size(Rest)),
+        ?assert(edl_ed2k_test_server:wait_for(fun() ->
+            #{uploaded := Total, upload_limit := 0, upload_rate := Rate} = edl_ed2k_download:status(D),
+            Total =:= 30000 andalso Rate > 0 end, 2000))
+    after
+        Client:close(Sock),
+        edl_ed2k_listen:stop(Listener)
+    end.
+
+partial_transfer_test_() -> {timeout,60,fun partial_transfer/0}.
+
+partial_transfer() ->
+    #{root := Hash,data := Contents} = Fix = fixture(multi),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    StateDir = edl_ed2k_test_server:mk_tmp_dir(),
+    {ok,Share} = edl_ed2k_share:start_link(#{name => undefined}),
+    {ok,Listen} = edl_ed2k_listen:start_link(#{name => undefined,port => 0,ip => {127,0,0,1},
+                                               share => Share,my_hash => <<77:128>>}),
+    Kad = #{ip => {127,0,0,1},tcp => edl_ed2k_listen:port(Listen)},
+    {ok,Router} = edl_ed2k_kad_node:start_link(Kad#{client => <<3:128>>,state_dir => Dir}),
+    #{port := RouterPort} = edl_ed2k_kad_node:status(Router),
+    {ok,Publisher} = edl_ed2k_kad_node:start_link(Kad#{name => edl_ed2k_kad_node,
+                           bootstrap => [{{127,0,0,1},RouterPort}],client => <<4:128>>,state_dir => StateDir}),
+    {Peer,Port} = start_peer(Fix,#{mode => #{status_count => 2,status_bits => <<2>>}}),
+    Opts = (base_opts(Fix,Dir,StateDir))#{peers => [{{127,0,0,1},Port}],share => Share,kad => true},
+    {ok,D} = edl_ed2k_download:start_link(Opts),
+    try
+        #{state := downloading} = wait_status(D,fun(#{parts_have := N}) -> N =:= 1 end,10000),
+        ?assert(edl_ed2k_test_server:wait_for(fun() ->
+            maps:get(indexed,edl_ed2k_kad_node:status(Router)) =:= 1
+        end,5000)),
+        ?assertEqual(1,total_requested_blocks(edl_ed2k_test_peer:messages(Peer))),
+        Client = edl_ed2k_test_client,
+        {ok,Sock} = Client:connect(edl_ed2k_listen:port(Listen)),
+        try
+            {ok,_} = Client:hello(Sock,<<33:128>>),
+            ?assertMatch({ok,{emule_info,_,_}},Client:recv(Sock,2000)),
+            ok = Client:send(Sock,{set_req_file_id,Hash}),
+            ?assertEqual({ok,{file_status,Hash,2,<<2>>}},Client:recv(Sock,2000)),
+            ok = Client:send(Sock,{start_upload_req,Hash}),
+            ?assertEqual({ok,accept_upload_req},Client:recv(Sock,2000)),
+            %% The first two ranges touch an unverified part.
+            ok = Client:send(Sock,{request_parts,Hash,[{0,16},{?PART-1,?PART+1},{?PART,?PART+32}]}),
+            ?assertEqual({ok,{sending_part,Hash,?PART,binary:part(Contents,?PART,32)}},
+                         Client:recv(Sock,2000)),
+            ?assertEqual(timeout,Client:recv(Sock,150)),
+            ok = edl_ed2k_download:pause(D),
+            ?assertEqual(closed,Client:recv(Sock,2000)),
+            ?assertEqual(error,edl_ed2k_share:lookup(Share,Hash)),
+            ok = edl_ed2k_download:resume(D),
+            ?assertMatch({ok,#{status := {2,<<2>>}}},edl_ed2k_share:lookup(Share,Hash))
+        after Client:close(Sock) end
+    after
+        edl_ed2k_download:stop(D),
+        edl_ed2k_test_peer:stop(Peer),
+        gen_server:stop(Publisher),
+        gen_server:stop(Router),
+        edl_ed2k_listen:stop(Listen),
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(StateDir)
+    end.
+
+low_id_callback_test_() -> {timeout,35,fun low_id_callback/0}.
+
+low_id_callback() -> low_id_callback(plain).
+
+extended_low_id_callback_test_() ->
+    {timeout,35,fun() ->
+        Old = application:get_env(edl_ed2k,obfuscation),
+        try
+            application:set_env(edl_ed2k,obfuscation,false),
+            low_id_callback(extended)
+        after
+            case Old of
+                undefined -> application:unset_env(edl_ed2k,obfuscation);
+                {ok,V} -> application:set_env(edl_ed2k,obfuscation,V)
+            end
+        end
+    end}.
+
+low_id_callback(Mode) ->
+    #{data := Data,root := Hash} = Fix = fixture(small),
+    T = edl_ed2k_test_server,
+    Dir = T:mk_tmp_dir(),
+    Serve = T:mk_tmp_dir(),
+    File = filename:join(Serve,<<"shared.bin">>),
+    ok = file:write_file(File,Data),
+    {ok,Share} = edl_ed2k_share:start_link(#{name => undefined}),
+    ok = edl_ed2k_share:add_file(Share,#{name => <<"shared.bin">>,path => File,size => byte_size(Data),
+                                        hash => Hash,hashset => []}),
+    {ok,Fake} = T:start(),
+    Port = T:port(Fake),
+    IP = {127,0,0,1},
+    Opts = #{name => undefined,servers => [{IP,Port}],client_hash => <<3:128>>,
+             state_dir => Dir,port => 4662,tick_ms => 10},
+    {ok,High} = edl_ed2k_server:start_link(Opts),
+    {ok,Listen} = edl_ed2k_listen:start_link(#{name => undefined,ip => IP,port => 0,
+                                               server => High,my_hash => <<3:128>>}),
+    LocalPort = edl_ed2k_listen:port(Listen),
+    {ok,D} = edl_ed2k_download:start_link((base_opts(Fix,Dir,Dir))#{my_port => LocalPort,server => High}),
+    try
+        ?assert(T:wait_for(fun() -> lists:member({get_sources,Hash,byte_size(Data)},T:messages(Fake)) end,4000)),
+        ok = T:push(Fake,{found_sources,Hash,[{17,4662}]}),
+        ?assert(T:wait_for(fun() -> lists:member({callback_request,17},T:messages(Fake)) end,3000)),
+        ?assertEqual(none,gen_server:call(High,{claim,17,4662,{<<127,0,0,1>>,0}})),
+        {ok,Low} = edl_ed2k_server:start_link(Opts#{client_hash => <<4:128>>,share => Share}),
+        try
+            ?assert(T:wait_for(fun() -> maps:get(state,edl_ed2k_server:status(Low)) =:= connected end,3000)),
+            ok = gen_server:call(Fake,{push_latest,{id_change,17}}),
+            Message = case Mode of
+                plain -> {callback_requested,<<127,0,0,1>>,LocalPort};
+                extended ->
+                    {ok,Probe} = gen_tcp:listen(0,[binary,{ip,IP},{active,false}]),
+                    try
+                        {ok,P} = inet:port(Probe),
+                        Required = {callback_requested,<<127,0,0,1>>,P,7,<<3:128>>},
+                        ok = gen_server:call(Fake,{push_latest,Required}),
+                        ?assertEqual({error,timeout},gen_tcp:accept(Probe,300))
+                    after gen_tcp:close(Probe) end,
+                    application:set_env(edl_ed2k,obfuscation,true),
+                    {callback_requested,<<127,0,0,1>>,LocalPort,7,<<3:128>>}
+            end,
+            ok = gen_server:call(Fake,{push_latest,Message}),
+            #{parts_have := 1} = wait_state(D,seeding,9000),
+            ?assertEqual({ok,Data},file:read_file(filename:join(Dir,maps:get(name,Fix)))),
+            ?assertEqual(none,gen_server:call(High,{claim,17,4662,{<<127,0,0,1>>,Port}}))
+        after gen_server:stop(Low) end
+    after
+        edl_ed2k_download:stop(D),
+        edl_ed2k_listen:stop(Listen),
+        gen_server:stop(High),
+        edl_ed2k_share:stop(Share),
+        T:stop(Fake),
+        T:rm_rf(Dir),
+        T:rm_rf(Serve)
+    end.
+
+split_metadata_test() ->
+    T = edl_ed2k_test_server,
+    Dir = T:mk_tmp_dir(),
+    Out = T:mk_tmp_dir(),
+    Path = filename:join(Dir,<<"001.part.met">>),
+    First = filename:join(Dir,<<"001.1.part">>),
+    Last = filename:join(Dir,<<"001.002.part">>),
+    Target = filename:join(Out,<<"abc.part">>),
+    Size = 9728001,
+    Meta = <<16#e1,1,42:32/little,1:128,2:32/little,
+             2,1,0,1,3,0,"abc",3,1,0,2,Size:32/little>>,
+    try
+        ok = file:write_file(Path,Meta),
+        ?assertEqual({error,missing_parts},edl_ed2k_met:import(Path,Out)),
+        ok = file:write_file(First,<<"abc">>),
+        ok = file:write_file(Last,<<"zz">>),
+        ?assertEqual({error,invalid_part_met},edl_ed2k_met:import(Path,Out)),
+        ?assertEqual(false,filelib:is_file(Target)),
+        ok = file:write_file(Last,<<"z">>),
+        ?assertMatch({ok,_},edl_ed2k_met:import(Path,Out)),
+        {ok,F} = file:open(Target,[binary,read,raw]),
+        try
+            ?assertEqual({ok,<<"abc",0>>},file:pread(F,0,4)),
+            ?assertEqual({ok,<<0,"z">>},file:pread(F,Size-2,3))
+        after file:close(F) end
+    after T:rm_rf(Dir),T:rm_rf(Out) end.
+
+native_metadata_test() ->
+    Fix = fixture(small),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    Out = edl_ed2k_test_server:mk_tmp_dir(),
+    Path = filename:join(Dir,<<"001.part.met">>),
+    Data = maps:get(data,Fix),
+    Root = maps:get(root,Fix),
+    Link = edl_ed2k_link:encode(Fix#{type=>file,hash=>Root}),
+    try
+        Source = filename:join(Dir,<<"small.bin.part">>),
+        ok = file:write_file(Source,Data),
+        ok = edl_ed2k_met:export(Link,Dir,Path),
+        ?assertEqual({error,destination_exists},edl_ed2k_met:export(Link,Dir,Path)),
+        {ok,Link} = edl_ed2k_met:import(Path,Out),
+        ?assertEqual({error,destination_exists},edl_ed2k_met:import(Path,Out)),
+        {ok,File} = edl_ed2k_link:download(Link),
+        {ok,D} = edl_ed2k_download:start_link(File#{dir=>Out,state_dir=>Out}),
+        try
+            wait_state(D,seeding,3000),
+            ?assertEqual({ok,Data},file:read_file(filename:join(Out,<<"small.bin">>)))
+        after edl_ed2k_download:stop(D) end,
+        ok = file:write_file(Source,<<"partial">>),
+        Incomplete = filename:join(Dir,<<"002.part.met">>),
+        ok = edl_ed2k_met:export(Link,Dir,Incomplete),
+        {ok,B} = file:read_file(Incomplete),
+        ?assertMatch({ok,#{gaps:=[{0,?SMALL_SIZE}]}},edl_ed2k_part_met:decode(B))
+    after
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(Out)
+    end.
+
+fetched_file_test() ->
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    Path = filename:join(Dir,<<"test.bin.part">>),
+    Final = filename:join(Dir,<<"test.bin">>),
+    Bytes = <<"abc">>,
+    File = #{name => <<"test.bin">>,size=>3,hash=>edl_md4:hash(Bytes),
+             aich=>edl_ed2k_hash:aich_root(Bytes)},
+    try
+        ok = file:write_file(Path,Bytes),
+        [?assertMatch({error,invalid_content},edl_ed2k_store:finalize_fetch(Path,Bad))
+         || Bad <- [File#{size:=2},File#{hash:= <<0:128>>},File#{aich:= <<0:160>>}]],
+        ?assertNot(filelib:is_file(Final)),
+        ok = edl_ed2k_store:finalize_fetch(Path,File),
+        ?assertEqual({ok,Bytes},file:read_file(Final)),
+        ok = file:write_file(Path,Bytes),
+        ?assertEqual({error,already_exists},edl_ed2k_store:finalize_fetch(Path,File))
+    after edl_ed2k_test_server:rm_rf(Dir) end.

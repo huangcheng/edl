@@ -100,7 +100,17 @@ encode_pex(#{added := Added} = Pex) when byte_size(Added) rem 6 =:= 0 ->
     Dict = #{<<"added">> => Added,
              <<"dropped">> => maps:get(dropped, Pex, <<>>),
              <<"added.f">> => Flags},
-    edl_bt_bencode:encode_bin(Dict).
+    Added6 = maps:get(added6, Pex, <<>>),
+    Dropped6 = maps:get(dropped6, Pex, <<>>),
+    Flags6 = maps:get(flags6, Pex, binary:copy(<<0>>, byte_size(Added6) div 18)),
+    true = (byte_size(Added6) rem 18 =:= 0 andalso byte_size(Dropped6) rem 18 =:= 0
+            andalso byte_size(Flags6) =:= byte_size(Added6) div 18),
+    Both = case {Added6,Dropped6} of
+               {<<>>,<<>>} -> Dict;
+               _ -> Dict#{<<"added6">> => Added6, <<"added6.f">> => Flags6,
+                           <<"dropped6">> => Dropped6}
+           end,
+    edl_bt_bencode:encode_bin(Both).
 
 -spec decode_pex(binary()) -> {ok, map()} | error().
 decode_pex(Bin) ->
@@ -108,12 +118,20 @@ decode_pex(Bin) ->
         {ok, Dict, <<>>} ->
             Fields = [{added, fun compact_field/1, <<>>},
                       {dropped, fun compact_field/1, <<>>},
-                      {flags, fun bin_field/1, <<>>, <<"added.f">>}],
+                      {added6, fun compact6_field/1, <<>>},
+                      {dropped6, fun compact6_field/1, <<>>},
+                      {flags6, fun optional_flags/1, undefined, <<"added6.f">>},
+                      {flags, fun optional_flags/1, undefined, <<"added.f">>}],
             case fields(Dict, Fields, #{}) of
-                {ok, #{added := Added, flags := Flags} = Pex} ->
-                    case byte_size(Flags) =:= byte_size(Added) div 6 of
-                        true -> {ok, Pex};
-                        false -> {error, {bad_ext, <<"added.f">>, Flags}}
+                {ok, #{added := Added, flags := Flags, added6 := Added6, flags6 := Flags6} = Pex} ->
+                    N = byte_size(Added) div 6,
+                    N6 = byte_size(Added6) div 18,
+                    case {Flags, Flags6} of
+                        {F,_} when is_binary(F), byte_size(F) =/= N ->
+                            {error, {bad_ext, <<"added.f">>, Flags}};
+                        {_,F} when is_binary(F), byte_size(F) =/= N6 ->
+                            {error, {bad_ext, <<"added6.f">>, Flags6}};
+                        _ -> {ok, Pex#{flags := flags(Flags,N), flags6 := flags(Flags6,N6)}}
                     end;
                 Err ->
                     Err
@@ -181,3 +199,12 @@ bin_field(Other) -> {error, {bad_ext, binary, Other}}.
 %% compact peer lists are 6 (IPv4) or 18 (IPv6) bytes per entry
 compact_field(V) when is_binary(V), byte_size(V) rem 6 =:= 0 -> {ok, V};
 compact_field(Other) -> {error, {bad_ext, compact_peers, Other}}.
+
+optional_flags(undefined) -> {ok,undefined};
+optional_flags(Bin) -> bin_field(Bin).
+
+flags(undefined,N) -> binary:copy(<<0>>,N);
+flags(F,_) -> F.
+
+compact6_field(V) when is_binary(V), byte_size(V) rem 18 =:= 0 -> {ok,V};
+compact6_field(Other) -> {error,{bad_ext,compact_peers6,Other}}.

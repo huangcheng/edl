@@ -140,7 +140,7 @@ recv(Sock, Tid) ->
 -define(NET_TEST(Name), {timeout, 20, [{??Name, [fun Name/0]}]}).
 
 node_test_() ->
-    [?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_token),
+    [?NET_TEST(t_ipv6), ?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_token),
      ?NET_TEST(t_spoofed_source), ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence),
      ?NET_TEST(t_port_publish), ?NET_TEST(t_learn_ip),
      ?NET_TEST(t_busy), ?NET_TEST(t_status)].
@@ -522,5 +522,27 @@ t_status() ->
         ok
     after
         gen_server:stop(A),
+        cleanup()
+    end.
+
+t_ipv6() ->
+    IP = {0,0,0,0,0,0,0,1},
+    V6 = #{family => inet6, ip => IP},
+    A = start(undefined, [], V6),
+    Bootstrap = [{IP,maps:get(port,status(A))}],
+    B = start(undefined, Bootstrap, V6),
+    C = start(undefined, Bootstrap, V6),
+    try
+        ok = wait(fun() -> maps:get(nodes,status(A)) =:= 2 andalso
+                           maps:get(nodes,status(B)) > 0 andalso
+                           maps:get(nodes,status(C)) > 0 end, 3000),
+        ?assertEqual({error,bad_address}, edl_bt_dht_node:add_node(B,{127,0,0,1},6881)),
+        ok = edl_bt_dht_node:announce(B, ?IH, 6881, undefined),
+        ok = wait(fun() -> maps:get(?IH,maps:get(announced,status(A)),0) =:= 1 end, 3000),
+        ok = edl_bt_dht_node:announce(C, ?IH, undefined, self()),
+        receive {dht_peers, ?IH, Found} -> ?assertEqual([{IP,6881}], Found)
+        after 3000 -> ?assert(false) end
+    after
+        [stop(P) || P <- [C,B,A]],
         cleanup()
     end.

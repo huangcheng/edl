@@ -1,0 +1,99 @@
+-module(edl_fleet_wire_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+vector_test() ->
+    Ping = <<4:16,0:16,0:32>>,
+    ?assertEqual({ok,Ping},edl_fleet_wire:encode(ping,empty)),
+    ?assertEqual({ok,ping,empty,Ping},edl_fleet_wire:decode(<<Ping/binary,Ping/binary>>)),
+    ?assertEqual({ok,<<12:16,0:16,2:32,"[]">>},edl_fleet_wire:encode(task_list,[])),
+    ?assertEqual(more,edl_fleet_wire:decode(<<12:16,0:16,2:32,"[">>)),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:decode(<<12:16,0:16,2:32,"xx">>)),
+    ?assertEqual({error,bad_header},edl_fleet_wire:decode(<<1:16,0:16,65537:32>>)),
+    ?assertEqual({error,bad_header},edl_fleet_wire:decode(<<4:16,1:16,0:32>>)),
+    ?assertEqual({error,unknown_frame},edl_fleet_wire:decode(<<99:16,0:48>>)),
+    ?assertEqual({error,invalid_hello},edl_fleet_wire:hello(#{})),
+    ?assertNot(edl_fleet_wire:labels(#{<<"invalid">> => <<0>>})).
+
+placement_test() ->
+    P = <<"http">>,
+    A = #{id => <<"a">>,name => <<"first">>,tasks => 2,capacity => 4,connected => true,
+          drained => false,protocols => [P],labels => #{<<"role">> => <<"mirror">>}},
+    B = A#{id := <<"b">>,name := <<"second">>,capacity := 8},
+    ?assertEqual({ok,B},edl_fleet_wire:select(#{},P,[A,B])),
+    ?assertEqual({ok,A},edl_fleet_wire:select(#{},P,[B#{tasks := 4},A])),
+    ?assertEqual({ok,A},edl_fleet_wire:select(<<"first">>,P,[A,B])),
+    ?assertEqual({error,node_drained},edl_fleet_wire:select(<<"a">>,P,[A#{drained := true}])),
+    ?assertEqual({error,no_node_match},edl_fleet_wire:select(#{<<"role">> => <<"other">>},P,[A,B])),
+    ?assertEqual({error,node_not_found},edl_fleet_wire:select(<<"absent">>,P,[A,B])).
+
+rpc_test() ->
+    Ref = binary:copy(<<"a">>,32),
+    Request = #{<<"ref">> => Ref,<<"action">> => <<"fs_list">>,<<"args">> => #{}},
+    {ok,<<8:16,0:16,N:32,Payload:N/binary>> = Frame} = edl_fleet_wire:encode(op,Request),
+    ?assertEqual(Request,json:decode(Payload)),
+    ?assertEqual({ok,op,Request,<<>>},edl_fleet_wire:decode(Frame)),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,Request#{<<"action">> := <<"invalid">>})),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op_reply,#{<<"ref">> => Ref,
+                       <<"result">> => #{},<<"error">> => <<"invalid">>})),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(snapshot,#{<<"id">> => Ref})).
+
+reconcile_vector_test() ->
+    Id = binary:copy(<<"c">>,40),
+    Snapshot = #{<<"id">> => Id,<<"protocol">> => <<"http">>,<<"dir">> => <<"downloads">>,
+                 <<"state">> => <<"downloading">>,<<"downloaded">> => 23},
+    Hash = <<"ec21dead0efc83ce244aeee5dd9612d41720f4cbc73761fd6f326dd4aefec3da">>,
+    ?assertEqual(Hash,edl_fleet_wire:spec_digest(Snapshot)),
+    ?assertEqual(Hash,edl_fleet_wire:spec_digest(Snapshot#{<<"downloaded">> := 999})),
+    ?assertNotEqual(Hash,edl_fleet_wire:spec_digest(Snapshot#{<<"dir">> := <<"other">>})),
+    Row = #{<<"id">> => Id,<<"spec_digest">> => Hash,<<"state">> => <<"downloading">>,<<"bytes">> => 23},
+    {ok,Packet} = edl_fleet_wire:encode(task_list,[Row]),
+    ?assertEqual({ok,task_list,[Row],<<>>},edl_fleet_wire:decode(Packet)),
+    [begin
+         ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(task_list,Rows))
+     end || Rows <- [[Row,Row],[Row#{<<"bytes">> := -1}],[Row#{<<"state">> := <<"unknown">>}],
+                     [Row#{<<"spec_digest">> := <<"short">>}]]],
+    ?assert(edl_fleet_wire:summary(Snapshot)),
+    ?assertNot(edl_fleet_wire:summary(Snapshot#{<<"node">> => Id})),
+    ?assertNot(edl_fleet_wire:summary(Snapshot#{<<"downloaded">> := <<"bad">>})).
+
+directory_vectors_test() ->
+    Ref = binary:copy(<<"a">>,32),
+    Pin = binary:copy(<<"b">>,64),
+    K = <<"sha256:",Pin/binary>>,
+    Row = #{<<"alias">> => K,<<"key">> => K,<<"complete">> => true},
+    Snapshot = #{<<"shared">> => [Row],<<"data_port">> => 1},
+    Request = #{<<"ref">> => Ref,<<"alias">> => K},
+    Node = #{<<"node_id">> => Ref,<<"address">> => <<"::1">>,<<"port">> => 2,<<"pin">> => Pin},
+    Result = #{<<"ref">> => Ref,<<"key">> => K,<<"nodes">> => [Node]},
+    Auth = Request#{<<"peer">> => Ref,<<"pin">> => Pin,<<"key">> => K,<<"purpose">> => <<"share">>},
+    lists:foreach(fun({Type,Code,M}) ->
+        {ok,<<Code:16,0:16,N:32,Body:N/binary>> = Frame} = edl_fleet_wire:encode(Type,M),
+        ?assertEqual(M,json:decode(Body)),
+        ?assertEqual({ok,Type,M,<<>>},edl_fleet_wire:decode(Frame))
+    end,[{snapshot,10,Snapshot},{peers,15,Request},{peers,15,Result},{authorize,16,Auth},
+         {authorize,16,#{<<"ref">> => Ref,<<"result">> => <<"denied">>}}]),
+    [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(T,M)) || {T,M} <-
+        [{snapshot,Snapshot#{<<"shared">> := [Row,Row]}},
+         {snapshot,Snapshot#{<<"data_port">> := 0}},
+         {peers,Result#{<<"nodes">> := [Node#{<<"address">> := <<"invalid">>}]}},
+         {authorize,Auth#{<<"pin">> := Ref}},{authorize,Auth#{<<"purpose">> := <<"unknown">>}}]].
+
+relay_wire_test() ->
+    A = binary:copy(<<"a">>,32),
+    B = binary:copy(<<"b">>,32),
+    Key = <<"bt:",(binary:copy(<<"c">>,40))/binary>>,
+    Open = #{<<"node">> => A,<<"peer">> => B,<<"key">> => Key,<<"ref">> => A},
+    {ok,<<24:16,0:16,_/binary>> = Start} = edl_fleet_wire:encode(relay_open,Open),
+    ?assertEqual({ok,relay_open,Open,<<>>},edl_fleet_wire:decode(Start)),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(relay_open,Open#{<<"peer">> := A})),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(relay_open,Open#{<<"key">> := A})),
+    Root = <<"ed2k:",B/binary>>,
+    Swarm = Open#{<<"key">> := Root},
+    {ok,<<24:16,0:16,_/binary>> = Request} = edl_fleet_wire:encode(relay_open,Swarm),
+    ?assertEqual({ok,relay_open,Swarm,<<>>},edl_fleet_wire:decode(Request)),
+    ?assertNot(edl_fleet_wire:artifact(<<Root/binary,"0">>)),
+    Ready = #{<<"ref">> => A,<<"node">> => B},
+    {ok,<<25:16,0:16,_/binary>> = Frame} = edl_fleet_wire:encode(relay_ready,Ready),
+    ?assertEqual({ok,relay_ready,Ready,<<>>},edl_fleet_wire:decode(Frame)),
+    Hello = #{<<"proto">> => 1,<<"node_id">> => A,<<"key">> => Key},
+    ?assertMatch({ok,<<18:16,0:16,_/binary>>},edl_fleet_data_wire:encode(data_hello,Hello)).

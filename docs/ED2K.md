@@ -2,7 +2,7 @@
 
 # edl ed2k — design and delivery plan
 
-Milestone: **M8 — ed2k** (⬜ planned). This is the working design behind
+Milestone: **M8 — ed2k** (🚧 in progress). This is the working design behind
 the M8 contract in [ROADMAP.md](ROADMAP.md): the roadmap stays the
 acceptance contract, this document carries the architecture, the rules
 that are ours to decide, and the delivery order.
@@ -103,17 +103,48 @@ on load as untrusted input.
   inbound connections; sources with a low ID are reached by asking a
   server both sides share for a callback. With `edl_ed2k.listen_port`
   `0` callbacks are impossible and only outbound connections are used.
+  A high-ID client binds a pending callback to its server login, low ID,
+  source port, file and owner. Up to 32 requests remain valid for 30
+  seconds. A low-ID client can return up to 16 concurrent upload calls.
+  Both greetings include the server endpoint per
+  [aMule BaseClient.cpp](https://github.com/amule-project/amule/blob/master/src/BaseClient.cpp#L959).
+  For legacy peers the decoder also accepts a missing tail. Such a hello
+  cannot claim a pending callback. The request ID follows
+  [the same-server branch](https://github.com/amule-project/amule/blob/master/src/BaseClient.cpp#L1432)
+  and the return address follows
+  [ServerSocket.cpp](https://github.com/amule-project/amule/blob/master/src/ServerSocket.cpp#L482).
+  The [extended callback](https://github.com/amule-project/amule/blob/master/src/ServerSocket.cpp#L508-L545)
+  includes the remote user hash and [connection options](https://github.com/amule-project/amule/blob/master/src/BaseClient.cpp#L2965-L2971).
+  Truncated extensions are rejected. Required obfuscation fails closed
+  if disabled. Loopback tests verify an encrypted callback and refusal.
+
+The [standalone SX2 handler](https://github.com/amule-project/amule/blob/master/src/ClientTCPSocket.cpp#L1387-L1413)
+in aMule checks a length that excludes the version and options. When the
+peer advertises multipackets, edl uses the [multipacket branch](https://github.com/amule-project/amule/blob/master/src/ClientTCPSocket.cpp#L1098-L1138)
+for SX2. Other peers retain standalone requests. The isolated
+`packaging/test-amule.py` test transfers a compressed file and checks
+signed credits with disposable identities. See the Linux CI job for
+the read-only container invocation.
 
 ### 2.5 Upload and sharing
 
-- Only files in the shared index are served: completed downloads in the
-  download directory plus `edl_ed2k.shared_dir` when set. The index is
+- Only entries in the shared index are served. The listener includes
+  active downloads with verified MD4 parts, completed downloads and
+  `edl_ed2k.shared_dir` when set. The directory index is
   built by a worker that hashes shared files at start (root hash →
   path); nothing is ever served by client-supplied path.
 - Requests follow the protocol's queue: when all `edl_ed2k.upload_slots`
   (default 10) are taken, the requester receives its rank; slots are
   handed out FIFO. Blocks are served bounds-checked against the indexed
   size through the upload rate limiter.
+- For partial downloads the index holds a monitored owner and a store
+  process. The owner checks the entire range against verified parts before
+  granting upload credit. Pausing withdraws the entry. AICH transfers wait
+  until final verification. The part count follows
+  [KnownFile.cpp](https://github.com/amule-project/amule/blob/master/src/KnownFile.cpp#L440)
+  and part availability is least significant bit first. Direct Kad
+  [source publication](https://github.com/amule-project/amule/blob/master/src/SharedFileList.cpp#L1103)
+  begins after admission to the share index and alternates with lookups.
 
 ### 2.6 Untrusted input and budgets
 
@@ -133,8 +164,12 @@ on load as untrusted input.
 
 ### 3.1 Trust anchor
 
-The ed2k link's root hash is the only external anchor. Everything a peer
-claims is checked against it before it influences the download.
+A link provides an MD4 root and optionally an AICH root. Each verified
+part contributes to the AICH tree using the split rules in aMule
+[`SHAHashSet.cpp`](https://github.com/amule-project/amule/blob/master/src/SHAHashSet.cpp).
+Each part starts a fresh set of 180 KiB leaves. A link gives only the
+root, so a mismatch is detectable after all parts have been checked.
+The file keeps its partial name and the download enters the error state.
 
 ### 3.2 Hashset acceptance
 
@@ -144,24 +179,24 @@ single-part file: the one part hash equals the root). An accepted
 hashset is remembered; a peer presenting a different hashset is dropped.
 Checking of an existing `.part` file uses the first accepted hashset.
 
-### 3.3 Plain transport
+### 3.3 Transport
 
-The eDonkey client protocol has no transport security and M8 implements
-neither protocol obfuscation nor the credit system (M10 / out of scope),
-so ed2k traffic is plaintext and observable like a public BitTorrent
-swarm. Fleet exchange of ed2k artifacts is a later milestone and uses
-the fleet's authenticated channel, never this one.
+Public eDonkey traffic is observable. [M10.7](M10.md) adds optional
+peer and server stream obfuscation. Neither authenticates the sender.
+Credit totals affect queue priority only. A delegated ed2k transfer uses
+the authenticated fleet data channel and the owner verifies the file
+against its original link.
 
 ## 4. API and configuration
 
 - `POST /api/downloads {"url": "ed2k://|file|..."}` → id = root hash.
 - Status: `protocol: "ed2k"`, `state`, `parts`, `parts_have`,
-  `sources: {total, connected}`, `downloaded`, `uploaded`, `left`,
-  `rate_down`, `rate_up`; pause/resume/remove and the common rate
-  limits as for other protocols.
+  `sources: {total, connected, dropped}`, `downloaded` and `left`.
+  Pause, resume, remove and download limits are wired through the engine.
+  Upload accounting and rate reporting still need work.
 - Config keys: `edl_ed2k.servers`, `edl_ed2k.listen_port`,
   `edl_ed2k.upload_slots`, `edl_ed2k.max_inflight_blocks`,
-  `edl_ed2k.kad_enabled`, `edl_ed2k.kad_bootstrap`,
+  `edl_ed2k.kad_enabled`, `edl_ed2k.kad_keywords`, `edl_ed2k.kad_bootstrap`,
   `edl_ed2k.shared_dir`. Each gets a `sys.config` default, a README
   config-table row and an `EDL_*` override.
 
@@ -195,15 +230,42 @@ parallel with M8.3/M8.4; M8.6 last.
       serving, callback acceptance. Gate: a second in-test client
       downloads from edl; a request beyond the indexed size is refused;
       the queue hands out slots FIFO; the index is rebuilt at start.
-- [ ] **M8.5 Source exchange and Kad.** Source-exchange messages between
+- [x] **M8.5 Source exchange and Kad.** Source-exchange messages between
       connected peers with caps; `edl_ed2k_kad_node` with bootstrap,
       lookup, publish and find-sources. Gate: a three-node loopback Kad
       cluster publishes and finds a source; exchange caps hold; Kad
       being down never fails a download.
-- [ ] **M8.6 Integration.** Engine dispatch for ed2k links, API, SSE
+- [x] **M8.6 Integration.** Engine dispatch for ed2k links, API, SSE
       events, config table, README, release app list. Gate: add via link
       over `httpc`, status/pause/resume/remove, SSE transitions; every
       app's suite standalone; compile, eunit, xref green.
+
+### Current integration coverage
+
+The API and SSE path is active. The runtime defaults to outbound direct
+sources. A configured TCP port also enables the upload index and configured
+server connection. Kad is a separate opt-in using the same port over UDP.
+An additional opt-in publishes up to 16 distinct filename words per
+completed download. The node indexes at most 4,096 keyword/file pairs
+for 24 hours. It validates names and the target word before indexing.
+`edl_ed2k_kad_node:find_keyword/2` returns results asynchronously as
+`{ed2k_kad_files, Word, Files}`. It requests the first page for a single
+word. The three-argument form accepts the encoded restrictive search
+tree. Both the index and the receiving node evaluate it. The decoder
+accepts up to 1,024 bytes, 63 terms and 24 levels. It implements
+[Boolean and numeric operators](https://github.com/amule-project/amule/blob/master/src/kademlia/net/KademliaUDPListener.cpp#L780-L950)
+and [filename matching](https://github.com/amule-project/amule/blob/master/src/kademlia/kademlia/Entry.cpp#L214-L269).
+Only indexed fields can match. Additional publisher tags are discarded.
+See aMule [word splitting](https://github.com/amule-project/amule/blob/master/src/kademlia/kademlia/SearchManager.cpp#L241),
+[hash conversion](https://github.com/amule-project/amule/blob/master/src/kademlia/kademlia/Kademlia.cpp#L500)
+and [UDP searches and publication](https://github.com/amule-project/amule/blob/master/src/kademlia/net/KademliaUDPListener.cpp#L873).
+
+Loopback tests cover direct Kad2 sources, keyword indexing, SX1 and SX2. Plain fragments
+advance the file offset. Packed fragments repeat the block start and
+total packed length. The receiver caps accumulated bytes and fragments,
+then verifies the exact inflated length before passing data to storage.
+The uploader meters successful payload bytes per download and applies
+one budget across its active sockets. For interoperability gaps see [M8](ROADMAP.md#m8--ed2k-).
 
 ## 6. Test matrix
 

@@ -6,7 +6,7 @@
 %% oversized size, a malformed hash, a path-hostile name or a missing
 %% terminator yields {error, bad_file_link}.
 -module(edl_ed2k_link).
--export([parse/1, encode/1]).
+-export([parse/1, encode/1, download/1]).
 
 -define(MAX_SIZE, 16#FFFFFFFFFFFFFFFF).
 
@@ -71,3 +71,53 @@ opt_aich([]) -> undefined.
 
 opt_sources(Opts) ->
     [P || <<"sources,", P/binary>> <- Opts].
+
+%% aMule ED2KLink.cpp (file fields). Keep parse/1's textual AICH and
+%% sources for callers displaying links. Only validated binary values may
+%% reach a download. The wire status and hashset counts are uint16.
+-spec download(binary()) -> {ok, map()} | {error, bad_file_link}.
+download(Link) when is_binary(Link), byte_size(Link) =< 4194304 ->
+    try
+        {ok, #{type := file, size := Size, hash := Hash, name := Name} = File} = parse(Link),
+        %% aMule include/protocol/ed2k/Constants.h, MAX_FILE_SIZE
+        true = Size > 0 andalso Size =< 16#4000000000,
+        true = edl_path:valid_component(<<Name/binary, ".part">>),
+        Fields = binary:split(Link, <<"|">>, [global]),
+        [_, _, _, _, _ | Options] = Fields,
+        Aich = case [A || <<"h=", A/binary>> <- Options] of
+                   [] -> undefined;
+                   [A] when byte_size(A) =:= 32 ->
+                       << <<(base32(C)):5>> || <<C>> <= A >>
+               end,
+        Parts = case [P || <<"p=", P/binary>> <- Options] of
+                    [] -> undefined;
+                    [P] ->
+                        Hashes = [part_hash(H) || H <- binary:split(P, <<":">>, [global])],
+                        {ok, Expected} = edl_ed2k_hash:validate_hashset(Hash, Size, Hashes),
+                        list_to_tuple(Expected)
+                end,
+        Sources = lists:append([binary:split(S, <<",">>, [global]) ||
+                                   S <- maps:get(sources, File)]),
+        true = length(Sources) =< 500,
+        {ok, #{hash => Hash, size => Size, name => Name, aich => Aich,
+               hashset => Parts, peers => [source(S) || S <- Sources]}}
+    catch
+        error:_ -> {error, bad_file_link}
+    end;
+download(_) -> {error, bad_file_link}.
+
+part_hash(<<Hex:32/binary>>) ->
+    {ok, Hash} = edl_hex:decode(Hex),
+    Hash.
+
+base32(C) when C >= $A, C =< $Z -> C - $A;
+base32(C) when C >= $a, C =< $z -> C - $a;
+base32(C) when C >= $2, C =< $7 -> C - $2 + 26.
+
+%% Direct IPv4 sources. Do not silently discard obfuscation requirements.
+source(Source) ->
+    [Host, PortBin] = binary:split(Source, <<":">>, [global]),
+    {ok, Ip} = inet:parse_ipv4strict_address(binary_to_list(Host)),
+    {ok, Port} = size_or_error(PortBin),
+    true = Port > 0 andalso Port =< 65535,
+    {Ip, Port}.

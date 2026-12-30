@@ -1,10 +1,52 @@
 # edl fleet — design and delivery plan
 
-Milestone: **M11 — Distributed fleet: control plane + nodes** (⬜ planned).
+Milestone: **M11 — Distributed fleet: control plane + nodes** (🚧 in progress).
 This is the working design behind the M11 contract in
 [ROADMAP.md](ROADMAP.md): the roadmap stays the acceptance contract, this
 document carries the protocol shapes, state machines, API changes and
 delivery order.
+
+## Implementation evidence
+
+The release provides mTLS control sessions, a persistent registry,
+single-use enrollment, heartbeats, reconnect, drain, labels, revocation,
+control REST and MCP management, and local and remote root-confined folder browsing.
+The control pins the SHA-256 digest of each full client certificate.
+This is stricter than identifying an admitted certificate by serial
+alone. The initial join token is delivered through a restricted file and
+is removed at control startup. The CLI does not print secrets or paths.
+See the [operations guide](operations.md#fleet-enrollment).
+
+Static mode uses a separate TLS 1.3 listener with mutual leaf pins. The
+release test exercises a private loopback origin, two separate processes,
+a single origin GET, independent checksum verification and an opt-out.
+A partial copy can advertise checkpointed, hashed chunks once it has
+a peer-supplied manifest key. A checksum requirement postpones sharing
+until the whole file passes. Until the key exists an origin-only copy
+cannot advertise partial data. A missing or disabled peer list never
+permits unauthenticated access.
+
+A packaged control and a separate member transfer a file on loopback.
+The test verifies the bytes on the member and the offline snapshot after
+loss. REST covers label selection and actions. MCP accepts a member ID.
+Members publish compact snapshots and task lists. The control tracks up
+to 256 snapshots per member, 8 pending calls per session and 128 globally.
+The 64 KiB control payload limit includes base64 and JSON overhead.
+The packaged test restarts the control with a live member, then with
+an offline member, then restarts the member without the task. The control
+restores compact placement records and flags missing tasks. The three-process test also exercises direct and relayed BitTorrent
+transfer, private torrent exclusion, a rule-selected HTTPS proxy,
+remote-only execution, verified fetch-back, live revocation and executor
+loss. Tests also resume a pre-existing HTTPS checkpoint through a tunnel,
+reject a disallowed port, pause and resume a verified FTP fetch, and
+propagate executor task failure while the member stays online.
+Two members exchanged an ed2k file directly and through the relay with
+public discovery off. They also completed a separate ed2k fetch-back.
+The enrollment-only release check passed locally. It creates a fresh
+fleet, drains the member and checks its identity and drain setting after
+restart. The Windows job runs the same check. Its result is pending.
+The replay check restarts both roles with one active magnet and one
+completed task. Only the active magnet should be started again.
 
 ## 1. Goals
 
@@ -101,12 +143,51 @@ invalid_hello | fleet_full`.
 - On re-`hello` the node sends its persisted task list
   (`{id, spec_digest, state, bytes}`) and the control reconciles:
   - both know the task → resume snapshots;
-  - control knows it, node lost it → `error node_task_lost` (re-add);
+  - control knows it, node lost it → `error node_task_lost` unless eligible for recovery below,
   - node knows it, control does not → adopt after spec validation and
     emit `task_adopted`.
 - The control persists `fleet-nodes.json` and `fleet-tasks.json`; the
-  node persists `fleet-tasks.json` (specs + delegation records). Both are
+  node persists a compact inventory in `fleet-tasks.json`. Both are
   untrusted input on read: validate shape, drop unknown fields.
+
+**Current checkpoint format.** Every 500 ms a disk worker compares the
+current compact records and atomically replaces `fleet-tasks.json` on
+change. The control validates ownership and field bounds on load. The
+member's live engine determines its task list. The identity digest is
+lowercase SHA-256 over the JSON array `[protocol,id,dir]` with `null` for a
+missing destination. The ID already binds the content hash or canonical URL.
+Changes to rates and progress preserve the digest. Unknown tasks are
+adopted only after the snapshot matches the announced digest. A mismatch
+or missing task remains an error until explicit re-add or matching recovery.
+
+Remove an adopted task through the control API. A deletion made only on
+the member can appear as `node_task_lost` when the controller receives
+the next inventory. The FTPS release check waits for adoption, deletes
+through control and verifies that the task disappears.
+
+The compact record omits URLs, paths and metainfo. Placement metadata
+includes the executor and rule identity. Tunnel grants expire on control
+restart.
+
+**Optional recovery of active direct assignments.** The control accepts
+a private 32-byte random key through `EDL_FLEET_REPLAY_KEY_FILE`.
+The default is off. A successful direct start may add one authenticated,
+encrypted request to the control's checkpoint. The member inventory and
+public snapshots never include it. Each entry uses OTP AES-256-GCM with
+a new 12-byte nonce and a 16-byte tag. Associated data binds the format,
+controller, member, task, destination digest and egress policy. Restore
+pins the resolved destination and requires a valid 64 KiB start frame.
+At most 256 entries are retained across the fleet.
+
+Only the first inventory after authenticated reconnect can trigger
+recovery. A missing task receives one attempt, serially per member,
+subject to normal admission and timeouts. Live deletions, mismatched
+digests, drained nodes, delegated or adopted tasks, pauses, terminal
+states and control-side file selection or rate changes suppress replay.
+Changed rules, an unusable key or rejection leave `node_task_lost`.
+The checkpoint is asynchronous. Stop or remove through control and let
+it checkpoint before taking a node offline. Protect the ledger against
+rollback, since restoring an older copy can restore older intent.
 
 ### 4.4 Drain
 
@@ -147,7 +228,7 @@ prior fleet transfer as exposed.
 | `fetch_back` | transfer mode only; default `true` |
 | `seed_to_fleet` | HTTP/FTP only; overrides `edl_fleet.seed_to_fleet` for this task — `false` keeps a private artifact out of fleet sharing (§7) |
 | `checksum` | HTTP/FTP only; expected `sha256:<hex>` of the file; verified on completion and the anchor for any fleet-sourced chunk (§7) |
-| `mirrors` | HTTP/FTP only; extra source URLs for the same representation; a mirror is used only while it presents the same size and validator as `url` (§7) |
+| `mirrors` | HTTP/HTTPS only; extra source URLs for the same representation; a mirror is used only while it presents the same size and validator as `url` (§7) |
 
 Rules:
 
@@ -248,8 +329,12 @@ protocol-derived id; the fleet key is `{owner, id}`.
   BitTorrent wire protocol with a fleet peer-ID prefix (`-EDFL01-`);
   existing peer/torrent code performs handshake, requests, piece
   verification and choking. No new piece logic.
-- **ed2k over the data channel.** Same shape with the ed2k client
-  protocol once M8 lands; until then the availability map omits ed2k.
+- **ed2k over the data channel.** A managed member advertises a completed
+  file as `ed2k:<32 lower-case hex digits>` when fleet seeding is enabled.
+  HELLO, requests, hashsets, upload slots and verified blocks use the
+  existing eDonkey peer process over TLS. The serving socket is scoped to
+  the authorized root. Public source exchange and callbacks are disabled
+  on that socket. Public listening can stay disabled.
 - **Generic artifacts.** HTTP/FTP results are shared and fetched with
   `edl_fleet_wire`: a framed chunk protocol with a manifest (`size`,
   `chunk_size` 1 MiB, SHA-256 per chunk) plus the node's chunk have-map.
@@ -332,9 +417,10 @@ connections can be tunnelled safely.
 executor downloads with its own egress and reports snapshots like any
 node. `fetch_back` (default `true`) delivers the artifact to the owner:
 
-- **BT/ed2k:** the owner runs its normal download and pulls pieces from
-  the executor over the fleet data channel (§7, direct or relayed);
-  piece/part hashes verify every block.
+- **BT:** the owner pulls pieces from the executor over the fleet data
+  channel and verifies their hashes.
+- **ed2k:** the owner fetches chunks into a staging file and verifies
+  the full link hash and optional AICH before renaming.
 - **HTTP/FTP:** the executor serves `edl_fleet_wire` chunks with a
   manifest; the owner verifies each chunk (SHA-256) and the final size,
   writes through its storage worker, and records `delegated_from` in its
@@ -404,6 +490,7 @@ OpenAPI is updated; eunit asserts every route/method served by
 | `edl_fleet.seed_to_fleet` | `true` | `EDL_FLEET_SEED_TO_FLEET` | serve fleet peers |
 | `edl_fleet.peers` | `[]` | `EDL_FLEET_PEERS` | static-peer mode: `host:port@sha256:<fingerprint>,…`; empty = control-discovered peers only |
 | `edl_fleet.fetch_back` | `true` | `EDL_FLEET_FETCH_BACK` | default for transfer delegation |
+| `edl_fleet.replay_key_file` | unset | `EDL_FLEET_REPLAY_KEY_FILE` | controller-only 32-byte key file for opt-in direct task recovery |
 | `edl_fleet.egress_rules` | `[]` | `EDL_FLEET_EGRESS_RULES_FILE` | ordered delegation rules |
 
 All keys get sys.config defaults, README config-table rows and `EDL_*`
@@ -463,13 +550,15 @@ fire-and-forget workers are monitored.
 
 ## 13. Delivery plan
 
-- [ ] **M11.1 Mesh, registry and tooling.** Roles, mTLS control protocol,
+- [x] **M11.1 Mesh, registry and tooling.** Roles, mTLS control protocol,
       tokens, hello/heartbeat, reconnect, drain, `/api/fleet/*`,
       persistence, `edl fleet init|issue|join`. Gate: a 3-node loopback
       fleet joins/loses/rejoins with stable identity; bad/expired/used
-      tokens rejected; plaintext refused; a Windows node completes the
-      same join flow; tooling produces a working fleet from scratch.
-- [ ] **M11.2 Placement and federation.** Owner/executor resolution,
+      tokens rejected, plaintext refused, tooling produces a working
+      fleet from scratch.
+- [ ] **M11.1 Windows enrollment (deferred).** Verify the same join flow
+      with a Windows node.
+- [x] **M11.2 Placement and federation.** Owner/executor resolution,
       capacity tie-break, task records, snapshot merge, forwarded ops,
       folder picker (`/api/fs` and `/api/fleet/nodes/:id/fs` with
       root-confined `fs_list` forwarding), SSE events, error codes,
@@ -477,7 +566,7 @@ fire-and-forget workers are monitored.
       node B runs there; a user can browse node B's directories within its
       roots; control list/status/actions work; node loss isolated;
       plaintext API refused.
-- [ ] **M11.3a HTTP chunk scheduler + mirrors (no fleet).** The 1 MiB
+- [x] **M11.3a HTTP chunk scheduler + mirrors (no fleet).** The 1 MiB
       chunk work queue with persisted have-map in `edl_http_download`;
       `mirrors` on `POST /api/downloads` with size + validator equality;
       chunk-granularity resume; task `checksum` verified on completion.
@@ -485,7 +574,7 @@ fire-and-forget workers are monitored.
       throughput; a kill resumes with only missing chunks refetched; a
       mirror whose validator differs is dropped; resume state in the old
       segment format restarts cleanly.
-- [ ] **M11.3b Static-peer data plane.** mTLS data listener with pinned
+- [x] **M11.3b Static-peer data plane.** mTLS data listener with pinned
       fingerprints, `edl_fleet_wire` serve/fetch with manifest and
       have-maps (partial copies serve), fleet-first source policy,
       seed_to_fleet per task, private-torrent exclusion, `fleet_*`
@@ -493,29 +582,30 @@ fire-and-forget workers are monitored.
       download from node A with the origin unreachable; a partially
       downloaded A serves its chunks; a tampered chunk is rejected and
       the peer dropped; an unlisted fingerprint is refused.
-- [ ] **M11.3c Control-discovered exchange.** Availability map with
+- [x] **M11.3c Control-discovered exchange.** Availability map with
       have-maps, `authorize` frames and membership caching, BT-over-fleet
       peers (`-EDFL01-`), relay fallback, revocation on the data channel.
       Needs M11.1. Gate: node B completes a BT download from node A with
       no public peers; pieces verified; the same via relay with direct
       connectivity blocked; a revoked certificate is refused; private
       torrent never served.
-- [ ] **M11.4 Delegated egress.** Egress rules, explicit delegation,
+- [x] **M11.4 Delegated egress.** Egress rules, explicit delegation,
       proxy mode for HTTP/HTTPS, transfer/fetch-back for BT/ed2k,
       resumable chunks, failure semantics. Gate: a rule-matched HTTPS task
       streams through the executor tunnel with local storage/resume; a BT
       task delegates and fetches back verified; interruption resumes;
       executor loss → `delegate_lost`.
-- [ ] **M11.5 Hardening and docs.** Bounds/rate-limit review, security
-      pass, README fleet/config sections, operations guide, full
-      acceptance run, `rebar3 eunit` + `rebar3 xref` green.
+- [x] **M11.5 Hardening and docs (local acceptance).** Bounds/rate-limit review, security
+      pass, README fleet/config sections, operations guide, packaged
+      restart and recovery tests, `rebar3 eunit` and `rebar3 xref` green.
+      The Windows enrollment check is tracked separately above.
 
 Dependencies: M11.1–M11.2 need only M4/M6 (both done) and can proceed in
 parallel with M7–M9; the fleet must not starve protocol completeness.
 M11.3a needs only M6 and M11.3b only M11.3a plus the fleet TLS material,
 so the data plane may land before or alongside M11.1–M11.2; M11.3c and
 M11.4 need M11.1. M11.3c's BT path is independent of M7–M9; its ed2k path
-waits for M8.
+uses the M8 peer and upload queue.
 
 ### 13.1 M11.1 work breakdown
 
@@ -557,9 +647,14 @@ M11.2–M11.4.
 | `drain` / `undrain` | 13 / 14 | control → node | empty |
 | `error` | 17 | both | `{code, message}` |
 
-Reserved for later stages: `task_start` 6, `task_stop` 7, `op` 8,
-`op_reply` 9, `snapshot` 10, `event` 11, `peers` 15, `authorize` 16,
-`data_hello` 18, `tunnel_open`/`tunnel_ready` 19–20, `chunk` 21,
+Placement uses `task_start` 6 and `op` 8 with a 32-hex request reference
+and arguments. `op` includes the action. `op_reply` 9 echoes the reference
+with either a result or an error. Members send `snapshot` 10 and `event`
+11. The authenticated session determines the owner. A task list currently
+contains ID, identity digest, state and byte count.
+
+Assigned exchange frames include `peers` 15, `authorize` 16,
+`data_hello` 18, `chunk` 21,
 `manifest` 22, `data_error` 23, `relay_open`/`relay_ready` 24–25,
 `chunk_request` 26 and `manifest_request` 27 (M11.3b).
 
@@ -696,12 +791,21 @@ the join flow; compile, eunit and xref are green.
 
 ### 13.2 M11.3a work breakdown
 
+**Local evidence.** Tests cover a throttled mirror, a different ETag,
+a shifted range, a missing ETag, worker death, checksum mismatch and
+legacy and v2 checkpoints. The scheduler issues bounded, monitored
+per-range jobs and serializes checkpoint commits before publishing
+progress. Ranged tasks currently cap the have-map at 2,097,152 chunks.
+Weak ETags cannot authorize If-Range under [RFC 9110 §13.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5).
+
 **Scope.** `edl_http` only, plus the API boundary: the 1 MiB chunk work
 queue replacing fixed per-connection ranges, `mirrors` and `checksum` on
 `POST /api/downloads`, state-file v2 with a persisted have-map, and the
 docs. No fleet code: TLS, the data listener, manifests, have-map
-advertising and fleet peers arrive in M11.3b. FTP keeps its coordinator;
-its `checksum` arrives with the M11.3b manifest code path, and mirrors
+advertising and fleet peers arrive in M11.3b. FTP keeps its coordinator.
+A supplied SHA-256 digest and positive SIZE select its fleet manifest.
+The worker appends available chunks in sequence, falls back to REST at
+the first gap and checks the entire file before advertising it. Mirrors
 are HTTP/HTTPS only.
 
 **Fixed decisions**
@@ -874,6 +978,17 @@ slice (deferred).
   nothing. `remove` deletes `<state_dir>/<id>.manifest` with the state
   file.
 
+**Encoding used by the static implementation.** The data socket uses
+the control envelope with independent per-type size limits. JSON field
+names follow the table below. An RLE run is a zero-based
+`[first,count]` pair. Runs are strictly ordered, non-adjacent and bounded
+by file size. The hello key is the SHA-256 of the compact JSON array
+`[url_hash,size,validator]`, prefixed with `sha256:`. The URL hash is
+lowercase SHA-256 hex. The manifest key is the content digest. Chunk
+payloads contain a big-endian unsigned 32-bit index, 32 raw digest bytes
+and the remaining bytes as data. Each worker currently uses one session
+per request. The server supports sequential requests on a session.
+
 **Frame subset** (types reserved in §13.1)
 
 | Type | Value | Direction | Payload | Cap |
@@ -986,12 +1101,36 @@ app.
 
 ### 13.4 M11.3c work breakdown
 
+**Implementation notes.** The managed listener is opt-in. A dedicated
+snapshot carries the data port and up to 256 shared entries, including
+up to 128 active torrents. Only the HTTP alias digest crosses the
+control channel. Torrent keys use `bt:` and the active 40-hex wire hash.
+The control uses its observed member address. A conflict suppresses
+alias resolution. An advertised digest still requires trust in the
+publisher. An independent task checksum is the stronger anchor.
+
+The server verifies membership and the presented pin before sending a
+manifest or accepting a BT handshake. HTTP checks each chunk again.
+No affirmative reply is cached across connections. Fetch-back
+authorization requires an active placement matching the owner, executor and task. A tunnel grant also binds the target host and port. A live control session
+is mandatory. Revocation closes the socket and notifies the socket
+owner. The relay uses two additional mTLS sockets on the control port
+to reuse existing enrollment and firewall configuration. Frame 24
+requests an advertised key. Frame 25 pairs the other authenticated
+endpoint by reference and confirms both identities. A broker holds
+at most 64 pairs, four per member. Each socket owner forwards one
+active-once read at a time in 16 KiB writes under the control upload
+budget. The relay shares the control listener's connection budget.
+The relay can observe plaintext and never writes payloads to disk.
+
+
 **Scope.** Control-discovered exchange on top of M11.1 (hello,
 membership, `snapshot`, `peers`, `authorize`) and the M11.3b data
 plane: the availability map with aliases, control-vouched artifact
 keys, `authorize` with bounded caching and fail-closed fetch-back,
 BT-over-fleet, relay fallback for the data channel, live revocation.
-ed2k-over-fleet waits for M8 and is not in scope.
+General ed2k exchange uses the same authenticated directory and relay.
+A delegated result uses an owner-only alias (§13.6).
 
 **Fixed decisions**
 
@@ -1219,11 +1358,23 @@ plaintext control; compile, eunit and xref are green per app.
 
 ### 13.6 M11.4 work breakdown
 
+The implemented proxy uses an isolated OTP HTTP client profile and a
+temporary authenticated loopback forwarder. The control keeps at most
+64 live grants per owner. Restart clears them. The executor accepts
+only configured destination ports. Redirects, mirrors and URL userinfo
+are disabled for proxy tasks. Managed fetch-back runs between two members.
+It accepts HTTP or FTP files from one byte through 2 TiB and public
+torrent metainfo. The directory supplies the executor digest for file
+verification. An independent user checksum is stronger than trusting the
+executor. A magnet lacks a confirmed privacy flag. Use remote-only
+placement for magnets. For ed2k links the owner stages a resumable
+copy and verifies its size, MD4 root and optional AICH digest in a
+worker before renaming it.
+
 **Scope.** Delegated egress (§8): `egress_rules` matching, `delegate_mode`
 defaults and validation, the proxy tunnel for HTTP/HTTPS, transfer mode
-with fetch-back for HTTP/FTP and BT, resumable fetch-back, delegate-loss
-semantics, delegation audit. ed2k fetch-back waits for M8; FTP stays
-transfer mode.
+with fetch-back for HTTP/FTP, BT and ed2k, resumable fetch-back,
+delegate-loss semantics and delegation audit. FTP uses transfer mode.
 
 **Fixed decisions**
 

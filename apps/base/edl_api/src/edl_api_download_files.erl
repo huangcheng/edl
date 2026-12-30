@@ -1,5 +1,6 @@
 %% GET/PATCH /api/downloads/:id/files -- BitTorrent file selection.
 -module(edl_api_download_files).
+-export([changes/2, file_json/1]).
 -export([init/2]).
 -export([allowed_methods/2, resource_exists/2, content_types_provided/2,
          content_types_accepted/2, to_json/2, from_json/2]).
@@ -12,8 +13,8 @@ allowed_methods(Req, State) ->
 
 resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
-    case edl_engine:status(Id) of
-        #{} -> {true, Req, State#{id => Id}};
+    case edl_api_tasks:resolve(Req,Id) of
+        {ok,Owner,_} -> {true, Req, State#{owner => Owner,id => Id}};
         {error, not_found} -> {false, Req, State};
         {error, Reason} -> edl_api_json:reply_error(Req, State, Reason)
     end.
@@ -25,7 +26,7 @@ content_types_accepted(Req, State) ->
     {[{{<<"application">>, <<"json">>, '*'}, from_json}], Req, State}.
 
 to_json(Req, #{id := Id} = State) ->
-    case edl_engine:get_files(Id) of
+    case edl_api_tasks:run(maps:get(owner,State),Id,files) of
         {ok, Files} ->
             {json:encode(#{<<"files">> => [file_json(F) || F <- Files]}), Req, State};
         {error, unsupported} ->
@@ -42,7 +43,7 @@ from_json(Req0, #{id := Id} = State) ->
                 {ok, #{<<"files">> := List}} when is_list(List) ->
                     case changes(List, []) of
                         {ok, Changes} ->
-                            case edl_engine:set_files(Id, Changes) of
+                            case edl_api_tasks:run(maps:get(owner,State),Id,{set_files,Changes}) of
                                 {ok, Files} ->
                                     edl_api_json:reply(Req, State, 200,
                                                        #{<<"files">> => [file_json(F) || F <- Files]});
@@ -64,6 +65,7 @@ from_json(Req0, #{id := Id} = State) ->
             edl_api_json:reply(Req0, State, 408, edl_api_json:error(<<"request body did not arrive in time">>))
     end.
 
+file_json(#{<<"index">> := _} = F) -> F;
 file_json({Index, Path, Len, Priority}) ->
     #{<<"index">> => Index,
       <<"path">> => path_bin(Path),

@@ -12,8 +12,8 @@
 -module(edl_ed2k_store).
 -behaviour(gen_server).
 
--export([start_link/1, write/3, verify_part/3, verify_part_async/4, hash_existing/2,
-         finalize/1, close/1, paths/1]).
+-export([start_link/1, read/3, write/3, verify_part/3, verify_part_async/4, hash_existing/2,
+         finalize/1, finalize_fetch/2, close/1, paths/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -record(state, {
@@ -21,6 +21,8 @@
     part_path :: binary(),
     final_path :: binary(),
     size :: non_neg_integer(),
+    aich = undefined,
+    roots = #{},
     finalized = false :: boolean()
 }).
 
@@ -28,6 +30,11 @@
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
 start_link(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
+
+%% Upload peers read through the existing storage descriptor so that
+%% a rename or path replacement cannot redirect a partial upload.
+read(Store, Offset, Len) ->
+    gen_server:call(Store, {read, Offset, Len}, 5000).
 
 %% Write Data at Offset (bytes are bounds-checked against the file size).
 -spec write(pid(), non_neg_integer(), binary()) -> ok | {error, term()}.
@@ -85,7 +92,8 @@ init(Opts) ->
                 true ->
                     PartPath = filename:join(Dir, PartName),
                     FinalPath = filename:join(Dir, Name),
-                    {ok, #state{part_path = PartPath, final_path = FinalPath, size = Size}};
+                    {ok, #state{part_path = PartPath, final_path = FinalPath, size = Size,
+                                aich = maps:get(aich, Opts, undefined)}};
                 false ->
                     {stop, invalid_name}
             end;
@@ -93,6 +101,10 @@ init(Opts) ->
             {stop, invalid_name}
     end.
 
+handle_call({read, Offset, Len}, _, #state{fd = Fd, size = Size} = S)
+  when Fd =/= undefined, is_integer(Offset), Offset >= 0, is_integer(Len),
+       Len > 0, Len =< 3*184320, Offset+Len =< Size ->
+    {reply, file:pread(Fd, Offset, Len), S};
 handle_call({write, Offset, Data}, _From, S) when is_integer(Offset), Offset >= 0, is_binary(Data) ->
     case Offset + byte_size(Data) =< S#state.size of
         false ->
@@ -114,24 +126,16 @@ handle_call({verify_part, Index, Expected}, _From, S)
             case ensure_open(S) of
                 {ok, Fd} ->
                     S1 = S#state{fd = Fd},
-                    {reply, verify(Fd, Offset, Len, Expected), S1};
+                    {Result, S2} = verify(Fd, Index, Offset, Len, Expected, S1),
+                    {reply, Result, S2};
                 {error, _} = E ->
                     {reply, E, S}
             end
     end;
 handle_call(finalize, _From, S) ->
-    %% every part was verified: trim any stale bytes past the file size
-    %% before the file takes its final name
-    S1 = case S#state.fd of
-             undefined -> S;
-             Fd -> truncate_fd(Fd, S#state.size), close_fd(Fd), S#state{fd = undefined}
-         end,
-    S2 = S1#state{finalized = true},
-    case filelib:is_regular(S#state.final_path) of
-        true ->
-            {reply, {error, already_exists}, S2};
-        false ->
-            {reply, file:rename(S#state.part_path, S#state.final_path), S2}
+    case valid_root(S) of
+        true -> finalize_file(S);
+        false -> {reply, {error, aich_mismatch}, S}
     end;
 handle_call(paths, _From, S) ->
     {reply, {S#state.part_path, S#state.final_path}, S};
@@ -147,8 +151,9 @@ handle_cast({verify_part_async, Index, Expected, Notify}, S) ->
             case ensure_open(S) of
                 {ok, Fd} ->
                     S1 = S#state{fd = Fd},
-                    Notify ! {edl_ed2k_verified, self(), Index, verify(Fd, Offset, Len, Expected)},
-                    {noreply, S1};
+                    {Result, S2} = verify(Fd, Index, Offset, Len, Expected, S1),
+                    Notify ! {edl_ed2k_verified, self(), Index, Result},
+                    {noreply, S2};
                 {error, _} = E ->
                     Notify ! {edl_ed2k_verified, self(), Index, E},
                     {noreply, S}
@@ -157,9 +162,9 @@ handle_cast({verify_part_async, Index, Expected, Notify}, S) ->
 handle_cast({hash_existing, Notify}, S) ->
     case ensure_open(S) of
         {ok, Fd} ->
-            Hashes = hash_existing_loop(Fd, S#state.size, 0, []),
+            {Hashes, S1} = hash_existing_loop(Fd, S, 0, []),
             Notify ! {edl_ed2k_hashed, self(), Hashes},
-            {noreply, S#state{fd = Fd}};
+            {noreply, S1#state{fd = Fd}};
         {error, _} ->
             Notify ! {edl_ed2k_hashed, self(), []},
             {noreply, S}
@@ -217,34 +222,34 @@ part_bounds(Index, Size) ->
             error
     end.
 
-verify(Fd, Offset, Len, Expected) ->
+%% Calculate both digests from the same read, including during resume.
+record_root(#state{aich = undefined} = S, _, _) -> S;
+record_root(S, Index, Data) ->
+    Count = edl_ed2k_hash:part_count(S#state.size),
+    Root = edl_ed2k_hash:aich_part(Data, Index, Count),
+    S#state{roots = (S#state.roots)#{Index => Root}}.
+
+verify(Fd, Index, Offset, Len, Expected, S) ->
     case read_exact(Fd, Offset, Len) of
         {ok, Data} ->
             case edl_md4:hash(Data) =:= Expected of
-                true -> {ok, match};
-                false -> {ok, mismatch}
+                true -> {{ok, match}, record_root(S, Index, Data)};
+                false -> {{ok, mismatch}, S}
             end;
-        short ->
-            {ok, mismatch};
-        {error, _} = E ->
-            E
+        short -> {{ok, mismatch}, S};
+        {error, _} = E -> {E, S}
     end.
 
-hash_existing_loop(Fd, Size, Index, Acc) ->
-    case part_bounds(Index, Size) of
+hash_existing_loop(Fd, S, Index, Acc) ->
+    case part_bounds(Index, S#state.size) of
         error ->
-            lists:reverse(Acc);
+            {lists:reverse(Acc), S};
         {ok, Offset, Len} ->
             case read_exact(Fd, Offset, Len) of
                 {ok, Data} ->
-                    hash_existing_loop(Fd, Size, Index + 1,
+                    hash_existing_loop(Fd, record_root(S, Index, Data), Index + 1,
                                        [{Index, edl_md4:hash(Data)} | Acc]);
-                %% a short part means the file ends here: later parts are
-                %% missing too
-                short ->
-                    lists:reverse(Acc);
-                {error, _} ->
-                    lists:reverse(Acc)
+                _ -> {lists:reverse(Acc), S}
             end
     end.
 
@@ -265,4 +270,41 @@ read_exact(Fd, Offset, Len, Acc) ->
             short;
         {error, Reason} ->
             {error, Reason}
+    end.
+
+valid_root(#state{aich = undefined}) -> true;
+valid_root(#state{size = Size, aich = Expected, roots = Roots}) ->
+    Count = edl_ed2k_hash:part_count(Size),
+    map_size(Roots) =:= Count andalso
+        edl_ed2k_hash:aich_assemble([maps:get(I, Roots) || I <- lists:seq(0, Count - 1)]) =:= Expected.
+
+%% A fleet manifest authenticates bytes relative to the executor. The
+%% owner must independently check the original link before renaming.
+%% Called in the monitored fetch verifier, never the session process.
+finalize_fetch(Path,#{size := Size,hash := Hash,name := Name,aich := Aich}) ->
+    try
+        Size = filelib:file_size(Path),
+        S = #state{size=Size,aich=Aich,part_path=Path,
+                   final_path=filename:join(filename:dirname(Path),Name)},
+        {ok,Fd} = file:open(Path,[read,binary,raw]),
+        {Chunks,Checked} = try hash_existing_loop(Fd,S,0,[]) after file:close(Fd) end,
+        #{root := Hash} = edl_ed2k_hash:assemble(Size,[H || {_,H} <- Chunks]),
+        true = valid_root(Checked),
+        {reply,Result,_} = finalize_file(Checked),
+        Result
+    catch _:_ -> {error,invalid_content} end.
+
+finalize_file(S) ->
+    %% every part was verified: trim any stale bytes past the file size
+    %% before the file takes its final name
+    S1 = case S#state.fd of
+             undefined -> S;
+             Fd -> truncate_fd(Fd, S#state.size), close_fd(Fd), S#state{fd = undefined}
+         end,
+    S2 = S1#state{finalized = true},
+    case filelib:is_regular(S#state.final_path) of
+        true ->
+            {reply, {error, already_exists}, S2};
+        false ->
+            {reply, file:rename(S#state.part_path, S#state.final_path), S2}
     end.

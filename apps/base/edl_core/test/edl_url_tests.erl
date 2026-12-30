@@ -21,6 +21,7 @@ canonical_drops_default_port_and_fragment_test() ->
     ?assertEqual({ok, Base}, edl_url:canonical(<<"http://h/f?q=1#frag">>)),
     {ok, S} = edl_url:canonical(<<"https://h/f">>),
     ?assertEqual({ok, S}, edl_url:canonical(<<"https://h:443/f">>)),
+    ?assertEqual({ok, <<"ftps://h/f">>}, edl_url:canonical(<<"FTPS://H:21/f">>)),
     {ok, F} = edl_url:canonical(<<"ftp://h/f">>),
     ?assertEqual({ok, F}, edl_url:canonical(<<"ftp://h:21/f">>)).
 

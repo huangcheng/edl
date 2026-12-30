@@ -46,6 +46,15 @@
 -record(state, {
     id :: binary(),
     info_hash :: binary(),
+    topics = #{},
+    utp_candidates = #{},
+    web_seeds = [],
+    web_jobs = #{},
+    web_retry = #{},
+    web_timer = undefined,
+    web_cursor = 0,
+    fallback_from = undefined,
+    proof_jobs = #{},
     metainfo :: map(),
     dir :: binary(),
     peer_id :: binary(),
@@ -68,7 +77,7 @@
     pex = false :: boolean(),
     pex_last = undefined :: integer() | undefined,
     storage :: map(),
-    hashes :: #{non_neg_integer() => binary()},
+    hashes :: #{non_neg_integer() => binary() | tuple()},
     piece_count :: non_neg_integer(),
     %% resume hash-check worker (create_layout + verify); its DOWN is
     %% handled so a crash never leaves `checking` set
@@ -103,6 +112,10 @@
     %% Pid => #{addr, ref, choking, interested, bitfield,
     %%           am_choking, am_interested, down, up, last_down, last_up, bad}
     peers = #{} :: #{pid() => map()},
+    selected = all,
+    down_timer,
+    up_timer,
+    upload_queue = [],
     priorities = #{} :: #{non_neg_integer() => skip | low | normal | high},
     limits = #{down => 0, up => 0} :: #{down => non_neg_integer(), up => non_neg_integer()},
     down_limiter :: term(),
@@ -110,10 +123,15 @@
     tried = #{} :: #{term() => integer()},
     status = checking :: metadata | checking | downloading | seeding | paused | error,
     seed_peers = [] :: [{term(), inet:port_number()}],
+    fleet = undefined,
+    fleet_job = undefined,
+    fleet_role = undefined,
+    fleet_next = undefined,
     sweep_timer :: reference() | undefined,
     choke_timer :: reference() | undefined,
     optimistic_pid :: pid() | undefined,
     last_optimistic = 0 :: integer(),
+    uploads = #{},  %% read reference => {reader, peer, index, begin, length}
     serve_inflight = 0 :: non_neg_integer(),
     %% block readers: pid => {monitor, requests in flight}; the next one to
     %% ask is the head of reader_next
@@ -147,6 +165,7 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         announce_enabled = Announce,
         announce_key = rand:uniform(16#7FFFFFFF),
         seed_peers = SeedPeers,
+        fleet_role = maps:get(fleet_role,Spec,undefined),
         metainfo = MI,
         dht = Announce andalso whereis(edl_bt_dht_node) =/= undefined
     },
@@ -158,9 +177,11 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         undefined ->
             %% magnet-only download (BEP-9): peers supply the metadata
             #{info_hash := InfoHash, trackers := Trackers} = maps:with([info_hash, trackers], Spec),
-            Metadata = load_metadata(StateDir, Id, InfoHash, Trackers),
+            Topics = maps:get(topics, Spec, #{}),
+            Metadata = load_metadata(StateDir, Id, InfoHash, Trackers, Topics),
             S = Base#state{
                 info_hash = InfoHash,
+                topics = Topics,
                 hashes = #{},
                 piece_count = 0,
                 left = 16#7FFFFFFF,
@@ -199,8 +220,15 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
     Hashes = maps:from_list(
         lists:zip(lists:seq(0, PieceCount - 1), maps:get(hashes, MI))),
     State0 = Base#state{
-        info_hash = maps:get(info_hash, MI),
+        info_hash = case Base#state.fallback_from of
+            undefined -> maps:get(info_hash, MI);
+            _ -> Base#state.info_hash
+        end,
         metainfo = MI,
+        web_seeds = case application:get_env(edl_bt, web_seeds, true) of
+            true -> maps:get(web_seeds, Base#state.topics, maps:get(web_seeds, MI, []));
+            _ -> []
+        end,
         announce_urls = edl_bt_metainfo:announce_urls(MI),
         hashes = Hashes,
         piece_count = PieceCount,
@@ -225,8 +253,8 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
                 reader_next = maps:keys(Readers),
                 status = checking,
                 checking = true,
-                down_limiter = edl_rate_limit:new(maps:get(max_download_rate, State1#state.config, 0) * 1024),
-                up_limiter = edl_rate_limit:new(maps:get(max_upload_rate, State1#state.config, 0) * 1024)
+                down_limiter = edl_rate_limit:paced(maps:get(max_download_rate, State1#state.config, 0) * 1024, ?BLOCK_SIZE),
+                up_limiter = edl_rate_limit:paced(maps:get(max_upload_rate, State1#state.config, 0) * 1024, ?BLOCK_SIZE)
             },
             _ = publish_status(State),
             {ok, start_check(State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer})};
@@ -236,11 +264,15 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
 
 %% Cached metadata from a previous run (<state_dir>/<id>.info), accepted
 %% only when it hashes to the info_hash.
-load_metadata(StateDir, Id, InfoHash, Trackers) ->
+metadata_matches(Bin, IH, #{info_hash_v2 := V2, hybrid := Hybrid}) ->
+    crypto:hash(sha256, Bin) =:= V2 andalso (not Hybrid orelse crypto:hash(sha, Bin) =:= IH);
+metadata_matches(Bin, IH, _) -> crypto:hash(sha, Bin) =:= IH.
+
+load_metadata(StateDir, Id, InfoHash, Trackers, Topics) ->
     Empty = #{size => undefined, pieces => #{}, requested => #{}, refused => #{}, trackers => Trackers},
     case file:read_file(filename:join([StateDir, <<Id/binary, ".info">>])) of
         {ok, Bin} when byte_size(Bin) > 0, byte_size(Bin) =< (4 bsl 20) ->
-            case crypto:hash(sha, Bin) =:= InfoHash of
+            case metadata_matches(Bin, InfoHash, Topics) of
                 true -> store_metadata(Bin, Empty);
                 false -> Empty
             end;
@@ -274,7 +306,13 @@ start_metadata(#state{metadata = #{size := Size, pieces := Pieces}} = S) ->
 %% Spawn the resume hash-check worker and remember its monitor.
 start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount} = S) ->
     Parent = self(),
+    Cache = case S#state.metadata of
+        undefined -> none;
+        Meta -> {S#state.state_dir, S#state.id, maps:get(info_raw,S#state.metainfo),
+                 maps:get(layers, Meta, undefined)}
+    end,
     {Worker, Ref} = erlang:spawn_monitor(fun() ->
+        cache_metadata(Cache),
         Result = case edl_bt_storage:create_layout(Storage) of
             ok -> hash_check(Storage, Hashes, PieceCount);
             {error, _Reason} = Err -> Err
@@ -288,21 +326,27 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount}
 %% info_hash, then the metainfo is built from exactly those bytes and the
 %% download continues like a .torrent add.
 finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := Trackers},
-                       id = Id, info_hash = InfoHash, state_dir = StateDir} = S) ->
+                       id = Id} = S) ->
+    InfoHash = primary_hash(S),
     Raw = iolist_to_binary([maps:get(N, Pieces) || N <- lists:seq(0, edl_bt_ext:metadata_pieces(Size) - 1)]),
-    case byte_size(Raw) =:= Size andalso crypto:hash(sha, Raw) =:= InfoHash of
+    case byte_size(Raw) =:= Size andalso metadata_matches(Raw, InfoHash, S#state.topics) of
         true ->
-            case edl_bt_metainfo:from_info(Raw, Trackers) of
-                {ok, MI} ->
-                    _ = filelib:ensure_dir(filename:join([StateDir, <<Id/binary, ".info">>])),
-                    _ = file:write_file(filename:join([StateDir, <<Id/binary, ".info">>]), Raw),
+            case magnet_info(Raw, Trackers, S) of
+                {need_layers, Plan, Private} ->
+                    S0 = case Private of true -> dht_off(S); false -> S end,
+                    Meta = (S0#state.metadata)#{layer_plan => layer_plan(Plan), layers => #{}},
+                    self() ! connect_seeds,
+                    request_metadata(S0#state{metadata = Meta, pex = not Private});
+                {ok, #{info_hash := InfoHash} = MI} ->
                     edl_events:notify(#{<<"type">> => <<"metadata_completed">>,
                                        <<"id">> => Id,
                                        <<"info_hash">> => edl_hex:encode(InfoHash)}),
                     S1 = notify_state(S#state{announce_urls = lists:usort(edl_bt_metainfo:announce_urls(MI) ++ Trackers),
                                                status = checking, error = undefined}),
                     {ok, S2} = init_from_metainfo(MI, S1, S#state.sweep_timer, S#state.choke_timer),
-                    S2#state{metadata = undefined, peers = apply_pending_bitfields(S2)};
+                    S3 = S2#state{metadata = undefined, peers = apply_pending_bitfields(S2)},
+                    lists:foldl(fun advertise_fast/2, S3, maps:keys(S3#state.peers));
+                {ok, _} -> metadata_failed(S, hash_mismatch);
                 {error, Reason} ->
                     metadata_failed(S, {invalid_metadata, Reason})
             end;
@@ -342,6 +386,8 @@ metadata_failed(#state{id = Id, metadata = Meta, state_dir = StateDir} = S, Reas
 %% Ask the peers that advertised ut_metadata for the missing pieces, at
 %% most ?METADATA_OUTSTANDING per peer, never a piece the peer refused or
 %% one that was requested elsewhere recently.
+request_metadata(#state{status = metadata, metadata = #{layer_plan := _}} = S) ->
+    request_layer(S);
 request_metadata(#state{status = metadata, metadata = #{size := Size} = Meta, peers = Peers} = S)
   when Size =/= undefined ->
     Now = now_ms(),
@@ -546,6 +592,9 @@ piece_size(#{metainfo := MI}, Index) ->
 
 %% Stream a piece through SHA-1 in block-sized reads (hash-check zeros,
 %% serving errors) and compare with the expected hash.
+verify_piece(Storage, Index, {v2, Root, Width, Real, Old}) ->
+    Size = piece_size(Storage, Index),
+    verify_v2(Storage, Index, 0, Size, Real, Width, Root, Old, [], crypto:hash_init(sha));
 verify_piece(Storage, Index, Hash) ->
     Size = piece_size(Storage, Index),
     case stream_hash(Storage, Index, 0, Size, crypto:hash_init(sha)) of
@@ -557,6 +606,35 @@ verify_piece(Storage, Index, Hash) ->
         {error, _Reason} = Err ->
             Err
     end.
+
+%% Keep at most one read chunk plus the leaf hashes. Hybrid alignment
+%% bytes are included in the SHA-1 digest and excluded from the SHA-256 tree.
+verify_v2(_, _, Size, Size, _, Width, Root, Old, Acc, Sha) ->
+    case (Old =:= undefined orelse crypto:hash_final(Sha) =:= Old) andalso
+         edl_bt_v2_hash:root(lists:append(lists:reverse(Acc)), Width) =:= Root of
+        true -> ok;
+        false -> {error, hash_mismatch}
+    end;
+verify_v2(Storage, Index, Pos, Size, Real, Width, Root, Old, Acc, Sha) ->
+    Len = min(?HASH_CHUNK, Size - Pos),
+    case edl_bt_storage:read_block_zero_fill(Storage, Index, Pos, Len) of
+        {ok, Bin} ->
+            Part = binary:part(Bin, 0, max(0, min(Len, Real - Pos))),
+            Leaves = edl_bt_v2_hash:leaves(Part),
+            Next = case Old of undefined -> Sha; _ -> crypto:hash_update(Sha, Bin) end,
+            verify_v2(Storage, Index, Pos + Len, Size, Real, Width, Root, Old, [Leaves | Acc], Next);
+        Error -> Error
+    end.
+
+verify_data(Data, {v2, Root, Width, Real, Old}) ->
+    <<File:Real/binary, Padding/binary>> = Data,
+    case (Old =:= undefined orelse edl_bt_piece:verify(Data, Old) =:= ok)
+         andalso Padding =:= <<0:(bit_size(Padding))>>
+         andalso edl_bt_v2_hash:root(edl_bt_v2_hash:leaves(File), Width) =:= Root of
+        true -> ok;
+        false -> {error, hash_mismatch}
+    end;
+verify_data(Data, Hash) -> edl_bt_piece:verify(Data, Hash).
 
 stream_hash(_Storage, _Index, Offset, Size, Ctx) when Offset >= Size ->
     {ok, Ctx};
@@ -579,12 +657,18 @@ handle_call(peer_spec, _From, S) ->
     {reply, #{
         info_hash => S#state.info_hash,
         peer_id => S#state.peer_id,
+        fleet_role => S#state.fleet_role,
+        fleet_allowed => fleet_allowed(S) andalso fleet_count(S#state.peers) < 4,
         piece_count => S#state.piece_count,
         have => S#state.have,
         need_pieces => S#state.status =/= seeding,
         %% the listener answers inbound peers with this torrent's bits
         reserved => edl_bt_listener:reserved(S#state.dht)
     }, S};
+handle_call({seed_bytes, Bytes}, {Pid, _}, #state{web_jobs = Jobs} = S)
+  when is_map_key(Pid, Jobs), Bytes > 0, Bytes =< 4096 ->
+    {Granted, Next} = allow_down(S, Bytes),
+    {reply, Granted, Next};
 handle_call(get_files, _From, #state{metainfo = undefined} = S) ->
     %% no file list until the metadata arrived
     {reply, {error, unsupported}, S};
@@ -593,12 +677,13 @@ handle_call(get_files, _From, S) ->
 handle_call({set_files, _Changes}, _From, #state{metainfo = undefined} = S) ->
     {reply, {error, unsupported}, S};
 handle_call({set_files, Changes}, _From, S) when is_list(Changes) ->
-    case valid_file_changes(Changes) of
+    case valid_file_changes(Changes, length(maps:get(files,S#state.metainfo))) of
         true ->
             S1 = S#state{priorities = lists:foldl(fun({I, P}, Acc) ->
                                                       maps:put(I, P, Acc)
                                               end, S#state.priorities, Changes)},
-            {reply, {ok, files_list(S1)}, S1};
+            S2 = S1#state{selected = selection(S1),blocks_left = undefined,web_cursor = 0},
+            {reply, {ok, files_list(S2)}, web_pump(refill(update_interests(S2)))};
         false ->
             {reply, {error, invalid_file_changes}, S}
     end;
@@ -609,12 +694,12 @@ handle_call({set_limits, Limits}, _From, S) when is_map(Limits) ->
     Up = maps:get(up, Limits, maps:get(up, Current)),
     case is_integer(Down) andalso Down >= 0 andalso is_integer(Up) andalso Up >= 0 of
         true ->
-            S1 = S#state{
-                limits = #{down => Down, up => Up},
-                down_limiter = edl_rate_limit:new(rate_bytes(Down, maps:get(max_download_rate, S#state.config, 0))),
-                up_limiter = edl_rate_limit:new(rate_bytes(Up, maps:get(max_upload_rate, S#state.config, 0)))
-            },
-            {reply, ok, S1};
+            cancel_timer(S#state.down_timer),
+            cancel_timer(S#state.up_timer),
+            S1 = S#state{limits = #{down => Down, up => Up},down_timer = undefined,up_timer = undefined,
+                down_limiter = changed_limit(down,Down,max_download_rate,S#state.down_limiter,S),
+                up_limiter = changed_limit(up,Up,max_upload_rate,S#state.up_limiter,S)},
+            {reply,ok,refill(flush_uploads(S1))};
         false ->
             {reply, {error, invalid_limits}, S}
     end;
@@ -622,7 +707,7 @@ handle_call(pause, _From, #state{status = paused} = S) ->
     {reply, ok, S};
 handle_call(pause, _From, S) ->
     WasChecking = S#state.checking,
-    S1 = stop_peers(S#state{status = paused}),
+    S1 = stop_web(stop_peers(S#state{status = paused})),
     cancel_timer(S#state.announce_timer),
     cancel_timer(S#state.choke_timer),
     flush_announce(),
@@ -631,8 +716,7 @@ handle_call(pause, _From, S) ->
         false -> ok = fire_announce(S1, stopped)
     end,
     S2 = S1#state{announce_timer = undefined, choke_timer = undefined},
-    _ = publish_status(S2),
-    {reply, ok, notify_state(S2)};
+    {reply, ok, notify_state(publish_status(S2))};
 handle_call(resume, _From, #state{status = Status} = S) when Status =/= paused, Status =/= error ->
     {reply, ok, S};
 handle_call(resume, _From, #state{status = paused, metainfo = undefined} = S) ->
@@ -644,8 +728,7 @@ handle_call(resume, _From, #state{status = paused, metainfo = undefined} = S) ->
 handle_call(resume, _From, #state{checking = true} = S) ->
     ChokeTimer = arm_choke_timer(S),
     S1 = S#state{status = checking, choke_timer = ChokeTimer},
-    _ = publish_status(S1),
-    {reply, ok, notify_state(S1)};
+    {reply, ok, notify_state(publish_status(S1))};
 handle_call(resume, _From, #state{status = error, metainfo = undefined} = S) ->
     %% a failed metadata fetch is retried from peers
     cancel_timer(S#state.choke_timer),
@@ -677,6 +760,10 @@ handle_call(resume, _From, S) ->
 handle_call(_Other, _From, S) ->
     {reply, {error, bad_request}, S}.
 
+handle_cast({executor_lost,Id},#state{fleet_role = {owner,Id},status = Status} = S)
+  when Status =/= seeding,Status =/= paused ->
+    {reply,ok,Paused} = handle_call(pause,undefined,S),
+    {noreply,notify_state(publish_status(Paused#state{status = error,error = delegate_lost}))};
 handle_cast(publish_status, S) ->
     {noreply, publish_status(S)};
 handle_cast(_Msg, S) ->
@@ -686,10 +773,18 @@ handle_cast(_Msg, S) ->
 %% Events
 %%-----------------------------------------------------------------------------
 
+handle_info({timeout, Ref, down_ready}, #state{down_timer = Ref} = S) ->
+    {noreply,refill(S#state{down_timer = undefined})};
+handle_info({timeout, Ref, up_ready}, #state{up_timer = Ref} = S) ->
+    {noreply,flush_uploads(S#state{up_timer = undefined})};
+handle_info({timeout, Ref, web_tick}, #state{web_timer = Ref} = S) ->
+    {noreply, web_pump(S#state{web_timer = undefined})};
+handle_info({fleet_retry,H},#state{info_hash = H,status = downloading,fleet_role = {owner,_}} = S) ->
+    {noreply,fleet_sync(S#state{fleet_next = undefined})};
 handle_info(connect_seeds, S) ->
     %% seeds are wanted both while fetching metadata and while downloading
     {noreply, case S#state.status of
-        downloading -> maybe_connect(S#state.seed_peers, S);
+        downloading -> web_pump(maybe_connect(S#state.seed_peers, S));
         metadata -> maybe_connect(S#state.seed_peers, S);
         _ -> S
     end};
@@ -704,7 +799,7 @@ handle_info({piece_written, Pid, Index, Result}, #state{writing = Writing} = S) 
     case maps:take(Index, Writing) of
         {{Ref, Pid}, Writing2} ->
             demonitor_ref(Ref),
-            {noreply, piece_written(Index, Result, S#state{writing = Writing2})};
+            {noreply, writer_result(Pid, Index, Result, S#state{writing = Writing2})};
         _ ->
             {noreply, S}
     end;
@@ -738,9 +833,15 @@ handle_info({dht_peers, _OtherHash, _Peers}, S) ->
 handle_info(choke_tick, #state{status = paused} = S) ->
     {noreply, S#state{choke_timer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)}};
 handle_info(choke_tick, S) ->
-    S1 = publish_status(run_choke_algorithm(S)),
+    S0 = run_choke_algorithm(S),
+    %% Sample counters only at interval boundaries. Updating them before
+    %% ranking, or on each interest change, erases the measured rates.
+    Peers = maps:map(fun(_,P) ->
+        P#{last_down => maps:get(down,P),last_up => maps:get(up,P)}
+    end,S0#state.peers),
+    S1 = publish_status(S0#state{peers = Peers}),
     {noreply, S1#state{choke_timer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)}};
-handle_info({serve_result, Reader, Pid, Index, Begin, Length, Result},
+handle_info({serve_result, Reader, Ticket, Index, Begin, Length, Result},
             #state{readers = Readers, serve_inflight = Inflight} = S) ->
     {Readers2, Decrement} =
         case maps:find(Reader, Readers) of
@@ -756,20 +857,17 @@ handle_info({serve_result, Reader, Pid, Index, Begin, Length, Result},
                      true -> erlang:max(0, Inflight - 1);
                      false -> Inflight
                  end},
-    case Result of
-        {ok, Block} ->
-            case maps:is_key(Pid, S1#state.peers) of
-                true ->
+    case maps:take(Ticket, S1#state.uploads) of
+        error -> {noreply, S1};
+        {{Reader, Pid, Index, Begin, Length}, Rest} ->
+            S2 = S1#state{uploads = Rest},
+            case Result of
+                {ok, Block} when is_map_key(Pid, S2#state.peers) ->
                     edl_bt_peer:send(Pid, {piece, Index, Begin, Block}),
-                    S2 = update_peer(Pid, fun(P) -> P#{up => maps:get(up, P) + Length} end, S1),
-                    {noreply, S2#state{uploaded = S1#state.uploaded + Length}};
-                false ->
-                    {noreply, S1}
-            end;
-        {error, Reason} ->
-            logger:warning("edl[~s] cannot read piece ~p block ~p: ~0p",
-                           [S#state.id, Index, Begin, Reason]),
-            {noreply, S1}
+                    S3 = update_peer(Pid, fun(P) -> P#{up => maps:get(up, P) + Length} end, S2),
+                    {noreply, S3#state{uploaded = S2#state.uploaded + Length}};
+                _ -> {noreply, reject(Pid, Index, Begin, Length, S2)}
+            end
     end;
 handle_info({peer_ready, Pid, Handshake, Addr}, S) ->
     {noreply, handle_peer_ready(Pid, Handshake, Addr, S)};
@@ -777,11 +875,38 @@ handle_info({peer_ready, Pid, Handshake}, S) ->
     {noreply, handle_peer_ready(Pid, Handshake, {0, 0, 0, 0}, S)};
 handle_info({peer_failed, Pid, Reason}, S) ->
     logger:info("edl[~s] peer down: ~0p", [S#state.id, Reason]),
-    {noreply, drop_peer(Pid, S)};
+    {noreply, transport_down(Pid, Reason, S)};
 handle_info({peer_msgs, Pid, Msgs}, S) ->
     {noreply, lists:foldl(fun(Msg, Acc) -> handle_peer_msg(Pid, Msg, Acc) end, S, Msgs)};
 handle_info({peer_msg, Pid, Msg}, S) ->
     {noreply, handle_peer_msg(Pid, Msg, S)};
+handle_info({'DOWN',Ref,process,_,Result},#state{fleet_job = Ref} = S) ->
+    Next = S#state{fleet_job = undefined},
+    case Result of
+        {candidates,H,Peers} when H =:= S#state.info_hash,S#state.status =:= downloading ->
+            case fleet_allowed(S) of
+                true ->
+                    Candidates = case S#state.fleet_role of
+                        {owner,Exec} -> [P || {fleet,Id,_,_,_} = P <- Peers,Id =:= Exec];
+                        _ -> Peers
+                    end,
+                    case {S#state.fleet_role,Candidates} of
+                        {{owner,_},[]} -> erlang:send_after(3000,self(),{fleet_retry,H});
+                        _ -> ok
+                    end,
+                    {noreply,maybe_connect(lists:sublist(Candidates,max(0,4-fleet_count(S#state.peers))),Next)};
+                false -> {noreply,Next}
+            end;
+        _ -> {noreply,Next}
+    end;
+handle_info({'DOWN', Ref, process, _, Reason}, #state{proof_jobs = Jobs} = S)
+  when is_map_key(Ref, Jobs) ->
+    {{Peer, Req}, Remaining} = maps:take(Ref, Jobs),
+    case Reason of
+        normal -> ok;
+        _ -> edl_bt_peer:send(Peer, {hash_reject, Req})
+    end,
+    {noreply, S#state{proof_jobs = Remaining}};
 handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{announce_ref = Ref} = S) ->
     S1 = S#state{announce_in_flight = false, announce_ref = undefined},
     case Reason of
@@ -809,24 +934,36 @@ handle_info({'DOWN', Ref, process, Worker, Reason}, #state{writing = Writing} = 
         [Index] ->
             logger:warning("edl[~s] piece ~p writer crashed (~0p); will re-request",
                            [S#state.id, Index, Reason]),
-            {noreply, S#state{writing = maps:remove(Index, Writing), blocks_left = undefined,
-                              contributors = maps:remove(Index, S#state.contributors)}};
+            Cleared = S#state{writing = maps:remove(Index, Writing), blocks_left = undefined,
+                              contributors = maps:remove(Index, S#state.contributors)},
+            case maps:is_key(Worker, S#state.web_jobs) of
+                true -> {noreply, writer_result(Worker, Index, {error, crashed}, Cleared)};
+                false -> {noreply, Cleared}
+            end;
         [] ->
             handle_serve_down(Worker, S)
     end;
 handle_info(sweep, #state{status = paused} = S) ->
     {noreply, S#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)}};
 handle_info(sweep, #state{status = metadata} = S) ->
-    S1 = dht_serving(S),
+    S1 = dht_serving(maybe_fallback(S)),
     {noreply, request_metadata(S1#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)})};
 handle_info(sweep, S) ->
     Now = now_ms(),
+    %% Fast peers owe a response even to cancelled requests. Close a
+    %% stalled peer rather than issuing ambiguous duplicate requests.
+    S0 = maps:fold(fun(Pid, Peer, Acc) ->
+        case lists:any(fun(T) -> Now - T >= ?REQUEST_TIMEOUT end,
+                       maps:values(maps:get(pending_fast, Peer, #{}))) of
+            true -> transport_down(Pid, idle_timeout, Acc);
+            false -> Acc
+        end
+    end, S, S#state.peers),
     Active2 = maps:map(
         fun(_Index, {Blocks, Requested}) ->
-            {Blocks, maps:filter(fun(_Begin, {_P, Time}) -> Now - Time < ?REQUEST_TIMEOUT end, Requested)}
-        end,
-        S#state.active),
-    S1 = S#state{active = Active2},
+            {Blocks, filter_requests(Requested, fun({_, T}) -> Now - T < ?REQUEST_TIMEOUT end)}
+        end, S0#state.active),
+    S1 = maybe_fallback(S0#state{active = Active2}),
     %% Released blocks may now be picked up by other peers.
     S2 = maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end, S1, S1#state.peers),
     S3 = publish_status(maybe_pex(dht_serving(S2), Now)),
@@ -834,14 +971,47 @@ handle_info(sweep, S) ->
 handle_info(_Other, S) ->
     {noreply, S}.
 
+%% BEP-52 upgrade path. Only switch with no live peer, writer or
+%% announce, so requests and tracker replies cannot cross swarm boundaries.
+%% Keep the validated v1 storage geometry and both digests. Only the wire
+%% length changes, since a v2 peer never sends BEP-47 padding.
+maybe_fallback(#state{status = Status, peers = Peers, writing = Writes,
+                      announce_in_flight = false, fallback_from = undefined,
+                      info_hash = Old, metainfo = MI, topics = Topics} = S)
+  when (Status =:= downloading orelse Status =:= metadata),
+       map_size(Peers) =:= 0, map_size(Writes) =:= 0 ->
+    case (case MI of undefined -> Topics; _ -> MI end) of
+        #{hybrid := true, info_hash_v2 := V2} ->
+            fire_announce(S, stopped),
+            cancel_timer(S#state.announce_timer),
+            flush_announce(),
+            _ = dht_serving(S),
+            self() ! connect_seeds,
+            S1 = S#state{info_hash = edl_bt_v2_hash:truncate(V2), fallback_from = Old,
+                         tried = #{}, active = #{}, contributors = #{}, blocks_left = undefined,
+                         announce_timer = undefined, announce_idx = 0},
+            publish_status(schedule_dht(0, schedule_initial_announce(S1)));
+        _ -> S
+    end;
+maybe_fallback(S) -> S.
+
+primary_hash(#state{fallback_from = undefined, info_hash = Hash}) -> Hash;
+primary_hash(#state{fallback_from = Old}) -> Old.
+
+wire_size(#state{fallback_from = undefined, metainfo = MI}, Index) ->
+    edl_bt_metainfo:piece_size(MI, Index);
+wire_size(#state{hashes = Hashes}, Index) ->
+    {v2, _, _, Real, _} = maps:get(Index, Hashes),
+    Real.
+
 handle_serve_down(Reader, #state{readers = Readers, serve_inflight = Inflight} = S) ->
     case maps:take(Reader, Readers) of
         {{MonitorRef, Lost}, Readers1} ->
             _ = demonitor_ref(MonitorRef),
-            %% the peers whose blocks were lost re-request after their
-            %% timeout; the pool gets a fresh reader with an empty cache
+            Tickets = [T || {T, {R, _, _, _, _}} <- maps:to_list(S#state.uploads), R =:= Reader],
+            Next = lists:foldl(fun reject_upload/2, S, Tickets),
             {NewPid, NewEntry} = start_reader(S#state.storage),
-            {noreply, S#state{readers = Readers1#{NewPid => NewEntry},
+            {noreply, Next#state{readers = Readers1#{NewPid => NewEntry},
                               reader_next = lists:delete(Reader, S#state.reader_next) ++ [NewPid],
                               serve_inflight = erlang:max(0, Inflight - Lost)}};
         error ->
@@ -878,12 +1048,12 @@ start_reader(Storage) ->
 
 reader_loop(Storage, Parent) ->
     receive
-        {read, Pid, Index, Begin, Length} ->
+        {read, Ticket, Index, Begin, Length} ->
             {Result, Storage2} = case edl_bt_storage:read_block_cached(Storage, Index, Begin, Length) of
                                      {ok, Bin, Storage1} -> {{ok, Bin}, Storage1};
                                      {error, Reason, Storage1} -> {{error, Reason}, Storage1}
                                  end,
-            Parent ! {serve_result, self(), Pid, Index, Begin, Length, Result},
+            Parent ! {serve_result, self(), Ticket, Index, Begin, Length, Result},
             reader_loop(Storage2, Parent);
         stop ->
             _ = edl_bt_storage:close(Storage);
@@ -929,27 +1099,37 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
     Known = maps:is_key(Pid, Peers),
     %% the cap covers inbound peers too: a paused torrent holds no
     %% connections, and beyond max_peers the socket is closed at once
-    case Known orelse (Status =/= paused andalso maps:size(Peers) < Max) of
+    Transport = maps:get(transport,Handshake,tcp),
+    Permit = Transport =/= fleet orelse (fleet_allowed(S) andalso (Known orelse fleet_count(Peers)<4)),
+    case Permit andalso (Known orelse (Status =/= paused andalso maps:size(Peers) < Max)) of
         false ->
             edl_bt_peer:stop(Pid),
             S;
         true ->
-            S1 = case maps:find(Pid, Peers) of
+            Connected = case maps:find(Pid, Peers) of
                 {ok, Peer} ->
                     %% an outbound peer keeps the listen address we dialled:
                     %% Addr is its socket's ephemeral source port, useless to
                     %% anyone we might name it to (PEX, DHT)
-                    S#state{peers = maps:put(Pid, Peer#{ready => true}, Peers)};
+                    S#state{peers = maps:put(Pid, Peer#{ready => true,transport => maps:get(transport,Handshake,tcp)}, Peers)};
                 error ->
                     Ref = erlang:monitor(process, Pid),
-                    Incoming = (new_peer(Addr, Ref))#{ready => true, incoming => true},
+                    Incoming = (new_peer(Addr, Ref))#{ready => true, incoming => true,transport => Transport},
                     S#state{peers = maps:put(Pid, Incoming, Peers)}
             end,
+            S1 = case edl_bt_wire:fast(maps:get(reserved, Handshake, <<>>)) of
+                     true ->
+                         advertise_fast(Pid, update_peer(Pid, #{fast => true, initial => true,
+                                                              initial_ext => supports_ltep(Handshake),
+                                                              pending_fast => #{}}, Connected));
+                     false -> Connected
+                 end,
             %% BEP-10: a peer that set the extension-protocol bit gets our
             %% extended handshake (our id table and, if known, metadata size)
             S2 = case supports_ltep(Handshake) of
                      true ->
-                         edl_bt_peer:send(Pid, {extended, 0, our_extended_handshake(S1)}),
+                         Ext = case Transport of fleet -> S1#state{pex = false}; _ -> S1 end,
+                         edl_bt_peer:send(Pid, {extended, 0, our_extended_handshake(Ext)}),
                          S1;
                      false ->
                          S1
@@ -966,6 +1146,15 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
             publish_status(need_work(Pid, S5))
     end.
 
+advertise_fast(Pid, #state{piece_count = Count, info_hash = Hash} = S) ->
+    case maps:get(Pid, S#state.peers) of
+        #{fast := true, addr := {Ip, _}} when Count > 0 ->
+            Set = edl_bt_wire:allowed_fast(Ip, Hash, Count),
+            edl_bt_peer:send(Pid, [{allowed_fast, I} || I <- Set]),
+            update_peer(Pid, #{offered => Set}, S);
+        _ -> S
+    end.
+
 supports_ltep(#{reserved := <<_:5/binary, Byte5, _/binary>>}) when Byte5 band 16#10 =/= 0 -> true;
 supports_ltep(_) ->
     false.
@@ -977,8 +1166,10 @@ supports_dht(_) ->
 
 %% The port message our advertised DHT bit promises, to a peer that set
 %% the bit too; the same `dht` flag decides the bit and this message.
-maybe_send_dht_port(Pid, Handshake, #state{dht = true}) ->
-    case supports_dht(Handshake) andalso edl_bt_dht_node:port() of
+maybe_send_dht_port(_,#{transport := fleet},_) -> ok;
+maybe_send_dht_port(Pid, Handshake, #state{dht = true, peers = Peers}) ->
+    #{addr := Addr} = maps:get(Pid, Peers),
+    case supports_dht(Handshake) andalso peer_dht_port(Addr) of
         Port when is_integer(Port) -> edl_bt_peer:send(Pid, {dht_port, Port});
         _ -> ok
     end;
@@ -1004,6 +1195,11 @@ our_extended_handshake(#state{pex = Pex} = S) ->
                                   reqq => ?MAX_OUTSTANDING,
                                   v => <<"edl 0.1.0">>}).
 
+peer_dht_port({IP, _}) when tuple_size(IP) =:= 8 -> edl_bt_dht_node:port(inet6);
+peer_dht_port(_) -> edl_bt_dht_node:port().
+
+new_peer({fleet,_,_,_,_} = Addr,Ref) ->
+    (new_peer(undefined,Ref))#{addr => Addr,transport => fleet};
 new_peer(Addr, Ref) ->
     #{addr => Addr, ref => Ref, choking => true, interested => false,
       bitfield => 0, am_choking => true, am_interested => false,
@@ -1017,19 +1213,36 @@ files_list(#state{metainfo = MI, priorities = Priorities}) ->
      || {Index, {Path, Len, _Off}}
             <- lists:zip(lists:seq(0, length(Files) - 1), Files)].
 
-valid_file_changes(Changes) ->
-    lists:all(fun({I, P}) when is_integer(I), I >= 0 ->
+valid_file_changes(Changes, Count) ->
+    lists:all(fun({I, P}) when is_integer(I), I >= 0, I < Count ->
                       lists:member(P, [skip, low, normal, high]);
                  (_) -> false
               end, Changes).
 
-piece_selected(#state{metainfo = MI, priorities = Priorities}, Index) ->
-    case edl_bt_metainfo:piece_files(MI, Index) of
-        [] -> true;
-        FileIndices ->
-            lists:any(fun(I) -> maps:get(I, Priorities, normal) =/= skip end,
-                      FileIndices)
+%% Build the union of the ranges belonging to selected files. A shared
+%% boundary belongs to each file, so one non-skipped file is sufficient.
+selection(#state{metainfo = #{files := Files,piece_length := PL},priorities = Priorities}) ->
+    case lists:member(skip,maps:values(Priorities)) of
+        false -> all;
+        true ->
+            lists:foldl(fun({I,{_,Len,Off}},Mask) ->
+                case Len > 0 andalso maps:get(I,Priorities,normal) =/= skip of
+                    true ->
+                        First = Off div PL,
+                        Last = (Off+Len-1) div PL,
+                        Mask bor (((1 bsl (Last-First+1))-1) bsl First);
+                    false -> Mask
+                end
+            end,0,lists:enumerate(0,Files))
     end.
+
+piece_selected(#state{selected = all},_) -> true;
+piece_selected(#state{selected = Mask},Index) -> edl_bt_piece:get(Mask,Index).
+
+piece_priority(#state{priorities = P},_) when map_size(P) =:= 0 -> 1;
+piece_priority(#state{priorities = P,metainfo = MI},Index) ->
+    lists:min([case maps:get(I,P,normal) of high -> 0; normal -> 1; low -> 2; skip -> 3 end
+               || I <- edl_bt_metainfo:piece_files(MI,Index)] ++ [3]).
 
 update_interest(Pid, #state{peers = Peers, status = Status, have = Have,
                             piece_count = Count} = S) ->
@@ -1039,7 +1252,8 @@ update_interest(Pid, #state{peers = Peers, status = Status, have = Have,
                 seeding -> false;
                 _ ->
                     Missing = (1 bsl Count) - 1 bxor Have,
-                    (PeerHave band Missing) =/= 0
+                    Mask = case S#state.selected of all -> Missing; Bits -> Bits band Missing end,
+                    (PeerHave band Mask) =/= 0
             end,
             case Want =:= Current of
                 true ->
@@ -1055,48 +1269,35 @@ update_interest(Pid, #state{peers = Peers, status = Status, have = Have,
 update_interests(#state{peers = Peers} = S) ->
     maps:fold(fun(Pid, _Peer, Acc) -> update_interest(Pid, Acc) end, S, Peers).
 
-run_choke_algorithm(#state{status = Status, peers = Peers, config = Config} = S)
-        when Status =:= downloading; Status =:= seeding ->
-    Now = now_ms(),
-    Slots = maps:get(upload_slots, Config, 4),
-    Peers2 = maps:map(fun(_Pid, #{down := D, up := U} = P) ->
-                             P#{last_down => D, last_up => U}
-                     end, Peers),
-    S1 = S#state{peers = Peers2},
-    Interested = [{Pid, P} || {Pid, #{interested := true} = P} <- maps:to_list(Peers2)],
-    Rank = fun(P) ->
-                   case Status of
-                       seeding -> maps:get(up, P) - maps:get(last_up, P);
-                       _ -> maps:get(down, P) - maps:get(last_down, P)
-                   end
-           end,
-    Sorted = lists:sort(fun({_, A}, {_, B}) -> Rank(A) >= Rank(B) end, Interested),
-    {Top, Rest} = case length(Sorted) > Slots of
-        true -> lists:split(Slots, Sorted);
-        false -> {Sorted, []}
+run_choke_algorithm(#state{status = Status} = S) when Status =:= downloading; Status =:= seeding ->
+    choke_at(S,now_ms());
+run_choke_algorithm(S) -> S.
+
+choke_at(#state{status = Status, peers = Peers, config = Config,
+                optimistic_pid = Current,last_optimistic = Last} = S,Now) ->
+    Slots = max(0,maps:get(upload_slots,Config,4)),
+    {Counter,Prev} = case Status of seeding -> {up,last_up}; _ -> {down,last_down} end,
+    Ranked = lists:sort([{maps:get(Prev,P)-maps:get(Counter,P),Pid}
+                         || {Pid,#{interested := true} = P} <- maps:to_list(Peers)]),
+    %% BEP-3 counts an interested optimistic peer inside the upload cap.
+    {Top,Rest} = case length(Ranked) > Slots andalso Slots > 0 of
+        true -> lists:split(Slots-1,Ranked);
+        false -> {lists:sublist(Ranked,Slots),[]}
     end,
-    TopPids = [Pid || {Pid, _} <- Top],
-    {OptPid, LastOpt} =
-        case Rest of
-            [] ->
-                {undefined, Now};
-            _ ->
-                Current = S1#state.optimistic_pid,
-                CurrentOk = Current =/= undefined
-                    andalso lists:keymember(Current, 1, Rest),
-                case CurrentOk andalso Now - S1#state.last_optimistic < ?OPTIMISTIC_INTERVAL of
-                    true -> {Current, S1#state.last_optimistic};
-                    false -> {element(1, hd(Rest)), Now}
-                end
-        end,
-    Unchoked = TopPids ++ case OptPid of undefined -> []; P -> [P] end,
-    maps:fold(fun(Pid, Peer, Acc) ->
-                      apply_choke(Pid, Peer, lists:member(Pid, Unchoked), Acc)
-              end,
-              S1#state{optimistic_pid = OptPid, last_optimistic = LastOpt},
-              S1#state.peers);
-run_choke_algorithm(S) ->
-    S.
+    Pool = lists:sort([Pid || {_,Pid} <- Rest]),
+    {Opt,Since} = case {Pool,lists:member(Current,Pool) andalso Now-Last < ?OPTIMISTIC_INTERVAL} of
+        {[],_} -> {undefined,Now};
+        {_,true} -> {Current,Last};
+        _ ->
+            Next = case lists:dropwhile(fun(P) -> P =< Current end,Pool) of
+                [] -> hd(Pool);
+                [P|_] -> P
+            end,
+            {Next,Now}
+    end,
+    maps:fold(fun(Pid,Peer,Acc) ->
+        apply_choke(Pid,Peer,Pid =:= Opt orelse lists:keymember(Pid,2,Top),Acc)
+    end,S#state{optimistic_pid = Opt,last_optimistic = Since},Peers).
 
 apply_choke(Pid, #{am_choking := Choking}, ShouldUnchoke, S) ->
     case {ShouldUnchoke, Choking} of
@@ -1106,7 +1307,8 @@ apply_choke(Pid, #{am_choking := Choking}, ShouldUnchoke, S) ->
         {false, false} ->
             edl_bt_peer:send(Pid, choke),
             S1 = update_peer(Pid, #{am_choking => true}, S),
-            release_peer_requests(Pid, S1);
+            %% Our upload choke has no effect on our downloads.
+            reject_choked(Pid, S1);
         _ ->
             S
     end.
@@ -1265,9 +1467,10 @@ maybe_pex(#state{pex = true, peers = Peers} = S, Now) ->
 maybe_pex(S, _Now) ->
     S.
 
+send_pex(_,#{transport := fleet} = Peer,_,_) -> Peer;
 send_pex(Pid, #{ext := M} = Peer, Peers, #state{piece_count = Count}) when is_map_key(<<"ut_pex">>, M) ->
     Told = maps:get(pex_told, Peer, #{}),
-    Others = [{maps:get(addr, P), maps:get(bitfield, P, undefined)}
+    Others = [{maps:get(addr, P), {maps:get(bitfield, P, undefined),maps:get(transport,P,tcp)}}
               || {Other, P} <- maps:to_list(Peers), Other =/= Pid, nameable(P)],
     Live = [Addr || {Addr, _} <- Others],
     Added = [{Addr, Bits} || {Addr, Bits} <- Others, not maps:is_key(Addr, Told)],
@@ -1279,7 +1482,10 @@ send_pex(Pid, #{ext := M} = Peer, Peers, #state{piece_count = Count}) when is_ma
             AddedPeers = lists:sublist(Added, ?MAX_PEX),
             DroppedPeers = lists:sublist(Dropped, ?MAX_PEX),
             Msg = edl_bt_ext:encode_pex(#{added => compact_peers([A || {A, _} <- AddedPeers]),
-                                          flags => << <<(pex_flags(Bits, Count)):8>> || {_, Bits} <- AddedPeers >>,
+                                          flags => peer_flags(AddedPeers, Count, 4),
+                                          added6 => compact6([A || {A,_} <- AddedPeers]),
+                                          flags6 => peer_flags(AddedPeers, Count, 8),
+                                          dropped6 => compact6(DroppedPeers),
                                           dropped => compact_peers(DroppedPeers)}),
             %% the peer addresses ut_pex by the id it advertised in its handshake
             edl_bt_peer:send(Pid, {extended, maps:get(<<"ut_pex">>, M), Msg}),
@@ -1292,11 +1498,11 @@ send_pex(_Pid, Peer, _Peers, _S) ->
 %% A peer may be named to others once its handshake completed, and only
 %% by a listen address we know: the one we dialled (an inbound peer's
 %% socket address is an ephemeral port).
+nameable(#{transport := fleet}) -> false;
 nameable(#{ready := true, addr := _} = P) -> not maps:get(incoming, P, false);
 nameable(_) -> false.
 
-%% 0x02: a peer holding every piece is a seed; the other bits describe
-%% features we do not track. The bitfield is an integer mask, bit I =
+%% BEP 11: 0x02 is a seed, 0x04 indicates a known uTP endpoint. The bitfield is an integer mask, bit I =
 %% piece I, so "every piece" is one comparison.
 pex_flags(undefined, _Count) ->
     0;
@@ -1306,6 +1512,14 @@ pex_flags(Bits, Count) ->
         false -> 0
     end.
 
+peer_flags(Added, Count, Size) ->
+    << <<((pex_flags(Bits,Count)) bor (case Transport of utp -> 4; _ -> 0 end))>>
+       || {{Ip,_},{Bits,Transport}} <- Added, tuple_size(Ip) =:= Size >>.
+
+compact6(Peers) ->
+    << <<A:16,B:16,C:16,D:16,E:16,F:16,G:16,H:16,Port:16>> ||
+          {{A,B,C,D,E,F,G,H},Port} <- Peers >>.
+
 compact_peers(Peers) ->
     << <<A:8, B:8, C:8, D:8, Port:16>> || {{A, B, C, D}, Port} <- Peers >>.
 
@@ -1314,11 +1528,17 @@ compact_peers(Peers) ->
 %% and only while this torrent may exchange peers.
 handle_pex(Pid, Payload, #state{pex = true, peers = Peers} = S) ->
     case maps:find(Pid, Peers) of
+        {ok, #{transport := fleet}} -> S;
         {ok, #{ext := M}} when is_map_key(<<"ut_pex">>, M) ->
             case edl_bt_ext:decode_pex(Payload) of
-                {ok, #{added := Added}} ->
-                    Named = [{{A, B, C, D}, Port} || <<A:8, B:8, C:8, D:8, Port:16>> <= Added, Port > 0],
-                    maybe_connect(lists:sublist(lists:usort(Named), ?MAX_PEX), S);
+                {ok, #{added := Added, added6 := Added6,flags := F,flags6 := F6}} ->
+                    V4 = [{{A,B,C,D},Port} || <<A,B,C,D,Port:16>> <= Added],
+                    V6 = [{{A,B,C,D,E,G,H,I},Port} || <<A:16,B:16,C:16,D:16,E:16,G:16,H:16,I:16,Port:16>> <= Added6],
+                    Named = lists:sublist([{Addr,Flag} || {{_,Port} = Addr,Flag} <-
+                        lists:zip(V4++V6,binary_to_list(<<F/binary,F6/binary>>)), Port > 0],?MAX_PEX),
+                    Utp = maps:from_list([{Addr,true} || {Addr,Flag} <- Named,Flag band 4 =/= 0]),
+                    Next = maybe_connect([Addr || {Addr,_} <- Named],S#state{utp_candidates = Utp}),
+                    Next#state{utp_candidates = #{}};
                 {error, _} ->
                     S
             end;
@@ -1364,13 +1584,22 @@ maybe_connect_one(Addr, #state{tried = Tried, config = Config, peers = Peers} = 
     end.
 
 start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = PeerId,
-                      have = Have, status = Status, dht = Dht}) ->
+                      have = Have, status = Status, dht = Dht,utp_candidates = Offered}) ->
+    Public = case maps:is_key(Addr,Offered) andalso whereis(edl_bt_utp_owner) =/= undefined of
+        true -> utp;
+        false -> tcp
+    end,
+    {Transport,Identity,Advertise} = case Addr of
+        {fleet,_,_,_,_} -> {fleet,edl_bt_listener:fleet_id(PeerId),false};
+        _ -> {Public,PeerId,Dht}
+    end,
     Spec = #{
+        transport => Transport,
         addr => Addr,
         info_hash => InfoHash,
-        peer_id => PeerId,
+        peer_id => Identity,
         %% advertise only what is implemented; the listener's bits agree
-        reserved => edl_bt_listener:reserved(Dht),
+        reserved => edl_bt_listener:reserved(Advertise andalso is_integer(peer_dht_port(Addr))),
         piece_count => Count,
         have => Have,
         need_pieces => Status =/= seeding
@@ -1380,27 +1609,45 @@ start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = Pee
         {error, _Reason} -> error
     end.
 
+%% Before peer_ready the dialler handles fallback. Once established,
+%% retire outstanding requests and retry the advertised address once.
+%% Never retry an inbound source port or a malformed peer.
+transport_down(Pid, Reason, #state{peers = Peers, status = Status, tried = Tried} = S) ->
+    Next = drop_peer(Pid, S),
+    case maps:find(Pid, Peers) of
+        {ok, #{transport := utp, addr := Addr} = Peer}
+          when not is_map_key(incoming, Peer),
+               (Status =:= downloading orelse Status =:= metadata),
+               (Reason =:= tcp_closed orelse Reason =:= idle_timeout orelse
+                element(1, Reason) =:= send orelse element(1, Reason) =:= tcp_error) ->
+            maybe_connect([Addr], Next#state{tried = maps:remove(Addr, Tried), utp_candidates = #{}});
+        _ -> Next
+    end.
+
 drop_peer(Pid, #state{peers = Peers} = S) ->
     case maps:take(Pid, Peers) of
         {#{ref := Ref}, Peers2} ->
             erlang:demonitor(Ref, [flush]),
             edl_bt_peer:stop(Pid),
-            publish_status(release_peer_requests(Pid, S#state{peers = Peers2}));
+            Jobs = maps:filter(fun(_,{_,P,_,_,_}) -> P =/= Pid end,S#state.uploads),
+            Queue = [T || T <- S#state.upload_queue,is_map_key(T,Jobs)],
+            S1 = S#state{peers = Peers2,uploads = Jobs,upload_queue = Queue},
+            publish_status(run_choke_algorithm(release_peer_requests(Pid,S1)));
         error ->
             S
     end.
 
 stop_peers(#state{peers = Peers} = S) ->
     lists:foreach(fun edl_bt_peer:stop/1, maps:keys(Peers)),
-    S#state{peers = #{}}.
+    cancel_timer(S#state.down_timer),
+    cancel_timer(S#state.up_timer),
+    S#state{peers = #{},active = #{},contributors = #{},blocks_left = undefined,
+            down_timer = undefined,up_timer = undefined,upload_queue = [],uploads = #{}}.
 
 release_peer_requests(Pid, #state{active = Active} = S) ->
     Active2 = maps:map(
         fun(_Index, {Blocks, Requested}) ->
-            Requested2 = maps:filter(
-                fun(_Begin, Requesters) ->
-                    lists:any(fun({P, _}) -> P =/= Pid end, Requesters)
-                end, Requested),
+            Requested2 = filter_requests(Requested, fun({P, _}) -> P =/= Pid end),
             {Blocks, Requested2}
         end,
         Active),
@@ -1418,15 +1665,65 @@ update_peer(Pid, Update, S) ->
 %% Peer messages
 %%-----------------------------------------------------------------------------
 
+filter_requests(Requested, Keep) ->
+    maps:filtermap(fun(_, List) ->
+        case lists:filter(Keep, List) of
+            [] -> false;
+            Rest -> {true, Rest}
+        end
+    end, Requested).
+
 handle_peer_msg(Pid, Msg, #state{peers = Peers} = S) ->
-    case maps:is_key(Pid, Peers) of
-        true -> do_peer_msg(Pid, Msg, S);
-        false -> S
+    case maps:find(Pid, Peers) of
+        error -> S;
+        {ok, #{fast := true, initial := First} = Peer} ->
+            Availability = Msg =:= have_all orelse Msg =:= have_none orelse
+                           element_is_bitfield(Msg),
+            case {First, Availability, Msg} of
+                {true, true, _} -> do_peer_msg(Pid, Msg, update_peer(Pid, #{initial => false}, S));
+                %% BEP-10 puts its handshake immediately after the base
+                %% handshake. aria2 sends it before BEP-6 availability.
+                %% Allow it once, with availability still mandatory.
+                {true, false, {extended, 0, _}} when map_get(initial_ext, Peer) ->
+                    do_peer_msg(Pid, Msg, update_peer(Pid, #{initial_ext => false}, S));
+                {true, false, _} -> drop_peer(Pid, S);
+                {false, true, _} -> drop_peer(Pid, S);
+                {_, _, {piece, I, B, Data}} -> fast_reply(Pid, {I,B,byte_size(Data)}, Msg, Peer, S);
+                {_, _, {reject, I, B, L}} -> fast_reply(Pid, {I,B,L}, Msg, Peer, S);
+                _ -> do_peer_msg(Pid, Msg, S)
+            end;
+        {ok, _} ->
+            case Msg of
+                have_all -> drop_peer(Pid, S);
+                have_none -> drop_peer(Pid, S);
+                {allowed_fast, _} -> drop_peer(Pid, S);
+                {suggest, _} -> drop_peer(Pid, S);
+                {reject, _, _, _} -> drop_peer(Pid, S);
+                _ -> do_peer_msg(Pid, Msg, S)
+            end
     end.
 
+element_is_bitfield({bitfield, _}) -> true;
+element_is_bitfield(_) -> false.
+
+fast_reply(Pid, Key, Msg, #{pending_fast := Pending}, S) ->
+    case maps:take(Key, Pending) of
+        error -> drop_peer(Pid, S);
+        {_, Rest} -> do_peer_msg(Pid, Msg, update_peer(Pid, #{pending_fast => Rest}, S))
+    end.
+
+do_peer_msg(Pid, {hash_request, Request}, S) ->
+    serve_hashes(Pid, Request, S);
+do_peer_msg(Pid, {hashes, Request, Nodes}, S) ->
+    receive_layer(Pid, Request, Nodes, S);
+do_peer_msg(Pid, {hash_reject, Request}, S) ->
+    receive_layer(Pid, Request, rejected, S);
 do_peer_msg(Pid, choke, S) ->
     S1 = update_peer(Pid, #{choking => true}, S),
-    release_peer_requests(Pid, S1);
+    case maps:get(Pid, S#state.peers) of
+        #{fast := true} -> need_work(Pid, S1);
+        _ -> release_peer_requests(Pid, S1)
+    end;
 do_peer_msg(Pid, unchoke, S) ->
     S1 = update_peer(Pid, #{choking => false}, S),
     need_work(Pid, S1);
@@ -1478,17 +1775,24 @@ do_peer_msg(Pid, have_all, #state{piece_count = Count} = S) ->
 do_peer_msg(Pid, have_none, S) ->
     S1 = update_peer(Pid, #{bitfield => 0}, S),
     need_work(Pid, update_interest(Pid, S1));
-do_peer_msg(_Pid, {suggest, _Index}, S) ->
-    S;
-do_peer_msg(_Pid, {reject, _Index, _Begin, _Length}, S) ->
-    S;
-do_peer_msg(_Pid, {allowed_fast, _Index}, S) ->
-    S;
+do_peer_msg(Pid, {suggest, I}, #state{piece_count = Count} = S) when I < Count ->
+    update_peer(Pid, #{suggested => I}, S);
+do_peer_msg(_, {suggest, _}, S) -> S;
+do_peer_msg(Pid, {reject, I, B, _}, S) ->
+    S1 = release_block(Pid, I, B, S),
+    %% Avoid immediately asking the rejecting peer for the same block.
+    S2 = update_peer(Pid, #{rejected => {I, now_ms() + 1000}}, S1),
+    lists:foldl(fun need_work/2, S2, maps:keys(S2#state.peers));
+do_peer_msg(Pid, {allowed_fast, I}, #state{piece_count = Count} = S) when I < Count ->
+    S1 = update_peer(Pid, fun(P) -> P#{allowed => edl_bt_piece:set(maps:get(allowed, P, 0), I)} end, S),
+    need_work(Pid, S1);
+do_peer_msg(_, {allowed_fast, _}, S) -> S;
 %% BEP-5 port announcement from a DHT-capable peer: a node to ping, so it
 %% enters the routing table (never for private torrents).
 do_peer_msg(Pid, {dht_port, Port}, #state{dht = true, peers = Peers} = S)
   when is_integer(Port), Port > 0, Port =< 65535 ->
     case maps:find(Pid, Peers) of
+        {ok, #{transport := fleet}} -> ok;
         {ok, #{addr := {Ip, _}}} -> _ = dht_call(fun() -> edl_bt_dht_node:add_node(Ip, Port) end);
         error -> ok
     end,
@@ -1538,21 +1842,28 @@ do_peer_msg(Pid, {extended, ExtId, Payload}, #state{peers = Peers} = S) ->
 %% haves from peers are kept out of the piece bookkeeping.
 do_peer_msg(_Pid, {piece, _Index, _Begin, _Data}, #state{metainfo = undefined} = S) ->
     S;
-do_peer_msg(_Pid, {request, _Index, _Begin, _Length}, #state{metainfo = undefined} = S) ->
-    S;
+do_peer_msg(Pid, {request, I, B, L}, #state{metainfo = undefined} = S) ->
+    reject(Pid, I, B, L, S);
 do_peer_msg(Pid, {have, _Index}, S) ->
     %% Piece index out of range is a protocol violation.
     drop_peer(Pid, S);
 do_peer_msg(Pid, {piece, Index, Begin, Data}, S) ->
     handle_block(Pid, Index, Begin, Data, S);
 do_peer_msg(Pid, {request, Index, Begin, Length}, #state{status = paused} = S) ->
-    _ = {Pid, Index, Begin, Length},
-    S;
+    reject(Pid, Index, Begin, Length, S);
 do_peer_msg(Pid, {request, Index, Begin, Length}, S) ->
     serve(Pid, Index, Begin, Length, S);
 do_peer_msg(_Pid, keep_alive, S) ->
     S;
-do_peer_msg(Pid, {cancel, Index, Begin, _Length}, #state{active = Active} = S) ->
+do_peer_msg(Pid, {cancel, Index, Begin, Length}, S) ->
+    %% A cancel refers to an upload, never to a request we issued.
+    case [Ref || {Ref, {_, P, I, B, L}} <- maps:to_list(S#state.uploads),
+                 {P,I,B,L} =:= {Pid,Index,Begin,Length}] of
+        [Ref | _] -> reject_upload(Ref, S);
+        [] -> S
+    end.
+
+release_block(Pid, Index, Begin, #state{active = Active} = S) ->
     case maps:find(Index, Active) of
         {ok, {Blocks, Requested}} ->
             case maps:find(Begin, Requested) of
@@ -1577,7 +1888,7 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
         false ->
             S;
         true ->
-            PieceSize = edl_bt_metainfo:piece_size(S#state.metainfo, Index),
+            PieceSize = wire_size(S, Index),
             BlockN = Begin div ?BLOCK_SIZE,
             {ExpectedBegin, ExpectedLen} = edl_bt_piece:block_bounds(PieceSize, BlockN),
             case Begin =:= ExpectedBegin andalso byte_size(Data) =:= ExpectedLen of
@@ -1631,28 +1942,35 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
 %% its peers; the piece stays out of rotation (in `writing`) until the
 %% result arrives.
 finish_piece(Index, Blocks, #state{hashes = Hashes} = S) ->
-    PieceSize = edl_bt_metainfo:piece_size(S#state.metainfo, Index),
+    PieceSize = wire_size(S, Index),
+    Stored = edl_bt_metainfo:piece_size(S#state.metainfo, Index),
     Hash = maps:get(Index, Hashes),
     Parent = self(),
     %% the writer must not touch fds cached by this process (raw fds are
     %% owner-checked); it opens and closes its own through an fd-less view
     View = (S#state.storage)#{fds => #{}, fd_order => []},
     {Worker, Ref} = erlang:spawn_monitor(fun() ->
-        Data = assemble(Blocks),
-        Result = case byte_size(Data) =:= PieceSize andalso edl_bt_piece:verify(Data, Hash) of
-            ok ->
-                case edl_bt_storage:write_piece(View, Index, Data) of
-                    {ok, View2} -> _ = edl_bt_storage:close(View2), ok;
-                    {error, Reason} -> {error, {write, Reason}}
-                end;
-            _ ->
-                {error, hash_mismatch}
-        end,
+        Wire = assemble(Blocks),
+        Data = case Stored - PieceSize of
+                   0 -> Wire;
+                   Pad -> <<Wire/binary, 0:(Pad * 8)>>
+               end,
+        Result = verify_store(View, Index, Data, Hash, byte_size(Wire) =:= PieceSize),
         Parent ! {piece_written, self(), Index, Result}
     end),
     S#state{active = maps:remove(Index, S#state.active),
             writing = maps:put(Index, {Ref, Worker}, S#state.writing),
             blocks_left = undefined}.
+
+verify_store(View, Index, Data, Hash, ValidSize) ->
+    case ValidSize andalso verify_data(Data, Hash) of
+        ok ->
+            case edl_bt_storage:write_piece(View, Index, Data) of
+                {ok, Next} -> edl_bt_storage:close(Next);
+                {error, Reason} -> {error, {write, Reason}}
+            end;
+        _ -> {error, hash_mismatch}
+    end.
 
 piece_written(Index, ok, #state{metainfo = MI} = S) ->
     PieceSize = edl_bt_metainfo:piece_size(MI, Index),
@@ -1755,34 +2073,23 @@ complete(#state{peers = _Peers, status = Status} = S) ->
 
 need_work(Pid, #state{status = downloading} = S) ->
     case maps:find(Pid, S#state.peers) of
-        {ok, #{choking := false}} ->
-            Outstanding = outstanding(Pid, S),
-            case Outstanding >= ?MAX_OUTSTANDING of
+        {ok, #{choking := Choked} = Peer} when not Choked; is_map_key(allowed, Peer) ->
+            Outstanding = case maps:find(pending_fast, Peer) of
+                              {ok, Pending} -> map_size(Pending);
+                              error -> outstanding(Pid, S)
+                          end,
+            Limit = maps:get(reqq, Peer, ?MAX_OUTSTANDING),
+            case Outstanding >= Limit of
                 true ->
                     S;
                 false ->
-                    %% the limiter is asked per block: a single ask larger than
-                    %% the bucket's capacity (Rate * 4) could never be granted,
-                    %% which froze every limit below 128 KiB/s
-                    {Granted, S0} = allow_blocks(S, ?MAX_OUTSTANDING - Outstanding),
-                    case Granted of
-                        0 ->
-                            S0;
-                        N ->
-                            {Blocks, S1} = pick_blocks(Pid, N, S0),
-                            %% grants that found no work go back to the bucket
-                            Unused = (N - length(Blocks)) * ?BLOCK_SIZE,
-                            S2 = case Unused of
-                                     0 -> S1;
-                                     _ -> S1#state{down_limiter =
-                                         edl_rate_limit:refund(S1#state.down_limiter, Unused, now_ms())}
-                                 end,
-                            case Blocks of
-                                [] -> S2;
-                                _ ->
-                                    edl_bt_peer:send(Pid, [{request, I, B, L} || {I, B, L} <- Blocks]),
-                                    S2
-                            end
+                    {Candidates,S1} = pick_blocks(Pid,Limit-Outstanding,S),
+                    {Blocks,S2} = pace_requests(Pid,Candidates,S1,[]),
+                    case Blocks of
+                        [] -> S2;
+                        _ ->
+                            edl_bt_peer:send(Pid,[{request,I,B,L} || {I,B,L} <- Blocks]),
+                            track_fast(Pid,Blocks,S2)
                     end
             end;
         _ ->
@@ -1790,6 +2097,15 @@ need_work(Pid, #state{status = downloading} = S) ->
     end;
 need_work(_Pid, S) ->
     S.
+
+track_fast(Pid, Blocks, S) ->
+    update_peer(Pid, fun
+        (#{pending_fast := Pending} = Peer) ->
+            Time = now_ms(),
+            New = lists:foldl(fun(Block, Acc) -> Acc#{Block => Time} end, Pending, Blocks),
+            Peer#{pending_fast := New};
+        (Peer) -> Peer
+    end, S).
 
 outstanding(Pid, #state{active = Active}) ->
     maps:fold(
@@ -1801,8 +2117,16 @@ outstanding(Pid, #state{active = Active}) ->
         0, Active).
 
 pick_blocks(Pid, Want, #state{active = Active, peers = Peers} = S) ->
-    #{bitfield := PeerHave} = maps:get(Pid, Peers),
+    #{bitfield := Bits, choking := Choked} = Peer = maps:get(Pid, Peers),
     Now = now_ms(),
+    Available = case Choked of
+                    true -> Bits band maps:get(allowed, Peer, 0);
+                    false -> Bits
+                end,
+    PeerHave = case maps:get(rejected, Peer, undefined) of
+                   {Rejected, Until} when Until > Now -> Available band bnot (1 bsl Rejected);
+                   _ -> Available
+               end,
     {Endgame, S1} = endgame(S),
     {Taken1, Active1} =
         lists:foldl(
@@ -1811,7 +2135,7 @@ pick_blocks(Pid, Want, #state{active = Active, peers = Peers} = S) ->
                         false ->
                             {Taken, Acc};
                         true ->
-                            PieceSize = edl_bt_metainfo:piece_size(S#state.metainfo, Index),
+                            PieceSize = wire_size(S, Index),
                             Free = [{Index, B, L}
                                     || {B, L} <- free_blocks(PieceSize, Blocks, Requested,
                                                              Want - length(Taken), Pid, Endgame)],
@@ -1874,7 +2198,8 @@ mark_requested(Index, Blocks, Pid, Now, Active) ->
 
 open_new_pieces(Pid, Want, Active, PeerHave, Now,
                 #state{have = Have, piece_count = Count, writing = Writing} = S, Endgame) ->
-    Candidates = [{Index, availability(S, Index)}
+    Suggested = maps:get(suggested, maps:get(Pid, S#state.peers), undefined),
+    Candidates = [{Index, {piece_priority(S, Index), availability(S, Index), Index =/= Suggested}}
                   || Index <- lists:seq(0, Count - 1),
                      not edl_bt_piece:get(Have, Index),
                      edl_bt_piece:get(PeerHave, Index),
@@ -1884,8 +2209,8 @@ open_new_pieces(Pid, Want, Active, PeerHave, Now,
                      not recently_failed(S, Index, Now)],
     Sorted = lists:keysort(2, Candidates),
     lists:foldl(
-        fun({Index, _Availability}, {Taken, Acc}) when length(Taken) < Want ->
-            PieceSize = edl_bt_metainfo:piece_size(S#state.metainfo, Index),
+        fun({Index, _Availability}, {Taken, Acc}) when length(Taken) < Want, map_size(Acc) < ?MAX_ACTIVE ->
+            PieceSize = wire_size(S, Index),
             Free = [{Index, B, L}
                     || {B, L} <- free_blocks(PieceSize, #{}, #{}, Want - length(Taken),
                                              Pid, Endgame)],
@@ -1915,14 +2240,14 @@ endgame(S) ->
     {N =< ?ENDGAME_BLOCKS, S#state{blocks_left = N}}.
 
 blocks_left(#state{have = Have, piece_count = Count, active = Active,
-                        writing = Writing, metainfo = MI}) ->
+                        writing = Writing} = S) ->
     lists:foldl(
         fun(Index, Acc) ->
-            case edl_bt_piece:get(Have, Index) orelse maps:is_key(Index, Writing) of
+            case not piece_selected(S,Index) orelse edl_bt_piece:get(Have, Index) orelse maps:is_key(Index, Writing) of
                 true ->
                     Acc;
                 false ->
-                    Size = edl_bt_metainfo:piece_size(MI, Index),
+                    Size = wire_size(S, Index),
                     Received = case maps:find(Index, Active) of
                         {ok, {Blocks, _}} -> maps:size(Blocks);
                         error -> 0
@@ -1935,59 +2260,100 @@ blocks_left(#state{have = Have, piece_count = Count, active = Active,
 %% Serving (seeding)
 %%-----------------------------------------------------------------------------
 
+reject(Pid, I, B, L, S) ->
+    case maps:find(Pid, S#state.peers) of
+        {ok, #{fast := true}} -> edl_bt_peer:send(Pid, {reject, I, B, L});
+        _ -> ok
+    end,
+    S.
+
+%% Remove the ticket now. The reader's eventual response still releases
+%% its capacity but cannot send a second answer, even after an identical
+%% request has been queued again.
+reject_upload(Ticket, S) ->
+    {{_, Pid, I, B, L}, Rest} = maps:take(Ticket, S#state.uploads),
+    reject(Pid, I, B, L, S#state{uploads = Rest,upload_queue = lists:delete(Ticket,S#state.upload_queue)}).
+
+reject_choked(Pid, S) ->
+    Offered = maps:get(offered, maps:get(Pid, S#state.peers), []),
+    Tickets = [T || {T, {_, P, I, _, _}} <- maps:to_list(S#state.uploads),
+                    P =:= Pid, not lists:member(I, Offered)],
+    lists:foldl(fun reject_upload/2, S, Tickets).
+
 serve(Pid, Index, Begin, Length, #state{have = Have, piece_count = Count, status = Status,
                                          peers = Peers, serve_inflight = Inflight} = S) ->
-    PieceSize = edl_bt_metainfo:piece_size(S#state.metainfo, Index),
+    Peer = maps:get(Pid, Peers),
     Valid = Status =/= paused
         andalso Index < Count
         andalso edl_bt_piece:get(Have, Index)
         andalso Length > 0
         andalso Length =< ?MAX_SERVE_BLOCK
         andalso Begin >= 0
-        andalso Begin + Length =< PieceSize
-        andalso Inflight < ?MAX_SERVE_INFLIGHT
-        andalso maps:is_key(Pid, Peers)
-        andalso maps:get(am_choking, maps:get(Pid, Peers)) =:= false,
+        andalso Begin + Length =< wire_size(S, Index)
+        andalso Inflight + length(S#state.upload_queue) < ?MAX_SERVE_INFLIGHT
+        andalso (not maps:get(am_choking, Peer) orelse
+                 lists:member(Index, maps:get(offered, Peer, []))),
     case Valid of
         true ->
-            {Allowed, S1} = allow_up(S, Length),
-            case Allowed of
-                false ->
-                    S1;
-                true ->
-                    %% a long-lived reader owns its descriptor cache: no
-                    %% open and close per served block
-                    case next_reader(S1) of
-                        {ok, Reader, S2} ->
-                            Reader ! {read, Pid, Index, Begin, Length},
-                            S2#state{serve_inflight = Inflight + 1};
-                        none ->
-                            S1
-                    end
-            end;
+            Ticket = make_ref(),
+            Jobs = (S#state.uploads)#{Ticket => {queued,Pid,Index,Begin,Length}},
+            flush_uploads(S#state{uploads = Jobs,upload_queue = S#state.upload_queue ++ [Ticket]});
         false ->
-            S
+            reject(Pid, Index, Begin, Length, S)
+    end.
+
+%% A rate-limited upload is still a valid request. Queue the descriptor
+%% before reading the block so cancellations do not pin block buffers.
+flush_uploads(#state{up_timer = Ref} = S) when is_reference(Ref) -> S;
+flush_uploads(#state{upload_queue = []} = S) -> S;
+flush_uploads(#state{upload_queue = [Ticket|Rest],uploads = Jobs,serve_inflight = N} = S) ->
+    {queued,Pid,I,B,L} = maps:get(Ticket,Jobs),
+    case allow_up(S,L) of
+        {false,S1} ->
+            Delay = edl_rate_limit:wait_ms(S1#state.up_limiter,L),
+            S1#state{up_timer = erlang:start_timer(Delay,self(),up_ready)};
+        {true,S1} ->
+            case next_reader(S1#state{upload_queue = Rest}) of
+                {ok,Reader,S2} ->
+                    Reader ! {read,Ticket,I,B,L},
+                    flush_uploads(S2#state{serve_inflight = N+1,uploads = Jobs#{Ticket := {Reader,Pid,I,B,L}}});
+                none -> reject_upload(Ticket,S1)
+            end
     end.
 
 allow_down(S, Bytes) ->
     {Allowed, Limiter} = edl_rate_limit:allow(S#state.down_limiter, Bytes, now_ms()),
     {Allowed, S#state{down_limiter = Limiter}}.
 
-%% Grant up to N block-sized asks, stopping at the first refusal.
-allow_blocks(S, 0) ->
-    {0, S};
-allow_blocks(S, N) ->
-    case allow_down(S, ?BLOCK_SIZE) of
-        {true, S1} ->
-            {Granted, S2} = allow_blocks(S1, N - 1),
-            {Granted + 1, S2};
-        {false, S1} ->
-            {0, S1}
+refill(#state{status = downloading} = S) ->
+    maps:fold(fun(Pid,_,Acc) -> need_work(Pid,Acc) end,S,S#state.peers);
+refill(S) -> S.
+
+%% Charge the actual wire length, including short tails. Release unsent
+%% reservations and wake on credit rather than waiting for the peer sweep.
+pace_requests(_,[],S,Acc) -> {lists:reverse(Acc),S};
+pace_requests(Pid,[{_,_,Len} = Block|Rest] = Pending,S,Acc) ->
+    case allow_down(S,Len) of
+        {true,S1} -> pace_requests(Pid,Rest,S1,[Block|Acc]);
+        {false,S1} ->
+            S2 = lists:foldl(fun({I,B,_},A) -> release_block(Pid,I,B,A) end,S1,Pending),
+            Timer = case S2#state.down_timer of
+                undefined -> erlang:start_timer(edl_rate_limit:wait_ms(S2#state.down_limiter,Len),self(),down_ready);
+                Ref -> Ref
+            end,
+            Active = maps:filter(fun(_,{B,R}) -> map_size(B)+map_size(R) > 0 end,S2#state.active),
+            {lists:reverse(Acc),S2#state{down_timer = Timer,active = Active}}
     end.
 
 allow_up(S, Bytes) ->
     {Allowed, Limiter} = edl_rate_limit:allow(S#state.up_limiter, Bytes, now_ms()),
     {Allowed, S#state{up_limiter = Limiter}}.
+
+changed_limit(Key,Value,Setting,Old,S) ->
+    case Value =:= maps:get(Key,S#state.limits) of
+        true -> Old;
+        false -> edl_rate_limit:paced(rate_bytes(Value,maps:get(Setting,S#state.config,0)),?BLOCK_SIZE)
+    end.
 
 rate_bytes(0, Global) -> Global * 1024;
 rate_bytes(PerDownload, _Global) -> PerDownload * 1024.
@@ -1996,15 +2362,53 @@ rate_bytes(PerDownload, _Global) -> PerDownload * 1024.
 %% Status snapshots
 %%-----------------------------------------------------------------------------
 
-%% The session owns the public ETS table; publishing here keeps list/status
-%% O(1) for the API and avoids nested calls from the session process.
+%% Metadata must establish the BEP-27 policy before either advertising
+%% or dialing. No fleet endpoint is eligible for PEX or DHT.
+fleet_allowed(#state{status = Status,metainfo = MI}) ->
+    is_map(MI) andalso not maps:get(private,MI,false) andalso
+    (Status =:= downloading orelse Status =:= seeding).
+
+fleet_count(Peers) ->
+    length([ok || #{transport := fleet} <- maps:values(Peers)]).
+
+fleet_sync(#state{status = Status,info_hash = H,fleet = Last,fleet_next = Next} = S) ->
+    try
+        Owner = whereis(edl_fleet_share),
+        Provider = ets:lookup_element(edl_fleet_share,bt_provider,2),
+        Current = case fleet_allowed(S) of
+            true -> {Owner,H,Status};
+            false -> undefined
+        end,
+        case Current of
+            Last -> ok;
+            undefined -> Provider:announce_bt(undefined,false);
+            _ -> Provider:announce_bt(H,Status =:= seeding)
+        end,
+        Now = now_ms(),
+        S1 = S#state{fleet = Current},
+        case Current =/= undefined andalso Status =:= downloading andalso
+             not (is_tuple(S#state.fleet_role) andalso element(1,S#state.fleet_role) =:= executor) andalso
+             S#state.fleet_job =:= undefined andalso
+             (Current =/= Last orelse Next =:= undefined orelse Now >= Next) of
+            true ->
+                {_,Ref} = spawn_monitor(fun() -> exit({candidates,H,Provider:lookup_bt(H)}) end),
+                S1#state{fleet_job = Ref,fleet_next = Now+900000};
+            false -> S1
+        end
+    catch error:badarg -> S#state{fleet = undefined} end.
+
+%% The session owns the public ETS table. API reads make no nested calls.
 publish_status(S) ->
     try
+        case S#state.fallback_from of
+            undefined -> ok;
+            _ -> ets:update_element(edl_downloads, S#state.id, {4, S#state.info_hash})
+        end,
         ets:insert(edl_downloads, {{status, S#state.id}, status_map(S)})
     catch
         _:_ -> ok
     end,
-    S.
+    fleet_sync(S).
 
 %%-----------------------------------------------------------------------------
 %% Misc
@@ -2033,13 +2437,18 @@ notify_state(S) ->
 status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
                   verified = Verified, piece_count = Count, downloaded = D,
                   uploaded = U, left = Left, peers = Peers, error = Error,
-                  limits = Limits, metadata = Metadata, info_hash = InfoHash,
-                  announce_error = AnnounceError, interval = Interval}) ->
+                  limits = Limits, metadata = Metadata,
+                  announce_error = AnnounceError, interval = Interval} = S) ->
+    InfoHash = primary_hash(S),
     #{
         id => Id,
         protocol => bittorrent,
         name => (case MI of #{name := N} -> N; _ -> Id end),
         info_hash => edl_hex:encode(InfoHash),
+        info_hash_v2 => case (case MI of undefined -> S#state.topics; _ -> MI end) of
+                            #{info_hash_v2 := V2} -> edl_hex:encode(V2);
+                            _ -> undefined
+                        end,
         state => Status,
         dir => Dir,
         progress => case Count of 0 -> 0.0; _ -> Verified / Count end,
@@ -2050,6 +2459,7 @@ status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
         left => Left,
         total_size => (case MI of #{total_size := T} -> T; _ -> 0 end),
         peers => maps:size(Peers),
+        fleet_peers => fleet_count(Peers),
         download_limit => maps:get(down, Limits),
         upload_limit => maps:get(up, Limits),
         error => Error,
@@ -2076,6 +2486,7 @@ terminate(Reason, #state{storage = Storage} = S) when is_map(Storage) ->
     cancel_timer(S#state.sweep_timer),
     cancel_timer(S#state.choke_timer),
     _ = dht_off(S),
+    _ = stop_web(S),
     _ = stop_peers(S),
     [Reader ! stop || Reader <- maps:keys(S#state.readers)],
     _ = edl_bt_storage:close(Storage),
@@ -2091,3 +2502,341 @@ terminate(_Reason, S) ->
 
 code_change(_OldVsn, S, _Extra) ->
     {ok, S}.
+
+%% BEP-52 magnets authenticate the raw dictionary first. The layer cache
+%% is untrusted and takes the same root verification path as a metafile.
+magnet_info(Raw, Trackers, #state{topics = Topics} = S) ->
+    case {Topics, magnet_layers(Raw, Trackers, S)} of
+        {#{hybrid := false}, {ok, MI}} -> {ok, edl_bt_metainfo:v2_view(MI)};
+        {_, Result} -> Result
+    end.
+
+magnet_layers(Raw, Trackers, #state{metadata = Meta} = S) ->
+    case maps:find(layers, Meta) of
+        {ok, Layers} -> edl_bt_metainfo:from_info(Raw, Trackers, Layers);
+        error ->
+            case edl_bt_metainfo:from_info(Raw, Trackers, #{}) of
+                {need_layers, _, _} = Need ->
+                    File = layers_file(S),
+                    case filelib:file_size(File) =< 40 * 1024 * 1024 andalso file:read_file(File) of
+                        {ok, Bin} ->
+                            case edl_bt_bencode:decode(Bin) of
+                                {ok, Map, <<>>} when is_map(Map) ->
+                                    case edl_bt_metainfo:from_info(Raw, Trackers, Map) of
+                                        {ok, _} = OK -> OK;
+                                        _ -> Need
+                                    end;
+                                _ -> Need
+                            end;
+                        _ -> Need
+                    end;
+                Other -> Other
+            end
+    end.
+
+layers_file(#state{state_dir = Dir, id = Id}) ->
+    filename:join(Dir, <<Id/binary, ".layers">>).
+
+cache_metadata(none) -> ok;
+cache_metadata({Dir, Id, Raw, Layers}) ->
+    Info = filename:join(Dir, <<Id/binary, ".info">>),
+    _ = filelib:ensure_dir(Info),
+    case Layers of
+        undefined -> ok;
+        _ -> file:write_file(filename:join(Dir, <<Id/binary, ".layers">>),
+                             edl_bt_bencode:encode_bin(Layers))
+    end,
+    file:write_file(Info,Raw).
+
+layer_plan({Base, Specs}) ->
+    lists:append([begin
+        Height = edl_bt_v2_hash:height(N),
+        Width = min(512, 1 bsl Height),
+        [{{Root, Base, Start, Width, Height - 1}, min(Width, N - Start)} ||
+            Start <- lists:seq(0, N - 1, Width)]
+    end || {Root, N} <- maps:to_list(Specs)]).
+
+%% A single outstanding range keeps memory and per-peer work bounded.
+request_layer(#state{metadata = #{layer_plan := []}} = S) ->
+    finish_metadata(S);
+request_layer(#state{metadata = #{layer_plan := [{Req, _} | _]} = Meta, peers = Peers} = S) ->
+    Now = now_ms(),
+    case maps:get(layer_wait, Meta, undefined) of
+        {Pid, _, Sent} when is_map_key(Pid, Peers), Now - Sent < ?METADATA_TIMEOUT -> S;
+        Previous ->
+            S1 = case Previous of
+                     {Slow, _, _} -> drop_peer(Slow, S);
+                     _ -> S
+                 end,
+            case [P || {P, #{ready := true}} <- maps:to_list(S1#state.peers)] of
+                [Next | _] ->
+                    edl_bt_peer:send(Next, {hash_request, Req}),
+                    S1#state{metadata = Meta#{layer_wait => {Next, Req, Now}}};
+                [] -> S1#state{metadata = maps:remove(layer_wait, Meta)}
+            end
+    end.
+
+receive_layer(Pid, {Root, _, Index, Count, Depth} = Req, Nodes,
+              #state{status = metadata, metadata = #{layer_wait := {Pid, Req, _},
+                  layer_plan := [{Req, Real} | Rest], layers := Layers} = Meta} = S) ->
+    Clean = maps:remove(layer_wait, Meta),
+    case is_list(Nodes) andalso edl_bt_v2_hash:verify(Root, Index, Count, Depth, Nodes) of
+        true ->
+            Prior = maps:get(Root, Layers, <<>>),
+            Chunk = iolist_to_binary(lists:sublist(Nodes, Real)),
+            New = Clean#{layer_plan := Rest, layers := Layers#{Root => <<Prior/binary,Chunk/binary>>}},
+            request_layer(S#state{metadata = New});
+        false ->
+            request_layer(drop_peer(Pid, S#state{metadata = Clean}))
+    end;
+receive_layer(_, _, _, S) -> S.
+
+serve_hashes(Pid, {Root, Base, I, N, Depth} = Req,
+             #state{metainfo = #{piece_layers := Layers, piece_length := PL} = MI,
+                    proof_jobs = Jobs, storage = Storage, have = Have} = S)
+  when map_size(Jobs) < 8, is_map_key(Root, Layers) ->
+    Busy = length([ok || {P, _} <- maps:values(Jobs), P =:= Pid]),
+    PieceBase = edl_bt_v2_hash:height(PL div 16384),
+    {ok, HashCount} = edl_bt_v2_hash:request(Base, I, N, Depth),
+    {Allowed, S1} = allow_up(S, HashCount * 32),
+    case Allowed andalso Busy < 2 andalso (Base =:= PieceBase orelse Base =:= 0) of
+        true ->
+            Layer = maps:get(Root, Layers),
+            Task = case Base =:= PieceBase of
+                true -> fun() -> edl_bt_v2_hash:proof(Layer, Base, I, N, Depth) end;
+                false ->
+                    Tree = maps:get(file_tree, MI),
+                    Reader = Storage#{metainfo := maps:with([piece_count, piece_length, total_size,
+                                                             piece_sizes, padding], MI)},
+                    fun() -> leaf_request(Reader, Tree, Have, Layer, PL, Req) end
+            end,
+            {_, Ref} = spawn_monitor(fun() ->
+                Reply = case Task() of
+                            error -> {hash_reject, Req};
+                            Proof -> {hashes, Req, Proof}
+                        end,
+                edl_bt_peer:send(Pid, Reply)
+            end),
+            S1#state{proof_jobs = Jobs#{Ref => {Pid, Req}}};
+        false ->
+            edl_bt_peer:send(Pid, {hash_reject, Req}),
+            S1
+    end;
+serve_hashes(Pid, Req, S) ->
+    edl_bt_peer:send(Pid, {hash_reject, Req}),
+    S.
+
+leaf_request(Storage, Tree, Have, Layer, PL, {Root, 0, I, N, Depth}) ->
+    {Before, [{_, Size, Root} | _]} = lists:splitwith(fun({_,_,R}) -> R =/= Root end, Tree),
+    First = lists:sum([edl_bt_piece:count(Len, PL) || {_,Len,_} <- Before]),
+    Blocks = edl_bt_piece:count(Size, 16384),
+    Width = min(PL div 16384, 1 bsl edl_bt_v2_hash:height(Blocks)),
+    Start = I div Width,
+    Last = min(length(Layer) - 1, (I + N - 1) div Width),
+    case I < Blocks andalso I + N =< 1 bsl edl_bt_v2_hash:height(Blocks)
+         andalso lists:all(fun(K) -> edl_bt_piece:get(Have, First + K) end,
+                           lists:seq(Start, Last)) of
+        true ->
+            try
+                Hashes = [read_leaves(Storage, First + K, min(PL, Size - K * PL), 0)
+                          || K <- lists:seq(Start, Last)],
+                edl_bt_v2_hash:leaf_proof(Layer, Width, lists:append(Hashes), I, N, Depth)
+            catch throw:unreadable -> error end;
+        false -> error
+    end.
+
+read_leaves(_, _, Size, Size) -> [];
+read_leaves(Storage, Index, Size, Pos) ->
+    Len = min(262144, Size - Pos),
+    case edl_bt_storage:read_block(Storage, Index, Pos, Len) of
+        {ok, Bin} -> edl_bt_v2_hash:leaves(Bin) ++ read_leaves(Storage, Index, Size, Pos + Len);
+        _ -> throw(unreadable)
+    end.
+
+%% The same writing reservation excludes a web piece from peer scheduling.
+%% A failed source releases it immediately for another seed or a peer.
+web_pump(#state{status = downloading, web_seeds = [_|_] = Seeds, web_jobs = Jobs,
+                web_retry = Retry, web_timer = Timer} = S) ->
+    Now = now_ms(),
+    Ready = [Seed || Seed <- Seeds, not lists:member(Seed, maps:values(Jobs)),
+                     case maps:find(Seed, Retry) of
+                         {ok, {_, Until}} -> Until =< Now;
+                         error -> true
+                     end],
+    S1 = web_assign(lists:sublist(Ready, 4 - map_size(Jobs)), S#state.web_cursor, S),
+    case Timer =:= undefined andalso map_size(S1#state.web_jobs) < min(length(Seeds),4) of
+        true -> S1#state{web_timer = erlang:start_timer(1000, self(), web_tick)};
+        false -> S1
+    end;
+web_pump(S) -> S.
+
+web_assign(_, I, #state{piece_count = Count} = S) when I >= Count -> S#state{web_cursor = 0};
+web_assign([], I, S) -> S#state{web_cursor = I};
+web_assign([Seed|Rest] = Seeds, I, #state{writing = Writing, web_jobs = Jobs} = S) ->
+    case not edl_bt_piece:get(S#state.have,I) andalso not is_map_key(I,Writing)
+         andalso not is_map_key(I,S#state.active) andalso piece_selected(S,I)
+         andalso not recently_failed(S,I,now_ms()) of
+        true ->
+            Parent = self(),
+            Hash = maps:get(I,S#state.hashes),
+            View = (S#state.storage)#{fds => #{}, fd_order => []},
+            {Pid, Ref} = spawn_opt(fun() ->
+                Result = fetch_web(Seed, Parent, I, Hash, View),
+                Parent ! {piece_written,self(),I,Result}
+            end, [link, monitor]),
+            web_assign(Rest, I+1, S#state{writing = Writing#{I => {Ref,Pid}},
+                                         web_jobs = Jobs#{Pid => Seed}, blocks_left = undefined});
+        false -> web_assign(Seeds, I+1, S)
+    end.
+
+fetch_web(Seed, Parent, I, Hash, #{metainfo := MI} = View) ->
+    Grant = fun(N) -> web_grant(Parent,N) end,
+    try
+        Requests = edl_bt_web_seed:requests(Seed, MI, I),
+        Body = iolist_to_binary([case Request of
+            {padding,N} -> <<0:(N * 8)>>;
+            {Url,Range,N} ->
+                case edl_http_download:web_seed(Url,Range,N,Grant) of
+                    {ok,Data} -> Data;
+                    Error -> throw(Error)
+                end
+        end || Request <- Requests]),
+        verify_store(View,I,Body,Hash,byte_size(Body) =:= edl_bt_metainfo:piece_size(MI,I))
+    catch
+        throw:Failure -> Failure;
+        _:_ -> {error,fetch_failed}
+    end.
+
+web_grant(_,0) -> ok;
+web_grant(Parent,N) ->
+    Chunk = min(N,4096),
+    case gen_server:call(Parent,{seed_bytes,Chunk}) of
+        true -> web_grant(Parent,N-Chunk);
+        false -> timer:sleep(50), web_grant(Parent,N);
+        _ -> throw({error,stopped})
+    end.
+
+writer_result(Pid, I, Result, #state{web_jobs = Jobs, web_retry = Retry} = S) ->
+    case maps:take(Pid,Jobs) of
+        error -> refill(piece_written(I,Result,S));
+        {Seed,Rest} ->
+            Next = S#state{web_jobs = Rest, blocks_left = undefined},
+            case Result of
+                ok -> web_pump(piece_written(I,ok,Next#state{web_retry = maps:remove(Seed,Retry)}));
+                {error,{write,_}} -> web_pump(piece_written(I,Result,Next));
+                _ ->
+                    {Prior,_} = maps:get(Seed,Retry,{0,0}),
+                    Failures = Prior + 1,
+                    Wait = case Result of {retry,Seconds} -> Seconds; _ -> 1 end,
+                    Delay = case Failures >= 3 of true -> max(300,Wait); false -> Wait end,
+                    Entry = {Failures rem 3,now_ms() + Delay*1000},
+                    S1 = Next#state{web_retry = Retry#{Seed => Entry}, web_cursor = I},
+                    web_pump(maps:fold(fun(P,_,Acc) -> need_work(P,Acc) end,S1,S1#state.peers))
+            end
+    end.
+
+stop_web(#state{web_jobs = Jobs, writing = Writing, web_timer = Timer} = S) ->
+    cancel_timer(Timer),
+    Keep = maps:filter(fun(_, {Ref,Pid}) ->
+        case maps:is_key(Pid,Jobs) of
+            true -> demonitor_ref(Ref), exit(Pid,kill), false;
+            false -> true
+        end
+    end,Writing),
+    S#state{web_jobs = #{}, writing = Keep, web_timer = undefined, blocks_left = undefined}.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+choke_slots_test() ->
+    P = (new_peer(undefined,undefined))#{interested => true},
+    Peers = #{a => P#{down => 100, last_down => 99},b => P#{up => 100},
+              c => P,d => P#{down => 50}},
+    S = #state{status = downloading,config = #{upload_slots => 2},peers = Peers},
+    Open = fun(State) -> lists:sort([K || {K,#{am_choking := false}} <- maps:to_list(State#state.peers)]) end,
+    A = choke_at(S,0),
+    ?assertEqual([a,d],Open(A)),
+    ?assertEqual([a,d],Open(choke_at(A,29999))),
+    ?assertEqual([b,d],Open(choke_at(A,30000))),
+    ?assertEqual([a,b],Open(choke_at(S#state{status = seeding},0))),
+    ?assertEqual([],Open(choke_at(S#state{config = #{upload_slots => 0}},0))).
+
+rarest_endgame_test() ->
+    P = (new_peer(undefined,undefined))#{bitfield => 255,choking => false},
+    MI = #{piece_length => 32768,total_size => 8*32768},
+    Me = self(),
+    S = #state{status = downloading,metainfo = MI,piece_count = 8, down_limiter = unlimited,
+               peers = #{Me => P,a => P#{bitfield => 127}, b => P#{bitfield => 127}}},
+    {[{7,0,16384}],S1} = pick_blocks(Me,1,S),
+    {More,S2} = pick_blocks(Me,32,S1),
+    ?assertEqual({7,16384,16384},hd(More)),
+    ?assertEqual(6,map_size(S2#state.active)),
+    {[{0,0,16384}],S3} = pick_blocks(a,1,S2),
+    Block = <<0:131072>>,
+    S4 = handle_block(a,0,0,Block,S3),
+    receive {'$gen_cast',{send,{cancel,0,0,16384}}} -> ok after 1000 -> ?assert(false) end,
+    ?assertEqual(S4,handle_block(Me,0,0,Block,S4)),
+    ?assertEqual(S,serve(Me,8,0,1,S)),
+    ?assertEqual(S,serve(Me,0,0,16385,S)).
+
+announce_timeout_retry_test_() ->
+    {timeout, 30, fun announce_timeout_retry/0}.
+
+announce_timeout_retry() ->
+    {ok, _} = application:ensure_all_started(inets),
+    {ok, Listener} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+    {ok, Port} = inet:port(Listener),
+    Url = iolist_to_binary(["http://127.0.0.1:", integer_to_list(Port), "/announce"]),
+    S = #state{id = <<"retry">>, status = downloading, announce_urls = [Url],
+               peer_id = <<0:160>>, info_hash = <<1:160>>, left = 1, announce_key = 1},
+    try
+        {noreply, Started} = handle_info({announce, started}, S),
+        {ok, First} = gen_tcp:accept(Listener, 3000),
+        {ok, _} = gen_tcp:recv(First, 0, 2000),
+        %% Let the production httpc timeout expire, then advance just
+        %% the retry timer to avoid sleeping through the backoff.
+        Failed = receive
+            {announce_result, {error, {http_error, timeout}}} = Error -> Error
+        after 19000 -> error(no_timeout) end,
+        gen_tcp:close(First),
+        {noreply, Ready} = handle_info(Failed, Started),
+        ?assertNot(Ready#state.announce_in_flight),
+        ?assert(is_integer(erlang:cancel_timer(Ready#state.announce_timer))),
+        {noreply, Retry} = handle_info({announce, none}, Ready),
+        {ok, Second} = gen_tcp:accept(Listener, 3000),
+        {ok, _} = gen_tcp:recv(Second, 0, 2000),
+        Body = <<"d8:intervali120e5:peers0:e">>,
+        ok = gen_tcp:send(Second, ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
+                                    integer_to_list(byte_size(Body)), "\r\n\r\n", Body]),
+        gen_tcp:close(Second),
+        Success = receive
+            {announce_result, {ok, _}} = Result -> Result
+        after 2000 -> error(no_retry) end,
+        {noreply, Done} = handle_info(Success, Retry),
+        ?assertEqual(undefined, Done#state.announce_error),
+        ?assertEqual(120000, Done#state.interval),
+        ?assert(is_integer(erlang:cancel_timer(Done#state.announce_timer)))
+    after
+        gen_tcp:close(Listener)
+    end.
+
+announce_down_test() ->
+    Ref = make_ref(),
+    S = #state{status = downloading,id = <<"test">>,announce_ref = Ref,announce_in_flight = true},
+    {noreply,S1} = handle_info({'DOWN',Ref,process,self(),timeout},S),
+    ?assertNot(S1#state.announce_in_flight),
+    ?assertEqual(undefined,S1#state.announce_ref),
+    ?assert(is_integer(erlang:read_timer(S1#state.announce_timer))),
+    cancel_timer(S1#state.announce_timer).
+fleet_private_test() ->
+    Active = #state{status = downloading,metainfo = #{private => false}},
+    ?assert(fleet_allowed(Active)),
+    ?assertNot(fleet_allowed(Active#state{metainfo = undefined})),
+    ?assertNot(fleet_allowed(Active#state{metainfo = #{private => true}})),
+    ?assertNot(fleet_allowed(Active#state{status = paused})),
+    P = (new_peer({fleet,<<>>,undefined,0,<<>>},undefined))#{ready => true},
+    ?assertNot(nameable(P)),
+    ?assertEqual(1,fleet_count(#{self() => P})),
+    ?assertEqual(<<"-EDFL01-",0:96>>,edl_bt_listener:fleet_id(<<0:160>>)).
+
+-endif.

@@ -1,0 +1,6 @@
+{application, edl_mcp_core, [
+    {description, "Model Context Protocol message and tool schemas"},
+    {vsn, "0.1.0"},
+    {applications, [kernel, stdlib]},
+    {modules, []}
+]}.

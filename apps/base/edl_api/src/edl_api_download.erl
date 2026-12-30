@@ -13,9 +13,9 @@ allowed_methods(Req, State) ->
 
 resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
-    case edl_engine:status(Id) of
-        #{} = T ->
-            {true, Req, State#{torrent => T}};
+    case edl_api_tasks:resolve(Req,Id) of
+        {ok,Owner,T} ->
+            {true, Req, State#{owner => Owner,torrent => T}};
         {error, not_found} ->
             {false, Req, State};
         {error, Reason} ->
@@ -29,7 +29,7 @@ content_types_accepted(Req, State) ->
     {[{{<<"application">>, <<"json">>, '*'}, from_json}], Req, State}.
 
 to_json(Req, #{torrent := T} = State) ->
-    {json:encode(edl_api_json:download(T)), Req, State}.
+    {json:encode(T), Req, State}.
 
 from_json(Req0, #{torrent := _} = State) ->
     Id = cowboy_req:binding(id, Req0),
@@ -46,15 +46,8 @@ from_json(Req0, #{torrent := _} = State) ->
                                end, #{}, Map),
                     case maps:size(Limits) =:= 0 orelse valid_limits(Limits) of
                         true ->
-                            case edl_engine:set_limits(Id, Limits) of
-                                ok ->
-                                    case edl_engine:status(Id) of
-                                        #{} = Status ->
-                                            edl_api_json:reply(Req, State, 200,
-                                                               edl_api_json:download(Status));
-                                        {error, Reason} ->
-                                            edl_api_json:reply_error(Req, State, Reason)
-                                    end;
+                            case edl_api_tasks:run(maps:get(owner,State),Id,{limits,Limits}) of
+                                {ok,Status} -> edl_api_json:reply(Req,State,200,Status);
                                 {error, unsupported} ->
                                     edl_api_json:reply(Req, State, 400,
                                                        edl_api_json:error(<<"bandwidth limits apply to "
@@ -84,7 +77,7 @@ valid_limits(Limits) ->
 
 delete_resource(Req, State) ->
     Id = cowboy_req:binding(id, Req),
-    case edl_engine:remove(Id) of
+    case edl_api_tasks:run(maps:get(owner,State),Id,remove) of
         ok ->
             {true, Req, State};
         {error, not_found} ->

@@ -10,7 +10,7 @@
 -module(edl_rate_limit).
 
 
--export([allow/3, new/1, new/2, refund/3]).
+-export([allow/3, paced/2, wait_ms/2, new/1, new/2, refund/3]).
 
 -type state() :: unlimited | {pos_integer(), pos_integer(), number(), integer() | undefined}.
 -type limiter() :: state().
@@ -54,3 +54,13 @@ refund(unlimited, _Bytes, _NowMs) -> unlimited;
 refund({Rate, Capacity, Tokens, Last}, Bytes, NowMs) ->
     Elapsed = elapsed_ms(Last, NowMs),
     {Rate, Capacity, erlang:min(Capacity, Tokens + Bytes + Elapsed * Rate / 1000), NowMs}.
+
+%% Start BT request pacing with at most one second or one block of credit. A transfer
+%% must be able to make progress even at rates below one block/second.
+paced(Rate, Block) when Rate > 0, is_integer(Rate) ->
+    {Rate,max(Block,Rate),min(Block,Rate),undefined};
+paced(_,_) -> unlimited.
+
+%% Delay after a refused allow/3, rounded up to the next millisecond.
+wait_ms(unlimited,_) -> 0;
+wait_ms({Rate,_,Tokens,_},Bytes) -> max(1,ceil((Bytes-Tokens)*1000/Rate)).

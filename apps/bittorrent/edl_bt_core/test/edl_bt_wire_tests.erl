@@ -87,3 +87,12 @@ take_dht_port_test() ->
     %% a wrong body length is still malformed
     ?assertMatch({error, {malformed_message, 9}}, edl_bt_wire:take(<<2:32, 9:8, 68:8>>)),
     ok.
+
+allowed_fast_vector_test() ->
+    %% BEP-6 published vector, including a duplicate across digest words.
+    Hash = binary:copy(<<16#AA>>, 20),
+    List = edl_bt_wire:allowed_fast({80,4,4,200}, Hash, 1313),
+    ?assertEqual([1059,431,808,1217,287,376,1188,353,508], lists:sublist(List, 9)),
+    ?assertEqual(List, edl_bt_wire:allowed_fast({80,4,4,1}, Hash, 1313)),
+    ?assertEqual([0,1,2], lists:sort(edl_bt_wire:allowed_fast({80,4,4,1}, Hash, 3))),
+    ?assertEqual([], edl_bt_wire:allowed_fast({80,4,4,1}, Hash, 0)).

@@ -7,7 +7,7 @@
 -behaviour(cowboy_loop).
 -export([init/2, info/3, terminate/3]).
 
--define(PING_INTERVAL, 30000).
+-define(PING_INTERVAL, 15000).
 
 init(Req0, _Opts) ->
     case cowboy_req:method(Req0) of
@@ -34,7 +34,7 @@ init(Req0, _Opts) ->
     end.
 
 info({edl_event, Event}, Req, State) ->
-    Data = [<<"data: ">>, json:encode(Event), <<"\n\n">>],
+    Data = [<<"data: ">>, json:encode(edl_api_tasks:event(Event)), <<"\n\n">>],
     ok = cowboy_req:stream_body(iolist_to_binary(Data), nofin, Req),
     {ok, Req, State};
 info(ping, Req, State) ->

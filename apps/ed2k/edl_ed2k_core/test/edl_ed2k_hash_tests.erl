@@ -14,7 +14,8 @@ hash_check() ->
     ?assertEqual(16, byte_size(edl_ed2k_hash:root_hash(Data))),
     ?assertEqual(3, length(edl_ed2k_hash:aich_part_hashes(Data))),
     ?assertEqual(20, byte_size(edl_ed2k_hash:aich_root(Data))),
-    ?assertEqual((byte_size(Data) + 184319) div 184320,
+    %% Two full parts each end in a short leaf, followed by 123 bytes.
+    ?assertEqual(2 * 53 + 1,
                  length(edl_ed2k_hash:aich_blocks(Data))),
     ok.
 
@@ -181,3 +182,23 @@ md4_rfc1320_test() ->
     ok.
 
 %% Links are pasted by users: malformed input returns {error, _}, never raises.
+
+aich_vectors_test() ->
+    %% aMule CAICHHashTree, including odd left and right subtrees.
+    [?assertEqual(Hex, edl_hex:encode(edl_ed2k_hash:aich_root(binary:copy(<<"a">>, N))))
+     || {N, Hex} <- [
+        {1, <<"86f7e437faa5a7fce15d1ddcb9eaeaea377667b8">>},
+        {184320, <<"4263aaf08829a99f529ecef412abf2a8243332d6">>},
+        {368641, <<"16a9488e8bca77bee47f9b4711ceb327f7122d8d">>},
+        {921601, <<"332065d9200dd7f0be8d5658634b1d3b716aba03">>},
+        {10096641, <<"bf5c0ba2e1558797640fbaf1468a2b62f7505b9d">>}]],
+    ?assertEqual(54, length(edl_ed2k_hash:aich_blocks(binary:copy(<<0>>, 9728001)))).
+
+partial_bitfield_test() ->
+    Have = #{0 => true, 2 => true, 7 => true, 9 => true},
+    Bits = edl_ed2k_hash:status_bits(10*edl_ed2k_hash:part_size(),Have),
+    ?assertEqual(<<16#85,2>>,Bits),
+    ?assertEqual([0,2,7,9],[I || I <- lists:seq(0,16),edl_ed2k_hash:has_part(Bits,I)]),
+    ?assert(edl_ed2k_hash:has_part(all,42)),
+    ?assertNot(edl_ed2k_hash:has_part(<<>>,0)),
+    ?assertNot(edl_ed2k_hash:has_part(Bits,-1)).

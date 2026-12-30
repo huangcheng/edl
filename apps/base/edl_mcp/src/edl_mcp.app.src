@@ -1,0 +1,6 @@
+{application, edl_mcp, [
+    {description, "Model Context Protocol over Streamable HTTP"},
+    {vsn, "0.1.0"},
+    {applications, [kernel, stdlib, crypto, cowboy, edl_mcp_core, edl_engine]},
+    {modules, []}
+]}.

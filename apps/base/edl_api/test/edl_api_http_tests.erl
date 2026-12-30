@@ -27,7 +27,12 @@ api_test_() ->
          edl_api_test_support:rm_rf(Dir)
      end,
      fun({Dir, Port}) ->
-         [{"add, list, pause, resume, delete", {timeout, 30, fun() -> lifecycle(Port) end}},
+         [{"standalone placement and local folder browsing",fun() -> folders(Port,Dir) end},
+          {"list remains responsive during a large resume check",
+           {timeout,20,fun() -> checking_snapshot(Port,Dir) end}},
+          {"v2 magnet resumes from authenticated metadata", fun() -> v2_resume(Port, Dir) end},
+          {"ed2k URL downloads from a loopback share", {timeout, 20, fun() -> ed2k_transfer(Port, Dir) end}},
+          {"add, list, pause, resume, delete", {timeout, 30, fun() -> lifecycle(Port) end}},
           {"error responses", {timeout, 30, fun() -> errors(Port) end}},
           {"cross-origin mutation is rejected", {timeout, 30, fun() -> csrf(Port) end}},
           {"errors use the documented status codes", {timeout, 30, fun() -> status_codes(Port) end}},
@@ -45,6 +50,7 @@ api_test_() ->
           {"remove drops a URL download's resume state", {timeout, 30, fun() -> remove_drops_state(Port, Dir) end}},
           {"auth, CORS, OpenAPI, files, config, limits",
            {timeout, 30, fun() -> api_features(Port) end}},
+          {"SSE applies the configured API authentication", fun() -> sse_auth(Port) end},
           {"SSE carries the state transitions of a magnet with cached metadata",
            {timeout, 30, fun() -> sse_transitions(Port) end}},
           {"review follow-ups: wildcard CORS, proxy host, credentials, magnet add",
@@ -60,7 +66,11 @@ ftp_download(Port) ->
     {FtpPort, Listen, DataListen, Server} = start_ftp_server(Data),
     try
         Url = <<"ftp://127.0.0.1:", (integer_to_binary(FtpPort))/binary, "/file.bin">>,
-        Body = json:encode(#{<<"url">> => Url}),
+        Digest = edl_hex:encode(crypto:hash(sha256,Data)),
+        Bad = json:encode(#{<<"url">> => Url,<<"mirrors">> => [<<"https://example.invalid/">>]}),
+        {400,#{<<"error">> := _}} = post(Port,"/api/downloads","application/json",Bad,[]),
+        Body = json:encode(#{<<"url">> => Url,<<"checksum">> => <<"sha256:",Digest/binary>>,
+                             <<"seed_to_fleet">> => false}),
         {201, #{<<"id">> := Id}} =
             post(Port, "/api/downloads", "application/json", Body, []),
         ok = wait_ftp_complete(Port, Id, 200),
@@ -68,7 +78,16 @@ ftp_download(Port) ->
                 <<"dir">> := Dir, <<"name">> := Name}} =
             get(Port, "/api/downloads/" ++ binary_to_list(Id)),
         {ok, Data} = file:read_file(filename:join(Dir, Name)),
-        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id))
+        {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)),
+        Secure = binary:replace(Url,<<"ftp://">>,<<"ftps://">>),
+        {201, #{<<"id">> := SecureId}} = post(Port, "/api/downloads", "application/json",
+                                               json:encode(#{url => Secure}), []),
+        ?assertNotEqual(Id,SecureId),
+        ok = wait_state(Port,SecureId,<<"error">>,50),
+        Path = "/api/downloads/" ++ binary_to_list(SecureId),
+        {200, #{<<"protocol">> := <<"ftp">>, <<"error">> := Error}} = get(Port,Path),
+        ?assertNotEqual(nomatch,binary:match(Error,<<"auth_tls_refused">>)),
+        {204,_} = delete(Port,Path)
     after
         gen_tcp:close(Listen),
         gen_tcp:close(DataListen),
@@ -128,6 +147,7 @@ ftp_loop(Sock, Data, DataListen, DataPort) ->
                      <<"\n">>, <<>>, [global]),
             [Command | _Args] = string:split(Line, " ", leading),
             case string:uppercase(Command) of
+                <<"AUTH">> -> gen_tcp:send(Sock, "502 not implemented\r\n");
                 <<"USER">> -> gen_tcp:send(Sock, "331 password required\r\n");
                 <<"PASS">> -> gen_tcp:send(Sock, "230 logged in\r\n");
                 <<"TYPE">> -> gen_tcp:send(Sock, "200 ok\r\n");
@@ -347,11 +367,23 @@ api_features(Port) ->
     ?assert(maps:is_key(<<"/api/config">>, maps:get(<<"paths">>, OpenApi))),
     ?assert(maps:is_key(<<"/api/downloads/{id}/files">>, maps:get(<<"paths">>, OpenApi))),
 
+    ?assert(maps:is_key(<<"/api/fleet/nodes/{id}/fs">>, maps:get(<<"paths">>, OpenApi))),
+    #{<<"components">> := #{<<"schemas">> := #{<<"AddDownload">> := #{<<"properties">> := Props}}}} = OpenApi,
+    [?assert(maps:is_key(K,Props)) || K <- [<<"seed_to_fleet">>,<<"mirrors">>,<<"checksum">>,<<"node">>,<<"node_labels">>]],
+    [begin
+        Payload = json:encode(Fields#{url => <<"https://example.invalid/file">>}),
+        {400,#{<<"error">> := _}} = post(Port,"/api/downloads","application/json",Payload,[])
+    end || Fields <- [#{seed_to_fleet => 1},#{mirrors => []},#{mirrors => [false]},#{mirrors => [<<"ftp://example.invalid/">>]},
+                      #{mirrors => lists:duplicate(9,<<"https://example.invalid/">>)},
+                      #{checksum => <<"sha256:short">>},#{checksum => 123}]],
     %% Global config round-trip.
     {200, _} = get(Port, "/api/config"),
     {200, #{<<"max_download_rate">> := 10}} =
         patch(Port, "/api/config", #{<<"max_download_rate">> => 10,
                                      <<"max_upload_rate">> => 20}),
+    {400, #{<<"error">> := _}} = patch(Port, "/api/config", #{<<"max_download_rate">> => -1}),
+    {400, #{<<"error">> := _}} = patch(Port, "/api/config", #{<<"remember_last_dir">> => 1}),
+    {200, #{<<"max_download_rate">> := 10, <<"max_upload_rate">> := 20}} = get(Port, "/api/config"),
     %% restore through the API: the session's config (not only the app env)
     %% is what downloads added later inherit
     {200, #{<<"max_download_rate">> := 0, <<"max_upload_rate">> := 0}} =
@@ -393,7 +425,10 @@ api_features(Port) ->
                       [{body_format, binary}]),
     ?assertEqual({"access-control-allow-origin", "http://app.example"},
                  lists:keyfind("access-control-allow-origin", 1, CorsHeaders)),
-    application:unset_env(edl_api, cors_origins).
+    application:unset_env(edl_api, cors_origins),
+    {ok, {{_,200,_}, PlainHeaders, _}} =
+        httpc:request(get, {Url, [{"origin","https://client.example"}]}, [], [{body_format,binary}]),
+    ?assertNot(lists:keymember("access-control-allow-origin", 1, PlainHeaders)).
 
 lifecycle(Port) ->
     TorrentBin = torrent(),
@@ -635,6 +670,11 @@ session_restart_url(Port) ->
         Url = <<"http://127.0.0.1:", (integer_to_binary(HPort))/binary, "/later.bin">>,
         {201, #{<<"id">> := Id}} =
             post(Port, "/api/downloads", "application/json", json:encode(#{<<"url">> => Url}), []),
+        %% The probe cannot complete while this listener is stalled.
+        %% An independent download must still complete through the API.
+        http_download(Port),
+        {200, #{<<"state">> := <<"connecting">>}} =
+            get(Port, "/api/downloads/" ++ binary_to_list(Id)),
         Session = whereis(edl_engine_session),
         exit(Session, kill),
         timer:sleep(500),
@@ -754,7 +794,8 @@ sse_transitions(Port) ->
                       {<<"download_added">>, undefined}, {<<"state_changed">>, <<"downloading">>},
                       {<<"download_removed">>, undefined}],
                      [{maps:get(<<"type">>, E), maps:get(<<"state">>, E, undefined)} || E <- Events]),
-        ?assert(lists:all(fun(E) -> maps:get(<<"id">>, E) =:= Id end, Events))
+        ?assert(lists:all(fun(E) -> maps:get(<<"id">>, E) =:= Id end, Events)),
+        ed2k_lifecycle(Port, ReqId)
     after
         httpc:cancel_request(ReqId, ?SSE_PROFILE),
         inets:stop(httpc, ?SSE_PROFILE)
@@ -833,4 +874,177 @@ decode(_Status, Body) ->
         json:decode(Body)
     catch
         _:_ -> #{}
+    end.
+
+ed2k_lifecycle(Port, ReqId) ->
+    Id = <<"a448017aaf21d8525fc10ae87aa6729d">>,
+    Link = <<"ed2k://|file|example.bin|3|", Id/binary, "|/">>,
+    Add = fun(Url) ->
+                  post(Port, "/api/downloads", "application/json", json:encode(#{url => Url}), [])
+          end,
+    {400, #{<<"error">> := _}} = Add(<<"ed2k://|file|bad|/">>),
+    {201, #{<<"id">> := Id}} = Add(Link),
+    Path = "/api/downloads/" ++ binary_to_list(Id),
+    {409, _} = Add(Link),
+    {200, #{<<"state">> := <<"downloading">>, <<"protocol">> := <<"ed2k">>,
+            <<"parts">> := 1, <<"parts_have">> := 0, <<"left">> := 3,
+            <<"sources">> := #{<<"total">> := 0}}} = get(Port, Path),
+    {404, _} = get(Port, Path ++ "/files"),
+    {200, _} = patch(Port, Path, #{<<"download_limit">> => 1, <<"upload_limit">> => 7}),
+    {200, #{<<"download_limit">> := 1, <<"upload_limit">> := 7,
+            <<"upload_rate">> := 0, <<"download_rate">> := 0}} = get(Port, Path),
+    {200, _} = post(Port, Path ++ "/pause", "application/json", <<"{}">>, []),
+    {200, #{<<"state">> := <<"paused">>}} = get(Port, Path),
+    {200, _} = post(Port, Path ++ "/resume", "application/json", <<"{}">>, []),
+    {200, #{<<"state">> := <<"downloading">>}} = get(Port, Path),
+    {204, _} = delete(Port, Path),
+    {404, _} = get(Port, Path),
+    Events = sse_events(ReqId, [], 500),
+    ?assertEqual([{<<"download_added">>, undefined}, {<<"state_changed">>, <<"paused">>},
+                  {<<"state_changed">>, <<"downloading">>}, {<<"download_removed">>, undefined}],
+                 [{maps:get(<<"type">>, E), maps:get(<<"state">>, E, undefined)} ||
+                     E = #{<<"protocol">> := <<"ed2k">>} <- Events, maps:get(<<"id">>, E) =:= Id]).
+
+ed2k_transfer(Port, Dir) ->
+    Hash = edl_md4:hash(<<"abc">>),
+    Id = edl_hex:encode(Hash),
+    Source = filename:join(Dir, <<"seed.bin">>),
+    ok = file:write_file(Source, <<"abc">>),
+    {ok, Share} = edl_ed2k_share:start_link(#{name => undefined}),
+    try
+        ok = edl_ed2k_share:add_file(Share, #{name => <<"seed.bin">>, size => 3,
+                                             path => Source, hash => Hash, hashset => []}),
+        {ok, Listen} = edl_ed2k_listen:start_link(#{name => undefined, share => Share,
+                                                   ip => {127,0,0,1}, port => 0}),
+        try
+            Tcp = integer_to_binary(edl_ed2k_listen:port(Listen)),
+            Url = <<"ed2k://|file|received.bin|3|", Id/binary,
+                    "|h=VGMT4NSHA2AWVOR6EVYXQUGCNSONBWE5|/|sources,127.0.0.1:", Tcp/binary, "|/">>,
+            {201, #{<<"id">> := Id}} = post(Port, "/api/downloads", "application/json",
+                                            json:encode(#{url => Url, dir => Dir}), []),
+            Path = "/api/downloads/" ++ binary_to_list(Id),
+            try
+                ok = wait_state(Port, Id, <<"seeding">>, 100),
+                {200, #{<<"parts_have">> := 1, <<"left">> := 0,
+                        <<"downloaded">> := 3}} = get(Port, Path),
+                ?assertEqual({ok, <<"abc">>}, file:read_file(filename:join(Dir, <<"received.bin">>)))
+            after
+                {204, _} = delete(Port, Path)
+            end
+        after
+            edl_ed2k_listen:stop(Listen)
+        end
+    after
+        edl_ed2k_share:stop(Share)
+    end.
+
+v2_resume(Port, Dir) ->
+    {ok, StateDir} = application:get_env(edl_engine, state_dir),
+    Name = <<"verified.bin">>,
+    Data = <<"v2 payload">>,
+    File = #{<<"length">> => byte_size(Data), <<"pieces root">> => crypto:hash(sha256,Data)},
+    Raw = edl_bt_bencode:encode_bin(#{<<"meta version">> => 2, <<"name">> => Name,
+        <<"piece length">> => 16384, <<"file tree">> => #{Name => #{<<>> => File}}}),
+    Id = edl_hex:encode(crypto:hash(sha256,Raw)),
+    Short = binary:part(Id,0,40),
+    FileName = filename:join(StateDir, <<Id/binary, ".info">>),
+    ok = filelib:ensure_dir(FileName),
+    ok = file:write_file(FileName, Raw),
+    ok = file:write_file(filename:join(Dir,Name), Data),
+    Magnet = <<"magnet:?xt=urn:btmh:1220", Id/binary>>,
+    {201, #{<<"id">> := Id}} = post(Port, "/api/downloads", "application/json",
+                                    json:encode(#{magnet => Magnet, dir => Dir}), []),
+    Path = "/api/downloads/" ++ binary_to_list(Id),
+    try
+        ok = wait_state(Port, Id, <<"seeding">>, 50),
+        ?assertMatch({200, #{<<"info_hash">> := Short, <<"info_hash_v2">> := Id,
+                              <<"meta_version">> := 2, <<"left">> := 0}}, get(Port, Path))
+    after
+        {204, _} = delete(Port, Path)
+    end.
+
+sse_auth(Port) ->
+    Url = "http://localhost:" ++ integer_to_list(Port) ++ "/api/events",
+    Value = edl_hex:encode(crypto:strong_rand_bytes(24)),
+    {ok,_} = inets:start(httpc, [{profile,?SSE_PROFILE}]),
+    application:set_env(edl_api,auth_token,Value),
+    try
+        {ok,{{_,401,_},_,_}} = httpc:request(get,{Url,[]},[{timeout,2000}],[],?SSE_PROFILE),
+        Auth = [{"authorization","Bearer " ++ binary_to_list(Value)}],
+        {ok,Id} = httpc:request(get,{Url,Auth},[],[{sync,false},{stream,self}],?SSE_PROFILE),
+        receive
+            {http,{Id,stream_start,_}} -> ok;
+            {http,{Id,stream_start,_,_}} -> ok
+        after 2000 -> error(no_authenticated_stream)
+        end,
+        httpc:cancel_request(Id,?SSE_PROFILE)
+    after
+        application:unset_env(edl_api,auth_token),
+        inets:stop(httpc,?SSE_PROFILE)
+    end.
+
+checking_snapshot(Port,Dir) ->
+    %% A sparse file with 128 MiB of known content keeps the real verifier
+    %% busy without a test hook or a large fixture in the repository.
+    PL = 1048576,
+    Size = PL * 128,
+    Name = <<"checking.bin">>,
+    {ok,F} = file:open(filename:join(Dir,Name),[raw,binary,write]),
+    ok = file:pwrite(F,Size-1,<<0>>),
+    ok = file:close(F),
+    Hash = crypto:hash(sha,<<0:(PL*8)>>),
+    Info = #{<<"piece length">> => PL,<<"length">> => Size,<<"name">> => Name,
+             <<"pieces">> => binary:copy(Hash,128)},
+    Torrent = edl_bt_bencode:encode_bin(#{<<"info">> => Info}),
+    Body = json:encode(#{dir => Dir,torrent => base64:encode(Torrent)}),
+    {201,#{<<"id">> := Id}} = post(Port,"/api/downloads","application/json",Body,[]),
+    try
+        {200,#{<<"downloads">> := List}} = get(Port,"/api/downloads"),
+        ?assertEqual([<<"checking">>],[State || #{<<"id">> := I,<<"state">> := State} <- List, I =:= Id]),
+        await_verified(Id,300)
+    after delete(Port,"/api/downloads/" ++ binary_to_list(Id)) end.
+
+await_verified(_,0) -> error(check_timeout);
+await_verified(Id,N) ->
+    case edl_engine:status(Id) of
+        #{state := seeding,have := 128} -> ok;
+        #{state := checking} -> timer:sleep(40),await_verified(Id,N-1);
+        _ -> error(check_failed)
+    end.
+
+folders(Port,Dir) ->
+    [begin
+        {503,#{<<"error">> := <<"fleet_disabled">>}} = get(Port,Path)
+     end || Path <- ["/api/fleet","/api/fleet/nodes","/api/fleet/nodes/a","/api/fleet/tokens"]],
+    Body = json:encode(#{url => <<"https://example.invalid/file">>,node => <<"unknown">>}),
+    {400,#{<<"error">> := <<"fleet_disabled">>}} = post(Port,"/api/downloads","application/json",Body,[]),
+    Root = filename:join(Dir,<<"browse">>),
+    Child = filename:join(Root,<<"child">>),
+    Link = filename:join(Root,<<"escape">>),
+    ok = file:make_dir(Root),
+    ok = file:make_dir(Child),
+    ok = file:write_file(filename:join(Root,<<"file">>),<<"fixture">>),
+    application:set_env(edl_fleet,fs_roots,[Root]),
+    Browse = fun(P) -> get(Port,"/api/fs?path=" ++ binary_to_list(uri_string:quote(P))) end,
+    try
+        {200,#{<<"roots">> := [Canonical]}} = get(Port,"/api/fs"),
+        {200,#{<<"parent">> := null,<<"entries">> := [#{<<"name">> := <<"child">>,<<"dir">> := true},
+                                                        #{<<"name">> := <<"file">>,<<"dir">> := false}]}} = Browse(Root),
+        {200,#{<<"parent">> := Canonical}} = Browse(Child),
+        {400,_} = Browse(<<"relative">>),
+        {400,_} = Browse(filename:join(Root,<<"..">>)),
+        {403,_} = Browse(Dir),
+        {404,_} = Browse(filename:join(Root,<<"missing">>)),
+        case file:make_symlink(Dir,Link) of
+            ok ->
+                try {403,_} = Browse(Link)
+                after file:delete(Link) end;
+            {error,eperm} -> ok;
+            {error,enotsup} -> ok
+        end,
+        application:set_env(edl_fleet,fs_max_entries,1),
+        {200,#{<<"entries">> := [_],<<"truncated">> := true}} = Browse(Root)
+    after
+        application:unset_env(edl_fleet,fs_roots),
+        application:unset_env(edl_fleet,fs_max_entries)
     end.

@@ -106,6 +106,8 @@ handle_call(messages, _From, S) ->
     {reply, lists:reverse(S#state.messages), S};
 handle_call(clear, _From, S) ->
     {reply, ok, S#state{messages = []}};
+handle_call({push_latest,Msg},_,#state{conns = [Sock|_]} = S) ->
+    {reply,gen_tcp:send(Sock,edl_ed2k_wire:encode(Msg)),S};
 handle_call({push, Msg}, _From, S) ->
     Frame = edl_ed2k_wire:encode(Msg),
     lists:foreach(fun(Sock) -> _ = try gen_tcp:send(Sock, Frame) catch _:_ -> ok end end, S#state.conns),

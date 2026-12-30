@@ -1,7 +1,7 @@
 %% Peer wire protocol codec (BEP-3): handshake and length-prefixed messages.
 -module(edl_bt_wire).
 
--export([encode_handshake/3, decode_handshake/1, encode/1, take/1]).
+-export([encode_handshake/3, decode_handshake/1, encode/1, take/1, fast/1, allowed_fast/3]).
 
 -define(PROTOCOL_ID, <<"BitTorrent protocol">>).
 -define(MAX_FRAME, 4194304). %% 4 MiB; no legitimate v1 message is larger
@@ -63,8 +63,17 @@ encode({dht_port, Port}) when is_integer(Port), Port >= 0, Port =< 65535 ->
     <<3:32, 9:8, Port:16>>;
 encode({extended, ExtId, Payload}) ->
     <<(byte_size(Payload) + 2):32, 20:8, ExtId:8, Payload/binary>>;
+encode({hash_request, Request}) -> hash_message(21, Request, <<>>);
+encode({hashes, Request, Nodes}) -> hash_message(22, Request, iolist_to_binary(Nodes));
+encode({hash_reject, Request}) -> hash_message(23, Request, <<>>);
 encode(Other) ->
     erlang:error({not_encodable, Other}).
+
+hash_message(Id, {Root, Base, Index, Count, Proof}, Bytes) when byte_size(Root) =:= 32 ->
+    {ok, N} = edl_bt_v2_hash:request(Base, Index, Count, Proof),
+    true = case Id of 22 -> byte_size(Bytes) =:= 32 * N; _ -> Bytes =:= <<>> end,
+    <<(49 + byte_size(Bytes)):32, Id, Root/binary, Base:32, Index:32, Count:32,
+      Proof:32, Bytes/binary>>.
 
 %% Extract one message from a receive buffer.
 %% Returns {ok, Msg, Rest}, `more` when the buffer holds no full frame, or
@@ -97,10 +106,40 @@ take(<<Len:32, Body:Len/binary, Rest/binary>>) when Len >= 1 ->
         <<16:8, Index:32, Begin:32, Length:32>> -> {ok, {reject, Index, Begin, Length}, Rest};
         <<17:8, Index:32>> -> {ok, {allowed_fast, Index}, Rest};
         <<20:8, ExtId:8, Payload/binary>> -> {ok, {extended, ExtId, Payload}, Rest};
-        <<Id:8, _/binary>> when Id >= 0, Id =< 17 ->
+        <<Id, Root:32/binary, Base:32, Index:32, Count:32, Proof:32, Bytes/binary>>
+          when Id >= 21, Id =< 23 ->
+            Req = {Root, Base, Index, Count, Proof},
+            case edl_bt_v2_hash:request(Base, Index, Count, Proof) of
+                {ok, _} when Id =:= 21, Bytes =:= <<>> -> {ok, {hash_request, Req}, Rest};
+                {ok, _} when Id =:= 23, Bytes =:= <<>> -> {ok, {hash_reject, Req}, Rest};
+                {ok, N} when Id =:= 22, byte_size(Bytes) =:= 32 * N ->
+                    {ok, {hashes, Req, [H || <<H:32/binary>> <= Bytes]}, Rest};
+                _ -> {error, {malformed_message, Id}}
+            end;
+        <<Id:8, _/binary>> when Id =< 17; Id >= 21, Id =< 23 ->
             {error, {malformed_message, Id}};
         <<Id:8, _/binary>> ->
             {error, {unknown_message, Id}}
     end;
 take(_) ->
     more.
+
+%% BEP-6, sections "Signaling" and "Allowed Fast Set". Interpret the
+%% masked IPv4 address and each of the five digest words in network order.
+fast(<<_:56, Last>>) -> Last band 4 =/= 0;
+fast(_) -> false.
+
+allowed_fast({A,B,C,_}, <<Hash:20/binary>>, Count) when Count > 0 ->
+    allowed(<<A,B,C,0,Hash/binary>>, Count, min(Count, 10), []);
+allowed_fast(_, _, _) -> [].
+
+allowed(_, _, K, Acc) when length(Acc) =:= K -> lists:reverse(Acc);
+allowed(Input, Count, K, Acc) ->
+    Digest = crypto:hash(sha, Input),
+    Next = lists:foldl(fun(I, Set) ->
+        case length(Set) =:= K orelse lists:member(I, Set) of
+            true -> Set;
+            false -> [I | Set]
+        end
+    end, Acc, [N rem Count || <<N:32>> <= Digest]),
+    allowed(Digest, Count, K, Next).

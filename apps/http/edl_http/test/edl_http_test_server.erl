@@ -152,10 +152,13 @@ reply_1(Sock, 'GET', Headers, State) ->
                         {Start, End} when Start =< End ->
                             Len = End - Start + 1,
                             Hdrs = ["HTTP/1.1 206 Partial Content\r\n",
-                                    "Content-Range: bytes ", integer_to_list(Start), "-", integer_to_list(End),
+                                    "Content-Range: bytes ", integer_to_list(Start+maps:get(shift,Opts,0)), "-", integer_to_list(End),
                                     "/", integer_to_list(Total), "\r\n",
                                     "Content-Length: ", integer_to_list(Len), "\r\n",
-                                    "ETag: ", quote(maps:get(etag, State)), "\r\n",
+                                    case maps:get(omit_tag,Opts,false) of
+                                        true -> [];
+                                        false -> ["ETag: ",quote(maps:get(etag, State)), "\r\n"]
+                                    end,
                                     "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"],
                             send_body(Sock, Data, Start, Len, Hdrs, Opts),
                             hit(State, {range, Start, End});
@@ -186,10 +189,14 @@ head_headers(State, Total) ->
                        {true, false} -> "bytes";
                        _ -> "none"
                    end,
+    ETag = case maps:get(omit_tag,Opts,false) of
+        true -> [];
+        false -> ["ETag: ",quote(maps:get(etag, State)),"\r\n"]
+    end,
     ["HTTP/1.1 ", Status, "\r\n", Length,
      Extra,
-     "ETag: ", quote(maps:get(etag, State)),
-     "\r\nAccept-Ranges: ", AcceptRanges, "\r\nConnection: close\r\n\r\n"].
+     ETag,
+     "Accept-Ranges: ", AcceptRanges, "\r\nConnection: close\r\n\r\n"].
 
 %% No Content-Length: the size is only known once the body ends, so the
 %% download runs in single-stream mode and httpc decodes the framing.
@@ -214,7 +221,11 @@ send_body(Sock, Data, Start, Len, Hdrs, Opts) ->
                _ -> Full
            end,
     gen_tcp:send(Sock, Hdrs),
-    case maps:get(halves, Opts, 0) of
+    Delay = case maps:get(delay_from, Opts, 0) =< Start of
+                true -> maps:get(halves, Opts, 0);
+                false -> 0
+            end,
+    case Delay of
         0 ->
             case maps:get(chunk, Opts, undefined) of
                 undefined -> gen_tcp:send(Sock, Body);

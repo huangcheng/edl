@@ -1,0 +1,128 @@
+%% Ranch owns admission and the connection cap. Each session is the sole
+%% socket owner. The fixed deadline is never extended by a partial frame.
+-module(edl_fleet_session).
+-behaviour(ranch_protocol).
+-export([start_link/4,send/3,receive_frame/2]).
+
+start_link(Ref,_,_,Opts) ->
+    {ok,spawn_link(fun() -> accept(Ref,Opts) end)}.
+
+accept(Ref,Opts) ->
+    case ranch:handshake(Ref) of
+        {ok,S} ->
+            try
+                {ok,Der} = ssl:peercert(S),
+                Cert = binary:encode_hex(crypto:hash(sha256,Der),lowercase),
+                case receive_frame(S,10000) of
+                    {ok,hello,H} -> join(S,H,Cert,Opts);
+                    {ok,Type,M} when Type =:= relay_open; Type =:= relay_ready ->
+                        edl_fleet_relay:attach(S,Cert,Type,M);
+                    _ -> bad_frame(S)
+                end
+            catch _:_ -> ok
+            after ssl:close(S) end;
+        _ -> ok
+    end.
+
+join(S,H,Cert,#{interval := Interval,timeout := Timeout} = Opts) ->
+    Ref = monitor(process,edl_fleet_registry),
+    case edl_fleet_registry:call({admit,H,Cert}) of
+        {ok,Drained} ->
+            Id = maps:get(<<"node_id">>,H),
+            {ok,{IP,_}} = ssl:peername(S),
+            ok = edl_fleet_registry:call({frame,Id,address,IP}),
+            ok = send(S,admitted,#{<<"session_id">> => binary:encode_hex(crypto:strong_rand_bytes(16)),
+                                  <<"heartbeat_interval">> => Interval,<<"heartbeat_timeout">> => Timeout}),
+            case Drained of true -> ok = send(S,drain,empty); false -> ok end,
+            ok = ssl:setopts(S,[{active,once}]),
+            erlang:send_after(Interval*1000,self(),beat),
+            loop(S,Id,Ref,Opts,now_ms(),<<>>);
+        {error,Reason} -> send(S,rejected,#{<<"reason">> => atom_to_binary(Reason)})
+    end.
+
+now_ms() -> erlang:monotonic_time(millisecond).
+
+loop(S,Id,Ref,#{interval := I,timeout := T} = Opts,Last,Buf) ->
+    receive
+        {ssl,S,Data} ->
+            case frames(S,Id,<<Buf/binary,Data/binary>>,Last) of
+                {ok,Rest,Seen} ->
+                    ok = ssl:setopts(S,[{active,once}]),
+                    loop(S,Id,Ref,Opts,Seen,Rest);
+                error -> bad_frame(S)
+            end;
+        beat ->
+            case now_ms()-Last < T*1000 of
+                true ->
+                    ok = send(S,ping,empty),
+                    erlang:send_after(I*1000,self(),beat),
+                    loop(S,Id,Ref,Opts,Last,Buf);
+                false -> ok
+            end;
+        {request,Type,Msg} ->
+            ok = send(S,Type,Msg),
+            loop(S,Id,Ref,Opts,Last,Buf);
+        Action when Action =:= drain; Action =:= undrain ->
+            ok = send(S,Action,empty),
+            loop(S,Id,Ref,Opts,Last,Buf);
+        {'DOWN',Ref,process,_,_} -> ok;
+        revoke -> ok;
+        {ssl_closed,S} -> ok;
+        {ssl_error,S,_} -> ok
+    after max(0,T*1000-(now_ms()-Last)) -> ok end.
+
+frames(S,Id,Buf,Last) ->
+    case edl_fleet_wire:decode(Buf) of
+        more -> {ok,Buf,Last};
+        {ok,ping,empty,Rest} -> ok = send(S,pong,empty),frames(S,Id,Rest,Last);
+        {ok,pong,empty,Rest} ->
+            Now = now_ms(),
+            case Now-Last >= 500 of
+                true -> gen_server:cast(edl_fleet_registry,{seen,Id,self()});
+                false -> ok
+            end,
+            frames(S,Id,Rest,Now);
+        {ok,Type,Msg,Rest} when Type =:= peers; Type =:= authorize ->
+            case edl_fleet_registry:call({frame,Id,Type,Msg}) of
+                {ok,Reply} -> ok = send(S,Type,Reply),frames(S,Id,Rest,Last);
+                _ -> error
+            end;
+        {ok,event,#{<<"type">> := Special},_}
+          when Special =:= <<"node_revoked">>; Special =:= <<"delegate_lost">> -> error;
+        {ok,Type,Msg,Rest} when Type =:= task_list; Type =:= snapshot; Type =:= event; Type =:= op_reply ->
+            case edl_fleet_registry:call({frame,Id,Type,Msg}) of
+                ok -> frames(S,Id,Rest,Last);
+                _ -> error
+            end;
+        _ -> error
+    end.
+
+bad_frame(S) ->
+    send(S,error,#{<<"code">> => <<"invalid_frame">>,<<"message">> => <<"Invalid control frame">>}).
+
+send(S,Type,Payload) ->
+    case edl_fleet_wire:encode(Type,Payload) of
+        {ok,B} -> ssl:send(S,B);
+        Error -> Error
+    end.
+
+receive_frame(S,Timeout) ->
+    End = now_ms()+Timeout,
+    case ssl:recv(S,8,Timeout) of
+        {ok,<<_:16,0:16,N:32>> = Header} when N =< 65536 ->
+            case N of
+                0 -> parse(Header);
+                _ ->
+                    case ssl:recv(S,N,max(0,End-now_ms())) of
+                        {ok,Body} -> parse(<<Header/binary,Body/binary>>);
+                        Err -> Err
+                    end
+            end;
+        _ -> {error,bad_frame}
+    end.
+
+parse(B) ->
+    case edl_fleet_wire:decode(B) of
+        {ok,Type,Payload,<<>>} -> {ok,Type,Payload};
+        _ -> {error,bad_frame}
+    end.

@@ -73,7 +73,26 @@ udp_announce(Url, Params) ->
     end.
 
 udp_exchange(Host, Port, Params) ->
-    case gen_udp:open(0, [binary, {active, false}]) of
+    %% Some resolvers map an IPv6 loopback literal to IPv4 when asked
+    %% for an A record. Preserve literal families before resolving names.
+    case inet:parse_address(Host) of
+        {ok, Ip} when tuple_size(Ip) =:= 8 -> udp_socket(inet6, Ip, Port, Params);
+        {ok, Ip} -> udp_socket(inet, Ip, Port, Params);
+        _ -> udp_resolve(Host, Port, Params)
+    end.
+
+udp_resolve(Host, Port, Params) ->
+    case inet:getaddr(Host, inet) of
+        {ok, Ip} -> udp_socket(inet, Ip, Port, Params);
+        _ ->
+            case inet:getaddr(Host, inet6) of
+                {ok, Ip6} -> udp_socket(inet6, Ip6, Port, Params);
+                Error -> Error
+            end
+    end.
+
+udp_socket(Family, Host, Port, Params) ->
+    case gen_udp:open(0, [Family, binary, {active, false}]) of
         {ok, Sock} ->
             try
                 udp_connect(Sock, Host, Port, Params)
@@ -103,7 +122,9 @@ udp_send_announce(Sock, Host, Port, ConnId, Params) ->
     Req = maps:merge(Params, #{connection_id => ConnId, transaction_id => TId}),
     case gen_udp:send(Sock, Host, Port, edl_bt_udp:announce_request(Req)) of
         ok ->
-            recv_matching(Sock, TId, 8000, fun edl_bt_udp:parse_announce/2);
+            Family = case tuple_size(Host) of 8 -> inet6; _ -> inet end,
+            recv_matching(Sock, TId, 8000,
+                          fun(Bin,Id) -> edl_bt_udp:parse_announce(Bin, Id, Family) end);
         {error, Reason} ->
             {error, {udp_send, Reason}}
     end.

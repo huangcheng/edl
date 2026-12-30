@@ -1,7 +1,7 @@
 %% HTTP tracker announce: query building and response parsing (BEP-3, BEP-23).
 -module(edl_bt_tracker).
 
--export([announce_url/2, parse_response/1]).
+-export([announce_url/2, parse_response/1, peers6/1]).
 
 %% Build the announce URL. Params is a map; recognized keys:
 %%   info_hash, peer_id (binaries, percent-encoded byte-wise)
@@ -74,20 +74,26 @@ response(Dict) ->
         {ok, Reason} ->
             {error, {tracker_failure, Reason}};
         error ->
-            case peers(maps:get(<<"peers">>, Dict, [])) of
-                {ok, Peers} ->
+            case {peers(maps:get(<<"peers">>, Dict, [])), peers6(maps:get(<<"peers6">>,Dict,<<>>))} of
+                {{ok, V4}, {ok, V6}} ->
                     {ok, #{
-                        peers => Peers,
+                        peers => V4 ++ V6,
                         interval => interval(maps:get(<<"interval">>, Dict, 1800), 1800),
                         min_interval => interval(maps:get(<<"min interval">>, Dict, undefined), undefined),
                         seeders => maps:get(<<"complete">>, Dict, undefined),
                         leechers => maps:get(<<"incomplete">>, Dict, undefined),
                         warning => maps:get(<<"warning message">>, Dict, undefined)
                     }};
-                {error, _Reason} = Err ->
-                    Err
+                {{error,_} = Err,_} -> Err;
+                {_,Err} -> Err
             end
     end.
+
+%% BEP-7 and BEP-15 use the same network-order 18-byte endpoints.
+peers6(Bin) when is_binary(Bin), byte_size(Bin) rem 18 =:= 0 ->
+    {ok,[{{A,B,C,D,E,F,G,H},Port} ||
+             <<A:16,B:16,C:16,D:16,E:16,F:16,G:16,H:16,Port:16>> <= Bin, Port > 0]};
+peers6(_) -> {error,bad_peers6}.
 
 %% Tracker-supplied intervals are untrusted: accept only positive integers
 %% and cap at one day so a bogus value cannot reach timer arithmetic.
@@ -127,22 +133,15 @@ dict_peers([P | Rest], Acc) when is_map(P) ->
 dict_peers(_, _) ->
     {error, bad_peers}.
 
+parse_ip(<<$:, $:, _, _>> = Ip) ->
+    parse_text_ip(Ip);
 parse_ip(<<A:8, B:8, C:8, D:8>>) ->
     {ok, {A, B, C, D}};
-parse_ip(IpBin) when is_binary(IpBin) ->
-    case binary:split(IpBin, <<".">>, [global]) of
-        [A, B, C, D] ->
-            try
-                Octets = [binary_to_integer(X) || X <- [A, B, C, D]],
-                case lists:all(fun(N) -> N >= 0 andalso N =< 255 end, Octets) of
-                    true -> {ok, list_to_tuple(Octets)};
-                    false -> error
-                end
-            catch
-                _:_ -> error
-            end;
-        _ ->
-            error
-    end;
-parse_ip(_) ->
-    error.
+parse_ip(IpBin) when is_binary(IpBin) -> parse_text_ip(IpBin);
+parse_ip(_) -> error.
+
+parse_text_ip(Ip) ->
+    case inet:parse_strict_address(binary_to_list(Ip)) of
+        {ok,Addr} -> {ok,Addr};
+        _ -> error
+    end.

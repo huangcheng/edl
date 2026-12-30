@@ -96,7 +96,7 @@ init(Opts) ->
                            idle_timeout_ms => maps:get(idle_timeout_ms, Opts,
                                                        ?DEFAULT_IDLE_TIMEOUT_MS),
                            upload_rate => maps:get(upload_rate, Opts, 0)},
-                         maps:with([my_hash, my_id, my_port, nickname], Opts)),
+                         maps:with([my_hash, my_id, my_port, nickname, server, kad_node], Opts)),
             Self = self(),
             Acceptor = spawn_link(fun() -> accept_loop(Listen, Self) end),
             {ok, #state{listen = Listen, port = Actual, share = Share,

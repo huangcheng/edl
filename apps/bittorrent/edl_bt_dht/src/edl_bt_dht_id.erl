@@ -90,4 +90,6 @@ local({172, B, _, _}) when B >= 16, B =< 31 -> true;
 local({192, 168, _, _}) -> true;
 local({169, 254, _, _}) -> true;
 local({127, _, _, _}) -> true;
+local({0,0,0,0,0,0,0,1}) -> true;
+local({A,_,_,_,_,_,_,_}) when A band 16#FE00 =:= 16#FC00; A band 16#FFC0 =:= 16#FE80 -> true;
 local(_) -> false.

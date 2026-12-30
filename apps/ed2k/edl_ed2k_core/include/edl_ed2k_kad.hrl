@@ -77,6 +77,7 @@
 
 %% Kad entry tags (tags/FileTags.h)
 -define(TAG_KADMISCOPTIONS, <<16#F2>>).
+-define(TAG_BUDDYHASH, <<16#F8>>).
 -define(TAG_SERVERPORT, <<16#FA>>).
 -define(TAG_SERVERIP, <<16#FB>>).
 -define(TAG_SOURCEUPORT, <<16#FC>>).
@@ -95,3 +96,10 @@
 -define(SOURCETYPE_LARGE_DIRECT, 4).
 -define(SOURCETYPE_LARGE_FIREWALLED, 5).
 -define(SOURCETYPE_FIREWALLED_DIRECT_CALLBACK, 6).
+
+%% aMule src/include/protocol/kad/Constants.h and kademlia/kademlia/Defines.h
+-define(KADEMLIA_FIND_VALUE, 2).
+-define(KADEMLIA_STORE, 4).
+-define(KADEMLIA_FIND_NODE, 11).
+-define(KAD_K, 10).
+-define(KAD_ALPHA, 5).

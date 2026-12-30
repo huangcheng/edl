@@ -208,6 +208,38 @@ golden_callback_requested_test() ->
                  edl_ed2k_wire:decode_server(?OP_CALLBACKREQUESTED,
                                              <<10, 0, 0, 5, 16#36, 16#12, 0, ?UH/binary>>)).
 
+secure_ident_test() ->
+    Cases = [{{sec_ident,2,16#12345678},16#87,<<2,120,86,52,18>>},
+             {{public_key,<<"abc">>},16#85,<<3,"abc">>},
+             {{signature,<<"abc">>,0},16#86,<<3,"abc">>},
+             {{signature,<<"abc">>,10},16#86,<<3,"abc",10>>}],
+    [begin
+         ?assertEqual(<<16#c5,(byte_size(B)+1):32/little,Op,B/binary>>,edl_ed2k_wire:encode(M)),
+         ?assertEqual({ok,M},edl_ed2k_wire:decode_client(emule,Op,B))
+     end || {M,Op,B} <- Cases],
+    [?assertMatch({error,_},edl_ed2k_wire:decode_client(emule,Op,B)) ||
+        {Op,B} <- [{16#87,<<3,1:32>>},{16#87,<<1,0:32>>},{16#85,<<81,0:648>>},
+                   {16#86,<<1,0,6>>},{16#86,<<2,1>>},{16#85,<<0>>}]],
+    ?assertEqual(<<"abc",4,3,2,1>>,edl_ed2k_crypt:challenge(<<"abc">>,16#01020304,0,0)),
+    ?assertEqual(<<"abc",4,3,2,1,8,7,6,5,20>>,
+                 edl_ed2k_crypt:challenge(<<"abc">>,16#01020304,20,16#05060708)).
+
+multi_sources_test() ->
+    Data = <<16#c5,21:32/little,16#92,1:128,16#83,4,0,0>>,
+    ?assertEqual(Data,edl_ed2k_wire:encode({multi_sources2,4,0,<<1:128>>})),
+    ?assertEqual({ok,{multi_sources2,4,0,<<1:128>>}},
+                 edl_ed2k_wire:decode_client(emule,16#92,<<1:128,16#83,4,0,0>>)),
+    ?assertError(function_clause,edl_ed2k_wire:encode({multi_sources2,0,0,<<1:128>>})).
+
+extended_callback_test() ->
+    Wire = <<16#e3,24:32/little,16#35,1,2,3,4,16#36,16#12,7,?UH/binary>>,
+    Message = {callback_requested,<<1,2,3,4>>,4662,7,?UH},
+    ?assertEqual(Wire,edl_ed2k_wire:encode(Message)),
+    <<_:6/binary,Body/binary>> = Wire,
+    ?assertEqual({ok,Message},edl_ed2k_wire:decode_server_full(?OP_CALLBACKREQUESTED,Body)),
+    [?assertMatch({error,_},edl_ed2k_wire:decode_server_full(?OP_CALLBACKREQUESTED,
+                                    binary:part(Body,0,N))) || N <- lists:seq(7,22)].
+
 golden_server_list_test() ->
     Expected = <<16#E3, 16#08, 16#00, 16#00, 16#00, 16#32, 16#01, 16#0A, 16#00, 16#00, 16#05, 16#35, 16#12>>,
     ?assertEqual(Expected, edl_ed2k_wire:encode({server_list, [{<<10, 0, 0, 5>>, 4661}]})),
@@ -568,3 +600,92 @@ server_round_trip(Msg) ->
     Bin = edl_ed2k_wire:encode(Msg),
     ?assertEqual({ok, Msg}, decode_server_frame(Bin)),
     Bin.
+
+source_exchange_test() ->
+    Hash = ?HASH,
+    Request = <<16#C5,20:32/little,16#83,4,0,0,Hash/binary>>,
+    Ask = {request_sources2, 4, 0, Hash},
+    ?assertEqual(Request, edl_ed2k_wire:encode(Ask)),
+    ?assertEqual({ok, Ask}, decode_client_frame(Request)),
+    User = ?UH,
+    Entry = {16#01020304, 4662, 0, 0, User, 0},
+    Response = <<16#C5,49:32/little,16#84,4,Hash/binary,1,0,
+                 4,3,2,1,16#36,16#12,0:48,User/binary,0>>,
+    Answer = {answer_sources2, 4, Hash, [Entry]},
+    ?assertEqual(Response, edl_ed2k_wire:encode(Answer)),
+    ?assertEqual({ok, Answer}, decode_client_frame(Response)),
+    ?assertMatch({error, _}, edl_ed2k_wire:decode_client(emule, 16#84, <<4,Hash/binary,1,0>>)),
+    ?assertMatch({error, _}, edl_ed2k_wire:decode_client(emule, 16#84, <<5,Hash/binary,0,0>>)),
+    Fifty = {answer_sources2, 4, Hash, lists:duplicate(50, Entry)},
+    ?assertEqual({ok, Fifty}, decode_client_frame(edl_ed2k_wire:encode(Fifty))),
+    ?assertException(error, _, edl_ed2k_wire:encode({answer_sources2, 4, Hash, lists:duplicate(51, Entry)})).
+
+legacy_source_vectors_test() ->
+    H = <<1:128>>,
+    Ask = <<16#C5,17:32/little,16#81,H/binary>>,
+    ?assertEqual(Ask,edl_ed2k_wire:encode({request_sources,H})),
+    ?assertEqual({ok,{request_sources,H}},decode_client_frame(Ask)),
+    Entry = {16#7F000001,4662,0,0,<<2:128>>,0},
+    Reply = <<16#C5,47:32/little,16#82,H/binary,1:16/little,1,0,0,127,16#36,16#12,0:48,2:128>>,
+    ?assertEqual(Reply,edl_ed2k_wire:encode({answer_sources,3,H,[Entry]})),
+    ?assertEqual({ok,{answer_sources,28,H,[Entry]}},decode_client_frame(Reply)),
+    Bad = <<16#C5,20:32/little,16#82,H/binary,1:16/little,0>>,
+    ?assertMatch({error,_},decode_client_frame(Bad)).
+
+hello_server_vector_test() ->
+    Msg = {hello,?HASH,7,4662,[],{<<1,2,3,4>>,4661}},
+    Expected = <<16#e3,34,0,0,0,1,16,(?HASH)/binary,7,0,0,0,54,18,0,0,0,0,1,2,3,4,53,18>>,
+    ?assertEqual(Expected,edl_ed2k_wire:encode(Msg)),
+    ?assertEqual({ok,Msg},decode_client_frame(Expected)),
+    <<_:5/binary,Op,Body/binary>> = Expected,
+    ?assertMatch({error,_},edl_ed2k_wire:decode_client(edonkey,Op,<<Body/binary,0>>)).
+
+obfuscation_vector_test() ->
+    ?assertEqual({ok,<<196,111,94,131,0,0,2,1,2>>},edl_ed2k_crypt:header(request,<<1,2>>)),
+    ?assertEqual({ok,<<196,111,94,131,0,0>>},edl_ed2k_crypt:header(response,<<>>)),
+    ?assertEqual({ok,255},edl_ed2k_crypt:parse(request,<<196,111,94,131,0,0,255>>)),
+    ?assertMatch({error,_},edl_ed2k_crypt:parse(response,<<196,111,94,131,1,0>>)),
+    ?assertMatch({error,_},edl_ed2k_crypt:header(request,<<0:2048>>)),
+    ?assertEqual([16#c5,16#d4,16#e3],[M || M<-lists:seq(0,255),edl_ed2k_crypt:plain(M)]).
+
+server_negotiation_vector_test() ->
+    ?assertEqual(<<4:768>>,edl_ed2k_crypt:server_public(<<2:128>>)),
+    ?assertEqual({ok,<<101,231,39,119,187,164,202,203,225,20,217,45,233,96,105,213>>,<<198,83,180,30,97,228,245,20,5,180,4,148,250,100,184,64>>},
+                 edl_ed2k_crypt:server_keys(<<8:768>>,<<2:128>>)),
+    ?assertMatch({error,_},edl_ed2k_crypt:server_keys(<<1:768>>,<<2:128>>)).
+
+kad_callback_test() ->
+    B = <<16#c5,1:32/little,16#a8>>,
+    ?assertEqual(B,edl_ed2k_wire:encode(kad_tcp_ack)),
+    ?assertEqual({ok,kad_tcp_ack},decode_client_frame(B)),
+    ?assertMatch({error,_},edl_ed2k_wire:decode_client(emule,16#a8,<<1>>)),
+    Reply = {firewalled_res,<<1,2,3,4>>},
+    Packet = <<16#e4,16#58,4,3,2,1>>,
+    ?assertEqual(Packet,edl_ed2k_kad:encode(Reply)),
+    ?assertEqual({ok,Reply},edl_ed2k_kad:decode(Packet)),
+    ?assertMatch({error,_},edl_ed2k_kad:decode(<<Packet/binary,0>>)).
+
+udp_check_test() ->
+    Msg = {kad_udp_check,16#1234,0,1},
+    Frame = <<16#c5,9:32/little,16#a7,16#34,16#12,0,0,1,0,0,0>>,
+    ?assertEqual(Frame,edl_ed2k_wire:encode(Msg)),
+    ?assertEqual({ok,Msg},decode_client_frame(Frame)),
+    ?assertMatch({error,_},edl_ed2k_wire:decode_client(emule,16#a7,<<0:64>>)),
+    B = <<16#e4,16#62,0,16#34,16#12>>,
+    %% Independent OpenSSL RC4 vector, no 1024-byte stream prefix.
+    Cipher = binary:decode_hex(<<"020203E5E20262E58E2E39A93F0E12D6AE910D6485">>),
+    ?assertEqual(Cipher,edl_ed2k_crypt:udp_wrap(1,2,<<16#b2,2,3>>,B)),
+    ?assertEqual({ok,B},edl_ed2k_crypt:udp_open(1,Cipher)),
+    ?assertEqual(error,edl_ed2k_crypt:udp_open(2,Cipher)),
+    ?assertEqual(error,edl_ed2k_crypt:udp_open(1,B)).
+
+buddy_callback_test() ->
+    Payload = <<1:128,2:128,4,3,2,1,54,18>>,
+    M = {buddy_callback,<<1:128>>,<<2:128>>,<<1,2,3,4>>,4662},
+    ?assertEqual(<<16#c5,39:32/little,16#99,Payload/binary>>,edl_ed2k_wire:encode(M)),
+    ?assertEqual({ok,M},edl_ed2k_wire:decode_client(emule,16#99,Payload)),
+    ?assertMatch({error,_},edl_ed2k_wire:decode_client(emule,16#99,<<1:128>>)),
+    [begin
+         ?assertEqual(<<16#c5,1:32/little,Op>>,edl_ed2k_wire:encode(Kind)),
+         ?assertEqual({ok,Kind},edl_ed2k_wire:decode_client(emule,Op,<<>>))
+     end || {Kind,Op} <- [{buddy_ping,16#9f},{buddy_pong,16#a0}]].

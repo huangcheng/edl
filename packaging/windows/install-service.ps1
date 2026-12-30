@@ -1,21 +1,25 @@
-# Install the edl release as a Windows service.
-# Run from an elevated PowerShell prompt after `rebar3 release`.
+# Run from an elevated prompt after building the Windows release.
 $ErrorActionPreference = "Stop"
-
 $Release = Join-Path $PSScriptRoot "..\..\_build\default\rel\edl"
-$WorkDir = Join-Path $Release "bin"
-$ServiceName = "edl"
-
-if (-not (Test-Path (Join-Path $WorkDir "edl.cmd"))) {
-    throw "release not found; run rebar3 release first"
+$Command = Join-Path $Release "bin\edl.cmd"
+$StartData = Join-Path $Release "releases\start_erl.data"
+if (-not (Test-Path -LiteralPath $Command -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $StartData -PathType Leaf)) {
+    throw "Build the Windows release with rebar3 release first."
 }
 
-& erlsrv add $ServiceName `
-    -Name "edl downloader" `
-    -WorkDir $WorkDir `
-    -ArgsFile (Join-Path $WorkDir "vm.args") `
-    -StartupType automatic `
-    -StopAction "stopProgram"
-if ($LASTEXITCODE -ne 0) { throw "erlsrv add failed" }
-
-& erlsrv start $ServiceName
+# relx registers the versioned display name and passes the correct boot
+# arguments, runtime, working directory and init:stop() action to erlsrv.
+$Version = ((Get-Content -LiteralPath $StartData -Raw).Trim() -split '\s+')[1]
+if ($Version -notmatch '^[a-zA-Z0-9._+-]+$') { throw "Invalid release version." }
+$DisplayName = "edl_$Version"
+if (Get-Service -DisplayName $DisplayName -ErrorAction SilentlyContinue) {
+    throw "This release is already installed."
+}
+& $Command install
+if ($LASTEXITCODE -ne 0) { throw "Service registration failed." }
+$Service = Get-Service -DisplayName $DisplayName
+Set-Service -Name $Service.Name -StartupType Automatic
+& $Command start
+if ($LASTEXITCODE -ne 0) { throw "Service start failed." }
+$Service.WaitForStatus("Running", [TimeSpan]::FromSeconds(30))

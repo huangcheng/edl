@@ -6,14 +6,28 @@
 
 -export([execute/2]).
 
+%% MCP always requires a bearer header, including on legacy GET streams.
+execute(Req, #{handler := edl_mcp_http} = Env) ->
+    Raw = application:get_env(edl_mcp,auth_token,application:get_env(edl_api,auth_token,undefined)),
+    case {token(Raw),cowboy_req:header(<<"authorization">>,Req)} of
+        {T,<<"Bearer ",Value/binary>>} when is_binary(T) ->
+            case secure_equal(Value,T) of
+                true -> {ok,Req,Env};
+                false -> unauthorized(Req)
+            end;
+        _ -> unauthorized(Req)
+    end;
 execute(Req, Env) ->
     case exempt(Req) of
         true ->
             {ok, Req, Env};
         false ->
-            case token() of
+            case token(application:get_env(edl_api, auth_token, undefined)) of
                 undefined ->
-                    {ok, Req, Env};
+                    case edl_fleet:role() of
+                        control -> unauthorized(Req);
+                        _ -> {ok,Req,Env}
+                    end;
                 misconfigured ->
                     unauthorized(Req);
                 Token ->
@@ -39,8 +53,8 @@ exempt(Req) ->
 %% as a string (sys.config style) is accepted; any other type is a
 %% misconfiguration that fails closed -- every request is refused rather
 %% than the API silently running without authentication.
-token() ->
-    case application:get_env(edl_api, auth_token, undefined) of
+token(Value) ->
+    case Value of
         undefined -> undefined;
         <<>> -> undefined;
         Token when is_binary(Token) -> Token;
@@ -57,9 +71,8 @@ token() ->
                                    "refusing all requests until it is fixed"),
                     misconfigured
             end;
-        Other ->
-            logger:warning("edl: edl_api.auth_token has an unsupported type (~0p); "
-                           "refusing all requests until it is fixed", [Other]),
+        _ ->
+            logger:warning("edl: invalid bearer token configuration"),
             misconfigured
     end.
 

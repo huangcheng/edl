@@ -24,7 +24,7 @@
 -behaviour(gen_server).
 
 -export([start_link/0, start_link/1]).
--export([add_node/2, add_node/3, announce/2, announce/3, announce/4, port/0, serving/2, serving/3,
+-export([add_node/2, add_node/3, announce/2, announce/3, announce/4, port/0, port/1, serving/2, serving/3,
          status/0, status/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
@@ -71,6 +71,8 @@
 
 -record(state, {
     sock :: port(),
+    family = inet,
+    snapshot = undefined,
     port :: inet:port_number(),
     id :: binary(),
     id_ip = undefined :: addr() | undefined,
@@ -105,7 +107,7 @@
 
 %% Opts: #{name => atom() | undefined (default edl_bt_dht_node),
 %%         port => 0..65535, bootstrap => [{Host, Port}], state_dir => binary(),
-%%         external_ip => ipv4() | undefined}. Unset keys fall back to the
+%%         external_ip => inet:ip_address() | undefined}. Unset keys fall back to the
 %%         `edl_dht` application environment, then to `edl_engine` defaults.
 -spec start_link() -> {ok, pid()} | {error, term()}.
 start_link() ->
@@ -120,6 +122,8 @@ start_link(Opts) when is_map(Opts) ->
 
 %% Ping a node so its ID is learned and it enters the routing table.
 -spec add_node(addr(), inet:port_number()) -> ok | {error, term()}.
+add_node(Addr, Port) when tuple_size(Addr) =:= 8 ->
+    add_node(edl_bt_dht_node6, Addr, Port);
 add_node(Addr, Port) ->
     add_node(edl_bt_dht_node, Addr, Port).
 
@@ -132,10 +136,11 @@ add_node(Server, Addr, Port) ->
 %% Client (a pid or undefined) receives `{dht_peers, InfoHash, Peers}`.
 -spec announce(binary(), pos_integer() | undefined) -> ok | {error, term()}.
 announce(InfoHash, Port) ->
-    announce(edl_bt_dht_node, InfoHash, Port, undefined).
+    announce(InfoHash, Port, undefined).
 
 -spec announce(binary(), pos_integer() | undefined, pid() | undefined) -> ok | {error, term()}.
 announce(InfoHash, Port, Client) ->
+    also_v6({announce, InfoHash, Port, Client}),
     announce(edl_bt_dht_node, InfoHash, Port, Client).
 
 -spec announce(gen_server:server_ref(), binary(), pos_integer() | undefined, pid() | undefined) ->
@@ -147,7 +152,14 @@ announce(Server, InfoHash, Port, Client) ->
 %% InfoHash returns them first. An empty list clears the entry.
 -spec serving(binary(), [peer()]) -> ok | {error, term()}.
 serving(InfoHash, Peers) ->
+    also_v6({serving, InfoHash, Peers}),
     serving(edl_bt_dht_node, InfoHash, Peers).
+
+also_v6(Request) ->
+    case whereis(edl_bt_dht_node6) of
+        undefined -> ok;
+        Pid -> gen_server:cast(Pid, Request)
+    end.
 
 -spec serving(gen_server:server_ref(), binary(), [peer()]) -> ok | {error, term()}.
 serving(Server, InfoHash, Peers) ->
@@ -171,19 +183,30 @@ init(Opts) ->
     ConfigPort = maps:get(port, Opts,
                           application:get_env(edl_dht, port,
                                               application:get_env(edl_engine, listen_port, 6881))),
-    case open(ConfigPort) of
+    Family = maps:get(family,Opts,inet),
+    Bind = maps:get(ip,Opts,undefined),
+    case open(ConfigPort,Family,Bind) of
         {ok, Sock, Actual} ->
             StateDir = maps:get(state_dir, Opts, application:get_env(edl_engine, state_dir, <<"./state">>)),
-            ExternalIp = maps:get(external_ip, Opts, application:get_env(edl_dht, external_ip, undefined)),
-            {Id, Ip} = load_id(StateDir, ExternalIp),
+            DefaultIp = case Family of
+                inet -> application:get_env(edl_dht, external_ip, undefined);
+                inet6 -> Bind
+            end,
+            ExternalIp = maps:get(external_ip,Opts,DefaultIp),
+            {Id, Ip} = load_id(StateDir, ExternalIp, Family),
             Bootstrap = maps:get(bootstrap, Opts, application:get_env(edl_dht, bootstrap, ?DEFAULT_BOOTSTRAP)),
             Now = now_ms(),
-            S = #state{sock = Sock, port = Actual, id = Id, id_ip = Ip, state_dir = StateDir,
+            Snapshot = case maps:get(name,Opts,edl_bt_dht_node) of
+                Name when Name =:= edl_bt_dht_node; Name =:= edl_bt_dht_node6 ->
+                    ets:new(snapshot_name(Family), [named_table,protected]);
+                _ -> undefined
+            end,
+            S = #state{family = Family, snapshot = Snapshot, sock = Sock, port = Actual, id = Id, id_ip = Ip, state_dir = StateDir,
                        table = edl_bt_dht_table:new(Id),
                        tx_timeout = maps:get(tx_timeout, Opts, ?TX_TIMEOUT),
                        lookup_timeout = maps:get(lookup_timeout, Opts, ?LOOKUP_TIMEOUT),
                        bootstrap = Bootstrap,
-                       bootstrap_addrs = [{A, P} || {A, P} <- Bootstrap, is_tuple(A)],
+                       bootstrap_addrs = [{A, P} || {A, P} <- Bootstrap, member_ip(A,Family)],
                        last_bootstrap = Now,
                        secrets = {secret(), secret()}, secret_rotated = Now,
                        tick = erlang:send_after(?TICK_INTERVAL, self(), tick)},
@@ -192,7 +215,8 @@ init(Opts) ->
             %% (BEP-5 port message); other instances leave it alone. The
             %% publisher is recorded so a stale shutdown cannot withdraw it.
             case maps:get(name, Opts, edl_bt_dht_node) of
-                edl_bt_dht_node -> _ = persistent_term:put({edl, dht_port}, {self(), Actual});
+                Registered when Registered =:= edl_bt_dht_node; Registered =:= edl_bt_dht_node6 ->
+                    persistent_term:put(port_key(Family), {self(), Actual});
                 _ -> ok
             end,
             {ok, S};
@@ -204,8 +228,13 @@ init(Opts) ->
 %% (a publisher that died without running terminate/2 counts as gone, and
 %% an entry in an older format is ignored rather than crashing callers).
 -spec port() -> inet:port_number() | undefined.
-port() ->
-    case persistent_term:get({edl, dht_port}, undefined) of
+port() -> port(inet).
+
+port_key(inet) -> {edl,dht_port};
+port_key(inet6) -> {edl,dht_port6}.
+
+port(Family) ->
+    case persistent_term:get(port_key(Family), undefined) of
         {Publisher, Port} when is_pid(Publisher) ->
             case is_process_alive(Publisher) of
                 true -> Port;
@@ -215,8 +244,10 @@ port() ->
             undefined
     end.
 
-open(Port) ->
-    Opts = [binary, {active, true}, {reuseaddr, true}],
+open(Port, Family, Bind) ->
+    Opts = [Family, binary, {active, once}, {reuseaddr, true}]
+           ++ [{ipv6_v6only,true} || Family =:= inet6]
+           ++ [{ip,Bind} || Bind =/= undefined],
     case gen_udp:open(Port, Opts) of
         {ok, Sock} ->
             {ok, Actual} = inet:port(Sock),
@@ -238,8 +269,8 @@ open(Port) ->
 %% was generated for: a configured external address that differs from the
 %% persisted one means a new ID; without any known external address the
 %% ID is random (public nodes may then ignore us until one is configured).
-load_id(StateDir, ExternalIp) ->
-    File = filename:join(StateDir, ?ID_FILE),
+load_id(StateDir, ExternalIp, Family) ->
+    File = id_file(StateDir,Family),
     case file:read_file(File) of
         {ok, Bin} ->
             case persisted_id(Bin) of
@@ -258,7 +289,7 @@ persisted_id(Bin) ->
              end,
     case Parsed of
         {v1, Id, Ip} when is_binary(Id), byte_size(Id) =:= 20 ->
-            case Ip =:= undefined orelse is_ipv4(Ip) of
+            case Ip =:= undefined orelse inet:is_ip_address(Ip) of
                 true -> {ok, Id, Ip};
                 false -> error
             end;
@@ -266,11 +297,11 @@ persisted_id(Bin) ->
             error
     end.
 
-is_ipv4({A, B, C, D}) when is_integer(A), is_integer(B), is_integer(C), is_integer(D),
-                           A >= 0, A =< 255, B >= 0, B =< 255, C >= 0, C =< 255, D >= 0, D =< 255 ->
-    true;
-is_ipv4(_) ->
-    false.
+id_file(Dir, inet) -> filename:join(Dir, ?ID_FILE);
+id_file(Dir, inet6) -> filename:join(Dir, <<"dht6.id">>).
+
+member_ip(Ip,inet) -> inet:is_ipv4_address(Ip);
+member_ip(Ip,inet6) -> inet:is_ipv6_address(Ip).
 
 create_id(File, ExternalIp) ->
     Id = case ExternalIp of
@@ -303,22 +334,30 @@ handle_call({announce, InfoHash, Port, Client}, _From, S)
     end;
 handle_call({serving, InfoHash, Peers}, _From, #state{serving = Serving} = S)
   when byte_size(InfoHash) =:= 20, is_list(Peers) ->
-    Valid = lists:usort([P || {{_, _, _, _} = A, Pt} = P <- Peers, is_ipv4(A), is_integer(Pt), Pt > 0, Pt =< 65535]),
+    Valid = lists:usort([P || {A, Pt} = P <- Peers, member_ip(A,S#state.family), is_integer(Pt), Pt > 0, Pt =< 65535]),
     Serving2 = case Valid of
                    [] -> maps:remove(InfoHash, Serving);
                    _ -> maps:put(InfoHash, lists:sublist(Valid, ?MAX_SERVING_PEERS), Serving)
                end,
     {reply, ok, S#state{serving = Serving2}};
 handle_call({add_node, Addr, Port}, _From, S) when is_tuple(Addr), is_integer(Port), Port > 0, Port =< 65535 ->
-    {reply, ok, ping(Addr, Port, S)};
+    case member_ip(Addr,S#state.family) of
+        true -> {reply, ok, ping(Addr, Port, S)};
+        false -> {reply,{error,bad_address},S}
+    end;
 handle_call(_Other, _From, S) ->
     {reply, {error, bad_request}, S}.
 
+handle_cast(Msg, S) when element(1,Msg) =:= serving; element(1,Msg) =:= announce ->
+    {reply,_,Next} = handle_call(Msg,undefined,S),
+    {noreply,Next};
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
 handle_info({udp, Sock, Addr, Port, Data}, #state{sock = Sock} = S) ->
-    {noreply, on_datagram(Data, Addr, Port, S)};
+    Next = on_datagram(Data, Addr, Port, S),
+    ok = inet:setopts(Sock,[{active,once}]),
+    {noreply, Next};
 handle_info({udp, _Sock, _Addr, _Port, _Data}, S) ->
     {noreply, S};
 handle_info({timeout, _Timer, {tx_timeout, Tid}}, S) ->
@@ -338,13 +377,13 @@ handle_info({'DOWN', _Ref, process, _Pid, _Reason}, S) ->
 handle_info(_Other, S) ->
     {noreply, S}.
 
-terminate(_Reason, #state{tick = Tick, sock = Sock}) ->
+terminate(_Reason, #state{tick = Tick, sock = Sock, family = Family}) ->
     _ = erlang:cancel_timer(Tick),
     gen_udp:close(Sock),
     %% withdraw only what this process published: a restarted node may
     %% already have published its own port while this one shuts down
-    case persistent_term:get({edl, dht_port}, undefined) of
-        {Publisher, _} when Publisher =:= self() -> _ = persistent_term:erase({edl, dht_port});
+    case persistent_term:get(port_key(Family), undefined) of
+        {Publisher, _} when Publisher =:= self() -> _ = persistent_term:erase(port_key(Family));
         _ -> ok
     end,
     ok.
@@ -422,15 +461,17 @@ handle_query(Tid, Query, Addr, Port, #state{id = OwnId} = S) ->
 
 answer(Tid, {ping, Id}, Addr, Port, S) ->
     reply({response, Tid, {ping, S#state.id}}, Addr, Port, observe(Id, Addr, Port, S));
-answer(Tid, {find_node, Id, Target}, Addr, Port, S) ->
-    S1 = observe(Id, Addr, Port, S),
-    reply({response, Tid, {find_node, S1#state.id, closest_except(S1, Target, Id)}}, Addr, Port, S1);
-answer(Tid, {get_peers, Id, InfoHash}, Addr, Port, S) ->
-    S1 = observe(Id, Addr, Port, S),
-    {Current, _} = S1#state.secrets,
-    reply({response, Tid, {get_peers, S1#state.id, token(Addr, Current),
-                           known_peers(InfoHash, S1), closest_except(S1, InfoHash, Id)}},
-          Addr, Port, S1);
+answer(Tid, {Method,Id,Target}, Addr, Port, S) ->
+    answer(Tid, {Method,Id,Target,[S#state.family]}, Addr, Port, S);
+answer(Tid, {Method,Id,Target,Want}, Addr, Port, S) ->
+    S1 = observe(Id,Addr,Port,S),
+    Nodes = lists:append([contacts(F,Target,Id,S1) || F <- Want]),
+    {Current,_} = S1#state.secrets,
+    Response = case Method of
+        find_node -> {find_node,S1#state.id,Nodes};
+        get_peers -> {get_peers,S1#state.id,token(Addr,Current),known_peers(Target,S1),Nodes}
+    end,
+    reply({response,Tid,Response},Addr,Port,S1,Want);
 answer(Tid, {announce_peer, Id, InfoHash, PortN, Token, Implied}, Addr, Port, S) ->
     Announced = case Implied of true -> Port; false -> PortN end,
     case token_valid(Token, Addr, S) andalso is_integer(Announced) andalso Announced > 0 andalso Announced =< 65535 of
@@ -442,12 +483,26 @@ answer(Tid, {announce_peer, Id, InfoHash, PortN, Token, Implied}, Addr, Port, S)
             reply({error, Tid, 203, <<"Protocol Error">>}, Addr, Port, S)
     end.
 
-closest_except(#state{table = T}, Target, Except) ->
+%% Cross-family requests read a bounded snapshot, avoiding a synchronous
+%% call between the two socket owners. Each table remains independent.
+snapshot_name(inet) -> edl_dht_routes;
+snapshot_name(inet6) -> edl_dht_routes6.
+
+contacts(F, Target, Except, #state{family = F, table = T}) ->
+    closest_except(T,Target,Except);
+contacts(_,_,_,#state{snapshot = undefined}) -> [];
+contacts(F,Target,Except,_) ->
+    try closest_except(ets:lookup_element(snapshot_name(F),routes,2),Target,Except)
+    catch error:badarg -> [] end.
+
+closest_except(T, Target, Except) ->
     [{Id, A, P} || {Id, A, P, _} <- edl_bt_dht_table:closest(T, Target, ?K), Id =/= Except].
 
 %% Replies carry the requestor's address as we see it (BEP-42 `ip`).
-reply(Msg, Addr, Port, #state{sock = Sock} = S) ->
-    case gen_udp:send(Sock, Addr, Port, edl_bt_krpc:encode(Msg, #{ip => {Addr, Port}})) of
+reply(Msg,Addr,Port,S) -> reply(Msg,Addr,Port,S,[]).
+
+reply(Msg, Addr, Port, #state{sock = Sock} = S, Want) ->
+    case gen_udp:send(Sock, Addr, Port, edl_bt_krpc:encode(Msg, #{ip => {Addr, Port}, want => Want, max_bytes => 1024})) of
         ok ->
             ok;
         {error, Reason} ->
@@ -675,6 +730,7 @@ merge_peers(Existing, Peers) ->
 %% closest distinct addresses to the target survive.
 merge_nodes(Shortlist, Nodes, Target, OwnId, FromAddr, FromPort) ->
     Fresh = [{Id, A, P} || {Id, A, P} <- Nodes, Id =/= OwnId, P > 0,
+                           tuple_size(A) =:= tuple_size(FromAddr),
                            {A, P} =/= {FromAddr, FromPort}, compliant(Id, A)],
     Sorted = lists:sort([{distance(Id, Target), Id, A, P} || {Id, A, P} <- Shortlist ++ Fresh]),
     [E || E <- uniq_addrs(Sorted, #{}, ?K)].
@@ -728,7 +784,7 @@ finish_lookup(#lookup{ref = Ref, timer = Timer, client = Client, info_hash = IH,
 learn_ip(undefined, _Responder, S) ->
     S;
 learn_ip({Ip, _}, Responder, #state{ip_votes = Votes, id_ip = IdIp} = S) ->
-    case edl_bt_dht_id:local(Ip) orelse Ip =:= IdIp of
+    case not member_ip(Ip,S#state.family) orelse edl_bt_dht_id:local(Ip) orelse Ip =:= IdIp of
         true ->
             S;
         false ->
@@ -749,7 +805,7 @@ cooldown_over(#state{id_changed = At}) ->
 %% A new external address means a new node ID, persisted for the next start;
 %% the known nodes stay, re-filed under the new ID's buckets.
 adopt_ip(Ip, #state{table = T, state_dir = StateDir} = S) ->
-    {Id, Ip} = create_id(filename:join(StateDir, ?ID_FILE), Ip),
+    {Id, Ip} = create_id(id_file(StateDir,S#state.family), Ip),
     logger:info("edl: DHT node ID regenerated for a newly confirmed external address", []),
     T2 = lists:foldl(fun({Nid, A, P}, Acc) ->
                              case edl_bt_dht_table:insert(Acc, {Nid, A, P}, now_ms()) of
@@ -766,7 +822,8 @@ adopt_ip(Ip, #state{table = T, state_dir = StateDir} = S) ->
 token(Addr, Secret) ->
     binary:part(crypto:hash(sha, [Secret, ip_bytes(Addr)]), 0, 8).
 
-ip_bytes({A, B, C, D}) -> <<A, B, C, D>>.
+ip_bytes({A, B, C, D}) -> <<A, B, C, D>>;
+ip_bytes({A,B,C,D,E,F,G,H}) -> <<A:16,B:16,C:16,D:16,E:16,F:16,G:16,H:16>>.
 
 token_valid(Token, Addr, #state{secrets = {Current, Previous}}) ->
     Token =:= token(Addr, Current) orelse Token =:= token(Addr, Previous).
@@ -816,9 +873,10 @@ on_bootstrap(#state{bootstrap = Bootstrap, bootstrap_addrs = Addrs0, resolver_re
                  S1;
              false ->
                  Parent = self(),
+                 Family = S#state.family,
                  {_Pid, ResolverRef} = erlang:spawn_monitor(fun() ->
                                                                 Parent ! {bootstrap_resolved,
-                                                                          [{H, inet:getaddr(binary_to_list(H), inet)} || H <- Hosts]}
+                                                                          [{H, resolve(H, Family)} || H <- Hosts]}
                                                             end),
                  S1#state{resolver_ref = ResolverRef}
          end,
@@ -826,6 +884,17 @@ on_bootstrap(#state{bootstrap = Bootstrap, bootstrap_addrs = Addrs0, resolver_re
     case start_lookup(find_node, S3#state.id, #{}, S3) of
         {ok, Ref, S4} -> lookup_step(Ref, S4);
         {error, busy} -> S3
+    end.
+
+resolve(Host, Family) ->
+    Name = binary_to_list(Host),
+    case inet:parse_address(Name) of
+        {ok, IP} ->
+            case member_ip(IP, Family) of
+                true -> {ok, IP};
+                false -> {error, wrong_family}
+            end;
+        _ -> inet:getaddr(Name, Family)
     end.
 
 on_bootstrap_resolved(Results, #state{resolver_ref = Ref, bootstrap = Bootstrap} = S) ->
@@ -846,6 +915,10 @@ on_bootstrap_resolved(Results, #state{resolver_ref = Ref, bootstrap = Bootstrap}
 %% valid), expire announced peers, refresh one idle bucket and re-bootstrap
 %% when the table is thin.
 on_tick(S) ->
+    case S#state.snapshot of
+        undefined -> ok;
+        T -> ets:insert(T,{routes,S#state.table})
+    end,
     Now = now_ms(),
     S1 = S#state{tick = erlang:send_after(?TICK_INTERVAL, self(), tick)},
     S2 = case Now - S1#state.secret_rotated >= ?SECRET_ROTATE of

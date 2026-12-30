@@ -1,7 +1,7 @@
 -module(edl_engine_sup).
 -behaviour(supervisor).
 
--export([start_link/0, init/1, start_dht_node/0]).
+-export([start_link/0, init/1, start_dht_node/0, start_dht6_node/0]).
 
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
@@ -16,11 +16,19 @@ init([]) ->
         #{id => edl_engine_torrent_sup,
           start => {edl_engine_torrent_sup, start_link, []},
           type => supervisor},
+        #{id => edl_ed2k,
+          start => {edl_ed2k, start_link, []},
+          type => supervisor},
         #{id => edl_bt_listener,
           start => {edl_bt_listener, start_link, []},
           shutdown => 5000},
+        #{id => edl_bt_utp_owner,
+          start => {edl_bt_utp_owner, start_link, []}},
         #{id => edl_bt_dht_node,
           start => {?MODULE, start_dht_node, []},
+          shutdown => 1000},
+        #{id => edl_bt_dht_node6,
+          start => {?MODULE, start_dht6_node, []},
           shutdown => 1000}
     ],
     {ok, {SupFlags, Children}}.
@@ -31,6 +39,40 @@ init([]) ->
 %% session, whose init applies the EDL_DHT_* environment overrides.
 start_dht_node() ->
     case application:get_env(edl_dht, enabled, true) of
-        true -> edl_bt_dht_node:start_link();
+        true ->
+            Port = application:get_env(edl_dht, port,
+                                       application:get_env(edl_engine, listen_port, 6881)),
+            %% uTP has to use the advertised peer port. BEP-5 allows
+            %% announcing the DHT socket separately with a PORT message.
+            case whereis(edl_bt_utp_owner) =/= undefined andalso
+                 edl_bt_listener:port() =:= Port of
+                true -> edl_bt_dht_node:start_link(#{port => 0});
+                false -> edl_bt_dht_node:start_link()
+            end;
         false -> ignore
+    end.
+
+%% BEP-32 requires a stable global source address. Do not publish a port
+%% when only a link-local or loopback address is available.
+start_dht6_node() ->
+    case application:get_env(edl_dht, enabled, true) andalso
+         application:get_env(edl_dht, ipv6, true) andalso
+         application:get_env(edl_bt, listen_ipv6, true) andalso inet:getifaddrs() of
+        {ok, Interfaces} ->
+            Addresses = lists:sort([{B =:= 16#2001 andalso C =:= 0, IP}
+                || {_, Props} <- Interfaces,
+                   lists:member(up, proplists:get_value(flags, Props, [])),
+                   {addr, {B,C,_,_,_,_,_,_} = IP} <- Props,
+                   B band 16#e000 =:= 16#2000]),
+            start_on_address(Addresses);
+        _ -> ignore
+    end.
+
+start_on_address([]) -> ignore;
+start_on_address([{_, IP} | Rest]) ->
+    Opts = #{name => edl_bt_dht_node6, family => inet6, ip => IP,
+             port => edl_bt_dht_node:port()},
+    case edl_bt_dht_node:start_link(Opts) of
+        {error, {udp_open, _}} -> start_on_address(Rest);
+        Result -> Result
     end.

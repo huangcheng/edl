@@ -15,7 +15,14 @@ http_test_() ->
          edl_http_test_support:rm_rf(Dir)
      end,
      fun(Dir) ->
-         [{"segmented download streams to disk before the body completes",
+         [{"shorter replacements leave no stale tail",
+           {timeout,30,fun() -> replacements(Dir) end}},
+          {"mirrors interleave and chunks are verified",{timeout,30,fun() -> mirrors(Dir) end}},
+          {"missing ETag disables mirrors and a wrong checksum fails",{timeout,30,fun() -> checksum_failure(Dir) end}},
+          {"a worker crash retries its chunk",{timeout,30,fun() -> worker_retry(Dir) end}},
+          {"killed coordinator resumes after restart",
+           {timeout, 30, fun() -> kill_resume(Dir) end}},
+          {"segmented download streams to disk before the body completes",
            {timeout, 60, fun() -> segmented_streams_to_disk(Dir) end}},
           {"resume after a failed probe re-probes instead of completing",
            {timeout, 60, fun() -> resume_after_failed_probe(Dir) end}},
@@ -120,10 +127,15 @@ disposition_names(Dir) ->
                          ?assertEqual(Expected, maps:get(name, gen_server:call(P, status))),
                          %% the only thing in the directory besides the state
                          %% directory is the data file
-                         ?assertEqual([filename:join(Sub, Expected)],
-                                      [unicode:characters_to_binary(F)
-                                       || F <- filelib:wildcard(binary_to_list(filename:join(Sub, "*"))),
-                                          filename:basename(F) =/= "state"]),
+                         %% Compare the actual filename bytes. On a latin1
+                         %% runtime a directory listing returns one list
+                         %% element per byte, even for a UTF-8 filename.
+                         {ok, Entries} = file:list_dir_all(Sub),
+                         Names = [case F of
+                                      Bin when is_binary(Bin) -> Bin;
+                                      _ -> unicode:characters_to_binary(F, unicode, file:native_name_encoding())
+                                  end || F <- Entries],
+                         ?assertEqual([Expected], lists:delete(<<"state">>, Names)),
                          {ok, Data} = file:read_file(filename:join(Sub, Expected)),
                          ok
                      after
@@ -532,3 +544,140 @@ filename_rules(Dir) ->
 %%-----------------------------------------------------------------------------
 %% Temp directories come from this app's own test support module so the
 %% suite never depends on another app's test directory.
+
+kill_download(P) ->
+    unlink(P),
+    {monitors, Mons} = process_info(P, monitors),
+    Workers = [Pid || {process, Pid} <- Mons, is_pid(Pid)],
+    ?assert(Workers =/= []),
+    Refs = [monitor(process, Pid) || Pid <- [P | Workers]],
+    exit(P, kill),
+    [receive {'DOWN', Ref, process, _, _} -> ok after 2000 -> error(worker_survived) end
+     || Ref <- Refs].
+
+kill_resume(Dir) ->
+    [begin
+         Data = crypto:strong_rand_bytes(Size),
+         Server = edl_http_test_server:start(Data, <<"v1">>, #{halves => 1200, delay_from => Delay}),
+         try
+             Url = edl_http_test_server:url(Server, "/" ++ binary_to_list(Name)),
+             {P, _} = start_download(Dir, Url, #{}),
+             Mid = wait_state(P, downloading, 50, fun(St) -> maps:get(downloaded, St) > 0 end),
+             Offset = maps:get(downloaded, Mid),
+             ?assert(Offset < Size),
+             kill_download(P),
+             {Restart, _} = start_download(Dir, Url, #{}),
+             try
+                 #{downloaded := Size} = wait_state(Restart, completed, 100),
+                 ?assertEqual({ok, Data}, file:read_file(filename:join(Dir, Name))),
+                 Hits = edl_http_test_server:hits(Server),
+                 ?assert(lists:member({range, Offset, Size - 1}, Hits)),
+                 case Delay of
+                     0 -> ok;
+                     _ -> ?assertEqual(1, length([ok || {range, 0, _} <- Hits]))
+                 end
+             after
+                 gen_server:stop(Restart)
+             end
+         after
+             edl_http_test_server:stop(Server)
+         end
+     end || {Name, Size, Delay} <- [{<<"single-restart.bin">>, 600000, 0},
+                                    {<<"multi-restart.bin">>, 2 * ?MIB, ?MIB}]].
+
+mirrors(Dir) ->
+    Data = crypto:strong_rand_bytes(8*?MIB+100),
+    Origin = edl_http_test_server:start(Data,<<"tag">>,#{}),
+    Slow = edl_http_test_server:start(Data,<<"tag">>,#{halves => 700}),
+    Other = edl_http_test_server:start(Data,<<"other">>,#{}),
+    Shifted = edl_http_test_server:start(Data,<<"tag">>,#{shift => 1}),
+    try
+        Url = fun(S) -> edl_http_test_server:url(S,"/multi-source.bin") end,
+        Opts = #{checksum => crypto:hash(sha256,Data),connections => 3,
+                 mirrors => [Url(Slow),Url(Other),Url(Shifted)]},
+        {P,_} = start_download(Dir,Url(Origin),Opts),
+        try
+            #{chunks := 9,done := 9,mirrors := 1} = wait_state(P,completed,200),
+            ?assertEqual([],edl_http_test_server:hits(Other)),
+            ?assertMatch([_|_],edl_http_test_server:hits(Shifted)),
+            FastHits = edl_http_test_server:hits(Origin),
+            SlowHits = edl_http_test_server:hits(Slow),
+            ?assert(length(FastHits) > length(SlowHits)),
+            ?assert(length(SlowHits) > 0),
+            ?assertEqual(9,length(SlowHits++FastHits)),
+            ?assertEqual({ok,Data},file:read_file(filename:join(Dir,<<"multi-source.bin">>)))
+        after gen_server:stop(P) end
+    after
+        [edl_http_test_server:stop(S) || S <- [Origin,Slow,Other,Shifted]]
+    end.
+
+checksum_failure(Dir) ->
+    Data = crypto:strong_rand_bytes(?MIB+10),
+    Origin = edl_http_test_server:start(Data,<<"a">>,#{omit_tag => true}),
+    Mirror = edl_http_test_server:start(Data,<<"a">>,#{}),
+    try
+        Url = edl_http_test_server:url(Origin,"/mismatch.bin"),
+        Extra = edl_http_test_server:url(Mirror,"/mismatch.bin"),
+        {P,Id} = start_download(Dir,Url,#{mirrors => [Extra],checksum => <<0:256>>}),
+        try
+            #{error := {checksum_mismatch,{_,_}},mirrors := 0} = wait_state(P,error,150),
+            ?assertEqual([],edl_http_test_server:hits(Mirror)),
+            ?assertEqual({ok,Data},file:read_file(filename:join(Dir,<<"mismatch.bin">>))),
+            ?assertNot(filelib:is_file(filename:join([Dir,<<"state">>,<<Id/binary,".json">>])))
+        after gen_server:stop(P) end
+    after
+        edl_http_test_server:stop(Origin),
+        edl_http_test_server:stop(Mirror)
+    end.
+
+worker_retry(Dir) ->
+    Data = crypto:strong_rand_bytes(2*?MIB),
+    Origin = edl_http_test_server:start(Data,<<"retry">>,#{halves => 500}),
+    try
+        Url = edl_http_test_server:url(Origin,"/retried.bin"),
+        {P,_} = start_download(Dir,Url,#{connections => 1}),
+        try
+            wait_state(P,downloading,100),
+            {monitors,[{process,Worker}]} = process_info(P,monitors),
+            exit(Worker,kill),
+            #{done := 2} = wait_state(P,completed,200),
+            ?assertEqual({ok,Data},file:read_file(filename:join(Dir,<<"retried.bin">>)))
+        after gen_server:stop(P) end
+    after edl_http_test_server:stop(Origin) end.
+
+chunk_state_test() ->
+    Size = 3*?MIB+1,
+    V1 = #{<<"connections">> => 2,<<"done">> => [0],<<"downloaded">> => 1572865},
+    ?assertEqual({#{0 => true},?MIB},edl_http_chunks:restore(V1,Size,1572865,4)),
+    V2 = #{<<"v">> => 2,<<"chunks">> => 4,<<"chunk_size">> => ?MIB,<<"done">> => [0,3]},
+    ?assertEqual({#{0 => true,3 => true},?MIB+1},edl_http_chunks:restore(V2,Size,Size,1)),
+    ?assertError({badmatch,false},edl_http_chunks:restore(V2,Size,Size-1,1)),
+    ?assertError({badmatch,false},edl_http_chunks:restore(V2#{<<"done">> := [0,0]},Size,Size,1)),
+    ?assertNot(edl_http_chunks:strong(<<"W/\"weak\"">>)),
+    ?assert(edl_http_chunks:strong(<<"\"abc\"">>)).
+
+replacements(Dir) ->
+    [begin
+        Name = integer_to_binary(N),
+        Path = filename:join(Dir,Name),
+        Data = crypto:strong_rand_bytes(N),
+        ok = file:write_file(Path,[Data,<<"stale">>]),
+        Server = edl_http_test_server:start(Data,<<"small">>,#{}),
+        try
+            Url = edl_http_test_server:url(Server,"/" ++ binary_to_list(Name)),
+            {P,_} = start_download(Dir,Url,#{}),
+            try
+                #{downloaded := N} = wait_state(P,completed,150),
+                ?assertEqual({ok,Data},file:read_file(Path))
+            after gen_server:stop(P) end
+        after edl_http_test_server:stop(Server) end
+    end || N <- [512,?MIB+1]].
+
+fleet_demotion_test() ->
+    Bytes = #{origin => 1000,peer => 100,fast => 2000},
+    Initial = edl_http_chunks:sample(#{},Bytes,1000,0),
+    #{peer := {_,0,undefined}} = Warm = edl_http_chunks:sample(Initial,Bytes,29999,29999),
+    #{peer := {0,undefined,90000},fast := {_,undefined,undefined}} =
+        edl_http_chunks:sample(Warm,Bytes,1,30000),
+    #{peer := {_,undefined,undefined}} =
+        edl_http_chunks:sample(Initial,Bytes#{peer := 2000},30000,30000).

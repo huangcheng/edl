@@ -34,7 +34,7 @@
 
 -include_lib("edl_ed2k_core/include/edl_ed2k_wire.hrl").
 
--export([start_link/0, start_link/1,
+-export([client_hash/2, start_link/0, start_link/1,
          want/3, want/4,
          unwant/2,
          subscribe/2, unsubscribe/2,
@@ -70,6 +70,11 @@
 -define(DEFAULT_MAX_SOURCES, 500).
 
 -record(state, {
+    obfuscate = false,
+    stream = plain,
+    callbacks = #{},
+    returning = #{},
+    share = undefined,
     servers :: [{term(), inet:port_number()}],
     next_index = 0 :: non_neg_integer(),
     current = undefined :: {term(), inet:port_number()} | undefined,
@@ -209,6 +214,8 @@ init_config(Opts, StateDir) ->
 init_state(Opts, Servers, StateDir, Port, Nickname, ClientHash) ->
     S = #state{
         servers = Servers,
+        obfuscate = opt(server_obfuscation, Opts, edl_ed2k, server_obfuscation, false),
+        share = maps:get(share,Opts,whereis(edl_ed2k_share)),
         client_hash = ClientHash,
         state_dir = StateDir,
         port = Port,
@@ -314,11 +321,37 @@ handle_call({sources, Hash}, _From, S) when is_binary(Hash) ->
         {ok, #{sources := Seen}} -> {reply, {ok, maps:keys(Seen)}, S};
         error -> {reply, {error, not_wanted}, S}
     end;
+handle_call(greeting,_,S) ->
+    {reply,greeting(S),S};
+handle_call({claim,Id,Port,Endpoint},_,#state{callbacks = Pending} = S) ->
+    Now = now_ms(),
+    case {greeting(S),maps:find(Id,Pending)} of
+        {{Local,Endpoint},{ok,{Owner,Hash,Port,Until}}}
+          when Local >= ?LOW_ID_LIMIT,Until>Now,is_map_key(Owner,S#state.subscribers) ->
+            {reply,{ok,Owner,Hash},S#state{callbacks = maps:remove(Id,Pending)}};
+        _ -> {reply,none,S}
+    end;
 handle_call(status, _From, S) ->
     {reply, build_status(S), S};
 handle_call(_Request, _From, S) ->
     {reply, {error, unknown_call}, S}.
 
+%% OP_CALLBACKREQUEST carries only the remote low ID. Bind a single
+%% outstanding request to this login, its subscriber and source port.
+handle_cast({callback,Owner,Hash,Id,Port},
+            #state{phase = connected,client_id = Local,callbacks = Pending} = S)
+  when is_integer(Local),Local >= ?LOW_ID_LIMIT,Id>0,Id < ?LOW_ID_LIMIT,
+       Port>0,Port=<65535,is_map_key(Owner,S#state.subscribers),is_map_key(Hash,S#state.wanted) ->
+    Now = now_ms(),
+    Live = maps:filter(fun(_,{P,_,_,Until}) ->
+        Until > Now andalso maps:is_key(P,S#state.subscribers)
+    end,Pending),
+    case map_size(Live)<32 andalso not maps:is_key(Id,Live) of
+        true ->
+            New = Live#{Id => {Owner,Hash,Port,Now+30000}},
+            {noreply,send(S#state{callbacks = New},{callback_request,Id})};
+        false -> {noreply,S#state{callbacks = Live}}
+    end;
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
@@ -333,24 +366,21 @@ handle_info(connect, S = #state{phase = disconnected, servers = Servers}) when S
     Opts = [binary, {active, false}, {packet, raw}, {nodelay, true},
             {send_timeout, S#state.send_timeout_ms}, {send_timeout_close, true}],
     Timeout = S#state.connect_timeout_ms,
+    Obfuscate = S#state.obfuscate,
+    End = now_ms()+Timeout,
     %% connecting in a helper process keeps the link responsive to status
     %% and want calls while a slow server is being dialled
     _ = spawn(fun() ->
                       Result = try gen_tcp:connect(host_arg(Host), Port, Opts, Timeout) of
                                    {ok, Sock} ->
-                                       case gen_tcp:controlling_process(Sock, Self) of
-                                           ok -> {connected, Sock};
-                                           {error, R} ->
-                                               close_sock(Sock),
-                                               {failed, {controlling_process, R}}
-                                       end;
+                                       handover(Self,Sock,Obfuscate,End-now_ms());
                                    {error, R} ->
                                        {failed, R}
                                catch
                                    _:R -> {failed, R}
                                end,
                       case Result of
-                          {connected, Sock1} -> Self ! {connected, Ref, Sock1};
+                          {connected, Sock1, C, Prefix} -> Self ! {connected, Ref, Sock1, C, Prefix};
                           {failed, R1} -> Self ! {connect_failed, Ref, R1}
                       end
               end),
@@ -365,19 +395,19 @@ handle_info({connect_timeout, Ref}, S = #state{phase = connecting, connect_ref =
     {noreply, fail(S#state{connect_ref = undefined}, {connect, timeout})};
 handle_info({connect_timeout, _}, S) ->
     {noreply, S};
-handle_info({connected, Ref, Sock}, S = #state{phase = connecting, connect_ref = Ref}) ->
+handle_info({connected, Ref, Sock, Stream, Prefix}, S = #state{phase = connecting, connect_ref = Ref}) ->
     case inet:setopts(Sock, [{active, once}]) of
         ok ->
             LoginRef = make_ref(),
             erlang:send_after(S#state.login_timeout_ms, self(), {login_timeout, Sock, LoginRef}),
             S1 = S#state{sock = Sock, phase = waiting_login, buffer = <<>>,
                          connect_ref = undefined, login_ref = LoginRef, last_error = undefined},
-            {noreply, send_login(S1)};
+            {noreply, send_login(S1#state{stream = Stream},Prefix)};
         {error, Reason} ->
             close_sock(Sock),
             {noreply, fail(S#state{connect_ref = undefined}, {setopts, Reason})}
     end;
-handle_info({connected, _Ref, Sock}, S) ->
+handle_info({connected, _Ref, Sock, _, _}, S) ->
     %% a late result from an abandoned attempt: never leak its socket
     close_sock(Sock),
     {noreply, S};
@@ -391,7 +421,8 @@ handle_info({login_timeout, Sock, Ref}, S = #state{sock = Sock, login_ref = Ref,
 handle_info({login_timeout, _, _}, S) ->
     {noreply, S};
 handle_info({tcp, Sock, Data}, S = #state{sock = Sock}) ->
-    S1 = drain(S#state{buffer = <<(S#state.buffer)/binary, Data/binary>>}),
+    Clear = edl_ed2k_obfuscation:receive_data(S#state.stream,Data),
+    S1 = drain(S#state{buffer = <<(S#state.buffer)/binary, Clear/binary>>}),
     case S1#state.sock of
         Sock ->
             _ = inet:setopts(Sock, [{active, once}]),
@@ -408,6 +439,8 @@ handle_info({tick, Ref}, S = #state{tick_ref = Ref, phase = connected}) ->
     {noreply, start_tick(S1)};
 handle_info({tick, _}, S) ->
     {noreply, S};
+handle_info({'DOWN',Ref,process,_,_},#state{returning = R} = S) when is_map_key(Ref,R) ->
+    {noreply,S#state{returning = maps:remove(Ref,R)}};
 handle_info({'DOWN', Ref, process, Pid, _Reason}, S) ->
     Subscribers = S#state.subscribers,
     case maps:find(Pid, Subscribers) of
@@ -428,22 +461,35 @@ code_change(_OldVsn, S, _Extra) ->
 
 send(S = #state{sock = undefined}, _Msg) ->
     S;
-send(S = #state{sock = Sock}, Msg) ->
+send(S, Msg) ->
+    send(S,Msg,<<>>).
+
+handover(Owner,Sock,Obfuscate,Timeout) ->
+    case edl_ed2k_obfuscation:server(Obfuscate,Sock,Timeout) of
+        {ok,C,Prefix} ->
+            case gen_tcp:controlling_process(Sock,Owner) of
+                ok -> {connected,Sock,C,Prefix};
+                {error,R} -> close_sock(Sock), {failed,{controlling_process,R}}
+            end;
+        {error,R} -> close_sock(Sock), {failed,R}
+    end.
+
+send(S = #state{sock = Sock,stream = Stream}, Msg, Prefix) ->
     Frame = edl_ed2k_wire:encode(Msg),
-    case gen_tcp:send(Sock, Frame) of
+    case gen_tcp:send(Sock,[Prefix,edl_ed2k_obfuscation:send(Stream,Frame)]) of
         ok -> S#state{last_send = now_ms()};
         {error, Reason} -> fail(S, {send, Reason})
     end.
 
-send_login(S = #state{client_hash = Hash, port = Port, nickname = Nick}) ->
+send_login(S = #state{client_hash = Hash, port = Port, nickname = Nick}, Prefix) ->
     Tags = [{?CT_NAME, {str, Nick}},
             {?CT_VERSION, {u32, ?EDONKEY_VERSION}},
             {?CT_SERVER_FLAGS, {u32, client_flags()}},
             {?CT_EMULE_VERSION, {u32, ?EDL_CLIENT_VERSION}}],
-    send(S, {login_request, Hash, Port, Tags}).
+    send(S, {login_request, Hash, Port, Tags},Prefix).
 
 %% What we tell the server we can do: zlib frames, new tags, UTF-8 names and
-%% large files. No aux port and no obfuscation (none is implemented).
+%% large files. Server transport is negotiated before login.
 client_flags() ->
     ?SRVCAP_ZLIB bor ?SRVCAP_NEWTAGS bor ?SRVCAP_UNICODE bor ?SRVCAP_LARGEFILES.
 
@@ -454,14 +500,14 @@ fail(S, Reason) when S#state.servers =/= [] ->
     Attempts = S#state.attempts + 1,
     Delay = backoff_delay(Attempts, S#state.backoff_ms, S#state.backoff_max_ms),
     erlang:send_after(Delay, self(), connect),
-    S#state{sock = undefined, phase = disconnected, buffer = <<>>,
+    S#state{sock = undefined, stream = plain, phase = disconnected, buffer = <<>>,
             client_id = undefined, server_flags = undefined,
             server_users = undefined, server_files = undefined,
             tick_ref = undefined, login_ref = undefined, connect_ref = undefined,
             last_error = Reason, attempts = Attempts};
 fail(S, Reason) ->
     close_sock(S#state.sock),
-    S#state{sock = undefined, phase = disconnected, buffer = <<>>,
+    S#state{sock = undefined, stream = plain, phase = disconnected, buffer = <<>>,
             client_id = undefined, server_flags = undefined,
             server_users = undefined, server_files = undefined,
             tick_ref = undefined, login_ref = undefined, connect_ref = undefined,
@@ -478,7 +524,7 @@ drain(S = #state{buffer = Buffer}) ->
     case edl_ed2k_wire:decode_frame(Buffer) of
         {ok, #{opcode := Opcode, payload := Payload}, Rest} ->
             S1 = S#state{buffer = Rest},
-            S2 = case edl_ed2k_wire:decode_server(Opcode, Payload) of
+            S2 = case edl_ed2k_wire:decode_server_full(Opcode, Payload) of
                      {ok, Msg} -> handle_message(Msg, S1);
                      {error, _} -> fail(S1, {bad_server_message, Opcode})
                  end,
@@ -498,11 +544,23 @@ handle_message({reject, Reason}, S) ->
 handle_message({server_status, Users, Files}, S) ->
     S#state{server_users = Users, server_files = Files};
 handle_message({server_message, Msg}, S) ->
-    logger:info("edl: ed2k server message: ~0p", [truncate(Msg, 256)]),
+    logger:info("edl: received ed2k server message (~B bytes)", [byte_size(Msg)]),
     S;
 handle_message({found_sources, Hash, Sources}, S) ->
     add_sources(Hash, Sources, S);
 handle_message({callback_requested, Ip, Port}, S) ->
+    handle_message({callback_requested, Ip, Port, 0, undefined}, S);
+handle_message({callback_requested, <<A,B,C,D>>, Port, Flags, User},
+               #state{phase = connected,client_id = Local,share = Share} = S)
+  when Local > 0,Local < ?LOW_ID_LIMIT,is_pid(Share) ->
+    %% BaseClient.cpp SetConnectOptions: support, request, require.
+    case edl_ed2k_obfuscation:enabled() andalso Flags band 1 =/= 0 andalso
+         is_binary(User) andalso User =/= <<0:128>> of
+        true -> return_callback({A,B,C,D},Port,User,S);
+        false when Flags band 4 =/= 0 -> S;
+        false -> return_callback({A,B,C,D},Port,undefined,S)
+    end;
+handle_message({callback_requested, Ip, Port, _, _}, S) ->
     notify(S, {ed2k_callback_requested, Ip, Port}),
     S;
 handle_message(callback_fail, S) ->
@@ -513,10 +571,10 @@ handle_message({unknown, _, _}, S) ->
     S.
 
 logged_in(Id, Flags, S = #state{phase = waiting_login}) ->
-    logger:info("edl: ed2k server connected, client id ~8.16.0b", [Id]),
+    logger:info("edl: ed2k server connected"),
     %% a fresh login asks for sources of every wanted file again
     Wanted = maps:map(fun(_, Info) -> Info#{last_ask => undefined} end, S#state.wanted),
-    S1 = S#state{phase = connected, client_id = Id,
+    S1 = S#state{phase = connected, client_id = Id, callbacks = #{},
                  server_flags = case Flags of undefined -> 0; _ -> Flags end,
                  attempts = 0, login_ref = undefined, last_error = undefined,
                  wanted = Wanted},
@@ -742,7 +800,32 @@ close_sock(Sock) ->
     _ = try gen_tcp:close(Sock) catch _:_ -> ok end,
     ok.
 
-truncate(Bin, Max) when byte_size(Bin) > Max ->
-    binary:part(Bin, 0, Max);
-truncate(Bin, _Max) ->
-    Bin.
+greeting(#state{phase = connected,client_id = Id,sock = Sock}) ->
+    case inet:peername(Sock) of
+        {ok,{{A,B,C,D},Port}} -> {Id,{<<A,B,C,D>>,Port}};
+        _ -> none
+    end;
+greeting(_) -> none.
+
+%% A low-ID client dials back as an uploader. Never fan this out to
+%% all downloads or let the server direct a public peer onto a LAN.
+return_callback(IP,Port,Target,#state{returning = R,sock = Sock} = S) when map_size(R)<16,Port>0 ->
+    case inet:peername(Sock) of
+        {ok,{From,_}} when tuple_size(From) =:= 4 ->
+            case edl_ed2k:allowed_source(From,IP) andalso not lists:member({IP,Port},maps:values(R)) of
+                true ->
+                    Opts = #{mode => callback,server => self(),share => S#state.share,
+                             target_user => Target,
+                             my_port => S#state.port,my_hash => S#state.client_hash,
+                             my_id => S#state.client_id,nickname => S#state.nickname,
+                             upload_rate => application:get_env(edl_engine,max_upload_rate,0)*1024,
+                             addr => {IP,Port}},
+                    case edl_ed2k_peer:start(Opts) of
+                        {ok,Pid} -> S#state{returning = R#{monitor(process,Pid) => {IP,Port}}};
+                        _ -> S
+                    end;
+                false -> S
+            end;
+        _ -> S
+    end;
+return_callback(_,_,_,S) -> S.

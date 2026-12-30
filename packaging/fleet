@@ -1,0 +1,5 @@
+# relx sources this extension after resolving the release and runtime.
+# Keep keys private even during generation.
+umask 077
+exec "$BINDIR/erlexec" -boot "$REL_DIR/start_clean" -boot_var SYSTEM_LIB_DIR "$SYSTEM_LIB_DIR" \
+    -pa "$RELEASE_ROOT_DIR"/lib/edl_*/ebin -noshell -noinput -s edl_fleet_cli main -extra "$@"

@@ -426,7 +426,11 @@ want_cap_test() ->
         edl_ed2k_test_server:stop(Ts)
     end.
 
-found_sources_dedup_test() ->
+found_sources_dedup_test_() ->
+    %% Assert exact mailbox contents in a dedicated subscriber process.
+    {spawn, fun found_sources_dedup/0}.
+
+found_sources_dedup() ->
     {ok, Ts} = edl_ed2k_test_server:start(#{mode => accept, id => ?HIGH_ID}),
     Port = edl_ed2k_test_server:port(Ts),
     Opts = with(base([{<<"127.0.0.1">>, Port}]), #{max_sources_per_file => 4}),
@@ -474,7 +478,11 @@ found_sources_dedup_test() ->
         edl_ed2k_test_server:stop(Ts)
     end.
 
-callback_requested_test() ->
+callback_requested_test_() ->
+    %% Assert exact mailbox contents in a dedicated subscriber process.
+    {spawn, fun callback_requested/0}.
+
+callback_requested() ->
     {ok, Ts} = edl_ed2k_test_server:start(#{mode => accept, id => ?HIGH_ID}),
     Port = edl_ed2k_test_server:port(Ts),
     {ok, Srv} = edl_ed2k_server:start_link(base([{<<"127.0.0.1">>, Port}])),
@@ -557,3 +565,60 @@ malformed_server_data_reconnects_test() ->
         gen_server:stop(Srv),
         edl_ed2k_test_server:stop(Ts)
     end.
+
+obfuscated_login_test() ->
+    with_obfuscated_server(fun(Srv,Sock,Public) ->
+        {ok,A,B} = edl_ed2k_crypt:server_keys(Public,<<3:128>>),
+        In = test_cipher(A),
+        Out = test_cipher(B),
+        Header = crypto:crypto_update(Out,<<196,111,94,131,0,0,2,9,8>>),
+        ok = gen_tcp:send(Sock,[<<8:768>>,Header]),
+        <<196,111,94,131,0,N>> = take_encrypted(Sock,In,6),
+        _ = take_encrypted(Sock,In,N),
+        <<16#e3,Len:32/little>> = take_encrypted(Sock,In,5),
+        <<Op,Body/binary>> = take_encrypted(Sock,In,Len),
+        ?assertMatch({ok,{login_request,?UH,4662,_}},edl_ed2k_wire:decode_server(Op,Body)),
+        Reply = crypto:crypto_update(Out,edl_ed2k_wire:encode({id_change,?HIGH_ID})),
+        ok = gen_tcp:send(Sock,Reply),
+        ?assert(wait_connected(Srv)),
+        ok = edl_ed2k_server:request_callback(Srv,123),
+        Expected = edl_ed2k_wire:encode({callback_request,123}),
+        ?assertEqual(Expected,take_encrypted(Sock,In,byte_size(Expected)))
+    end).
+
+obfuscated_no_downgrade_test() ->
+    with_obfuscated_server(fun(Srv,Sock,_) ->
+        ok = gen_tcp:send(Sock,<<1:768>>),
+        ?assertEqual({error,closed},gen_tcp:recv(Sock,0,1500)),
+        ?assert(wait_status(Srv,fun(St) ->
+            maps:get(last_error,St) =:= {connect,obfuscation_failed}
+        end))
+    end).
+
+with_obfuscated_server(Test) ->
+    {ok,L} = gen_tcp:listen(0,[binary,{ip,{127,0,0,1}},{active,false}]),
+    {ok,Port} = inet:port(L),
+    Opts = with(base([{{127,0,0,1},Port}]),#{server_obfuscation => true,
+                                              connect_timeout_ms => 2000,backoff_ms => 1000}),
+    {ok,Srv} = edl_ed2k_server:start_link(Opts),
+    try
+        {ok,Sock} = gen_tcp:accept(L,1500),
+        {ok,<<Marker,Public:96/binary,N>>} = gen_tcp:recv(Sock,98,1500),
+        ?assertNot(edl_ed2k_crypt:plain(Marker)),
+        ?assert(N<16),
+        case N of 0 -> ok; _ -> {ok,_} = gen_tcp:recv(Sock,N,1500) end,
+        Test(Srv,Sock,Public)
+    after
+        gen_server:stop(Srv),
+        gen_tcp:close(L)
+    end.
+
+test_cipher(Key) ->
+    C = crypto:crypto_init(rc4,Key,true),
+    _ = crypto:crypto_update(C,<<0:8192>>),
+    C.
+
+take_encrypted(_,_,0) -> <<>>;
+take_encrypted(Sock,C,N) ->
+    {ok,Bytes} = gen_tcp:recv(Sock,N,1500),
+    crypto:crypto_update(C,Bytes).

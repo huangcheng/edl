@@ -1,6 +1,6 @@
 # edl MCP — design and delivery plan
 
-Milestone: **M12 — MCP server for agent management** (⬜ planned).
+Milestone: **M12 — MCP server for agent management** (✅ local acceptance).
 This is the working design behind the M12 contract in
 [ROADMAP.md](ROADMAP.md). The protocol reference is MCP revision
 **2026-07-28** (per-request metadata, stateless requests) with dual-era
@@ -10,6 +10,14 @@ agents and SDKs can connect.
 Authoritative pages: Base Protocol, Versioning and Compatibility,
 Streamable HTTP transport, Discovery, Tools, Resources, Subscriptions,
 Authorization.
+
+The standalone endpoint is implemented. The API supervisor owns the
+bounded session registry. The HTTP handler delegates to an API adapter
+to reuse REST validation and field selection. The control role adds fleet reads and permits drain changes only when
+`edl_mcp.fleet_admin` is enabled. On a control, the download tools support an optional `node` ID and the
+list includes member tasks. Adds accept the HTTP mirror and checksum
+options. No implemented operation requires
+sampling, elicitation or another client capability.
 
 ## 1. Goals
 
@@ -118,7 +126,7 @@ Tool names use lowercase snake_case; every tool has a JSON Schema 2020-12
 |---|---|---|---|
 | `list_downloads` | — | read-only | list all downloads |
 | `get_download` | `id` | read-only | status of one download |
-| `add_download` | `url` or `torrent` (base64), `dir?`, `peers?` | open-world | add a download; magnet rejected until M7 |
+| `add_download` | `url` or `torrent` (base64), `dir?`, `peers?` | open-world | add a download; magnet URLs supported |
 | `pause_download` | `id` | idempotent | pause |
 | `resume_download` | `id` | idempotent | resume |
 | `remove_download` | `id` | destructive | remove (files kept) |
@@ -172,8 +180,7 @@ sources are introduced.
 
 ## 6. Security
 
-- **Auth:** bearer token required when `edl_mcp.auth_token` (or the API
-  token) is set; 401 with `WWW-Authenticate`; no query-string tokens.
+- **Auth:** a nonempty bearer is mandatory, using `edl_mcp.auth_token` or the API token; 401 with `WWW-Authenticate`; no query-string tokens.
 - **Origin:** validate `Origin` when present; invalid → 403 (DNS
   rebinding). Loopback origins are allowed by default; extra origins via
   `edl_mcp.allowed_origins`.
@@ -225,25 +232,25 @@ plumbing, and `json` (OTP 27) handles encoding.
 
 ## 9. Delivery plan
 
-- [ ] **M12.1 Transport and protocol core.** `/mcp` handler, JSON-RPC
+- [x] **M12.1 Transport and protocol core.** `/mcp` handler, JSON-RPC
       codec, per-request `_meta` and header validation, version
       negotiation, `server/discover`, `ping`, error codes, notification
       202, GET/DELETE 405. Gate: a loopback modern client discovers the
       server and hits every error path.
-- [ ] **M12.2 Tools.** Download/config tools with schemas, annotations
+- [x] **M12.2 Tools.** Download/config tools with schemas, annotations
       and structured results; engine integration; `isError` mapping.
       Gate: an agent can add/list/pause/resume/remove and manage
       files/limits entirely through `tools/call`.
-- [ ] **M12.3 Resources and subscriptions.** `edl://` resources and
+- [x] **M12.3 Resources and subscriptions.** `edl://` resources and
       templates, `resources/read`, `subscriptions/listen` with
       acknowledged streams and resource updates. Gate: a subscribed
       client receives updates on state changes and list changes without
       polling.
-- [ ] **M12.4 Legacy era and hardening.** `initialize` handshake,
+- [x] **M12.4 Legacy era and hardening.** `initialize` handshake,
       `Mcp-Session-Id` and legacy GET/DELETE rules, bearer auth, Origin
       validation, rate limit, body cap, fleet gating. Gate: a legacy
       client completes the handshake and works alongside a modern one.
-- [ ] **M12.5 Docs and acceptance.** README MCP section, client config
+- [x] **M12.5 Docs and acceptance.** README MCP section, client config
       examples, operations guide, full test pass, secret scan.
 
 Dependencies: M4 (auth) and M6 (protocol dispatch), both done. Fleet
@@ -271,30 +278,30 @@ tools/resources track M11.
 
 ## 11. Acceptance
 
-- [ ] `server/discover` reports `["2026-07-28", "2025-11-25"]`, tools and
+- [x] `server/discover` reports `["2026-07-28", "2025-11-25"]`, tools and
       resources capabilities, and `serverInfo`.
-- [ ] Every tool in §5.1 works end to end with schema-valid inputs and
+- [x] Every tool in §5.1 works end to end with schema-valid inputs and
       returns `structuredContent` plus text; unknown tools → `-32602`;
       execution failures → `isError: true`.
-- [ ] `resources/list`, `resources/templates/list` and `resources/read`
+- [x] `resources/list`, `resources/templates/list` and `resources/read`
       serve the `edl://` resources; missing resources → `-32602` with the
       URI; no empty `contents` for missing resources.
-- [ ] `subscriptions/listen` acknowledges first, delivers
+- [x] `subscriptions/listen` acknowledges first, delivers
       `resources/updated` on state changes and `resources/list_changed`
       on add/remove, and cancels when the stream closes.
-- [ ] Header/body validation: missing or mismatched `MCP-Protocol-
+- [x] Header/body validation: missing or mismatched `MCP-Protocol-
       Version`, `Mcp-Method`, `Mcp-Name` → 400 + `-32020`; base64-sentinel
       names decode correctly; missing `_meta` → `-32602`; unsupported
       version → `-32022` with `supported`; unknown method → 404 +
       `-32601`.
-- [ ] Transport: notification POST → 202; GET/DELETE → 405; SSE streams
+- [x] Transport: notification POST → 202; GET/DELETE → 405; SSE streams
       set `X-Accel-Buffering: no`; request-scoped streams end with the
       final response.
-- [ ] Legacy `initialize` handshake works; legacy tools/resources and the
+- [x] Legacy `initialize` handshake works; legacy tools/resources and the
       standalone SSE stream work; modern and legacy clients coexist.
-- [ ] Auth, Origin validation, rate limit and body cap are enforced; fleet
+- [x] Auth, Origin validation, rate limit and body cap are enforced; fleet
       tools appear only when the fleet is enabled; admin tools are gated.
-- [ ] Golden vectors pass; `rebar3 eunit`, `rebar3 xref` and gitleaks are
+- [x] Golden vectors pass; `rebar3 eunit`, `rebar3 xref` and gitleaks are
       green; README and operations docs updated.
 
 Out of scope: prompts, sampling/elicitation/roots, logging, MCP

@@ -1,0 +1,298 @@
+-module(edl_fleet_tests).
+-include_lib("eunit/include/eunit.hrl").
+-export([init/1]).
+
+init(Opts) -> {ok,{#{strategy => one_for_one},edl_fleet:control(Opts)}}.
+
+mesh_test_() -> {timeout,45,fun mesh/0}.
+
+mesh() ->
+    {ok,_} = application:ensure_all_started(ranch),
+    {ok,_} = application:ensure_all_started(ssl),
+    _ = application:load(edl_fleet),
+    Root = public_key:pkix_test_root_cert("test-root",[{key,{rsa,2048,65537}}]),
+    Dir = filename:join(unicode:characters_to_binary(os:getenv("TEMP",".")),
+                        <<"test-mesh-",(binary:encode_hex(crypto:strong_rand_bytes(10)))/binary>>),
+    ok = file:make_dir(Dir),
+    Opts = #{bind => {127,0,0,1},port => 0,interval => 1,timeout => 4,ttl => 30,
+             max_tokens => 10,max_nodes => 3,state_dir => Dir,tls => tls(Root)},
+    Sup = start(Opts),
+    try
+        Port = ranch:get_port(edl_fleet_ctl),
+        {ok,Plain} = gen_tcp:connect({127,0,0,1},Port,[binary,{active,false}],3000),
+        ok = gen_tcp:send(Plain,<<"invalid plaintext">>),
+        ?assertNotMatch({ok,<<2:16,_/binary>>},gen_tcp:recv(Plain,0,3000)),
+        gen_tcp:close(Plain),
+        {ok,#{token := T}} = edl_fleet_registry:call(mint),
+        {ok,#{token := T2}} = edl_fleet_registry:call(mint),
+        A = config(Dir,<<"a">>,Port,T,Root),
+        B = config(Dir,<<"b">>,Port,T2,Root),
+        C = config(Dir,<<"c">>,Port,T,Root),
+        {ok,PA} = edl_fleet_node:start_link(A),
+        {ok,PB} = edl_fleet_node:start_link(B),
+        try
+            wait(fun() -> count() =:= 2 end),
+            [Id] = [I || #{id := I,name := <<"a">>} <- edl_fleet_registry:nodes()],
+            ?assertEqual({ok,[]},edl_fleet_registry:call(tokens)),
+            rejected(C,<<"used_token">>),
+            rejected(C#{token := binary:copy(<<"0">>,64)},<<"invalid_token">>),
+            ?assertMatch({ok,#{drained := true}},edl_fleet_registry:call({patch,Id,#{<<"drained">> => true}})),
+            stop(PA),
+            wait(fun() -> count() =:= 1 end),
+            {ok,PA2} = edl_fleet_node:start_link(A),
+            try
+                wait(fun() -> count() =:= 2 end),
+                ?assertMatch({ok,#{id := Id,connected := true,drained := true}},edl_fleet_registry:call({get,Id})),
+                timer:sleep(1200),
+                ?assertEqual(2,count()),
+                ?assertMatch({ok,#{revoked := true,connected := false}},
+                             edl_fleet_registry:call({patch,Id,#{<<"revoked">> => true}})),
+                stop(PA2),
+                stop(PB),
+                gen_server:stop(Sup),
+                Sup2 = start(Opts#{ttl := 1}),
+                try
+                    ?assertMatch({ok,#{revoked := true}},edl_fleet_registry:call({get,Id})),
+                    NewPort = ranch:get_port(edl_fleet_ctl),
+                    rejected(A#{address := {"localhost",NewPort}},<<"invalid_token">>),
+                    {ok,#{token := Expiring}} = edl_fleet_registry:call(mint),
+                    timer:sleep(1100),
+                    rejected(C#{address := {"localhost",NewPort},token := Expiring},<<"expired_token">>),
+                    silent_member(B#{address := {"localhost",NewPort}})
+                after gen_server:stop(Sup2) end
+            after stop(PA2) end
+        after stop(PA),stop(PB) end
+    after
+        catch gen_server:stop(Sup),
+        file:del_dir_r(Dir)
+    end.
+
+start(Opts) ->
+    {ok,Pid} = supervisor:start_link(?MODULE,Opts),
+    unlink(Pid),
+    Pid.
+
+stop(P) ->
+    unlink(P),
+    Ref = monitor(process,P),
+    exit(P,shutdown),
+    receive {'DOWN',Ref,process,P,_} -> ok after 2000 -> error(not_stopped) end.
+
+tls(Root) ->
+    San = {'Extension',{2,5,29,17},false,[{dNSName,"localhost"}]},
+    public_key:pkix_test_data(#{root => Root,intermediates => [],
+                               peer => [{key,{rsa,2048,65537}},{extensions,[San]}]}).
+
+config(Dir,Name,Port,T,Root) ->
+    #{state_dir => filename:join(Dir,Name),name => Name,token => T,labels => #{},capacity => 8,
+      address => {"localhost",Port},tls => tls(Root)}.
+
+rejected(#{state_dir := Dir,name := Name,token := Token,address := {Host,Port},tls := TLS},Reason) ->
+    {ok,S} = ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer}|TLS],3000),
+    try
+        H = #{<<"proto">> => 1, <<"node_id">> => edl_fleet_node:identity(Dir,Name),
+              <<"token">> => Token, <<"name">> => Name, <<"labels">> => #{},
+              <<"protocols">> => [<<"http">>],<<"capacity">> => 2,<<"version">> => <<"1">>},
+        ok = edl_fleet_session:send(S,hello,H),
+        ?assertMatch({ok,rejected,#{<<"reason">> := Reason}},edl_fleet_session:receive_frame(S,3000))
+    after ssl:close(S) end.
+
+count() -> length([I || #{id := I,connected := true} <- edl_fleet_registry:nodes()]).
+
+wait(F) -> wait(F,100).
+wait(_,0) -> error(mesh_timeout);
+wait(F,N) -> case F() of true -> ok; false -> timer:sleep(50),wait(F,N-1) end.
+
+transport_policy_test() ->
+    IP = {127,0,0,1},
+    Keys = [{edl_fleet,role},{edl_fleet,enabled},{edl_api,auth_token},{edl_api,trusted_proxy}],
+    Initial = [{A,K,application:get_env(A,K)} || {A,K} <- Keys],
+    try
+        application:set_env(edl_fleet,role,control),
+        application:set_env(edl_fleet,enabled,true),
+        application:unset_env(edl_api,auth_token),
+        ?assertError(fleet_auth_required,edl_fleet:api_transport(IP)),
+        application:set_env(edl_api,auth_token,binary:encode_hex(crypto:strong_rand_bytes(32))),
+        ?assertError(fleet_tls_required,edl_fleet:api_transport(IP)),
+        application:set_env(edl_api,trusted_proxy,true),
+        ?assertEqual(clear,edl_fleet:api_transport(IP)),
+        ?assertError(fleet_tls_required,edl_fleet:api_transport({0,0,0,0})),
+        application:set_env(edl_fleet,role,node),
+        ?assertError(node_api_must_be_local,edl_fleet:api_transport({0,0,0,0}))
+    after
+        [case Old of undefined -> application:unset_env(A,K); {ok,V} -> application:set_env(A,K,V) end
+         || {A,K,Old} <- Initial]
+    end.
+
+tooling_test_() ->
+    {timeout,90,fun tooling/0}.
+
+tooling() ->
+    {ok,_} = application:ensure_all_started(ranch),
+    Base = os:getenv("TMPDIR",os:getenv("TEMP",".")),
+    Dir = filename:join(Base,"test-enroll-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(10)))),
+    Bundle = filename:join(Dir,"bundle-worker"),
+    Old = os:getenv("EDL_STATE_DIR"),
+    try
+        ok = edl_fleet_cli:run(["init","--dir",Dir]),
+        ?assertEqual({error,exists},edl_fleet_cli:run(["init","--dir",Dir])),
+        ok = edl_fleet_cli:run(["issue","--dir",Dir,"--name","worker"]),
+        ?assertNot(filelib:is_file(filename:join(Bundle,"ca-key.pem"))),
+        File = filename:join(Dir,"initial.token"),
+        {ok,Token} = file:read_file(File),
+        Opts = #{bind => {127,0,0,1},port => 0,interval => 1,timeout => 4,ttl => 30,
+                 max_tokens => 10,max_nodes => 3,initial => File,state_dir => list_to_binary(Dir),
+                 tls => edl_fleet:tls(Dir)},
+        Sup = start(Opts),
+        try
+            ?assertNot(filelib:is_file(File)),
+            os:putenv("EDL_STATE_DIR",filename:join(Bundle,"state")),
+            Control = "localhost:"++integer_to_list(ranch:get_port(edl_fleet_ctl)),
+            ok = edl_fleet_cli:run(["join","--dir",Bundle,"--control",Control,"--token",binary_to_list(Token)]),
+            {ok,Config} = file:read_file(filename:join(Bundle,"member.json")),
+            ?assert(binary:match(Config,Token) =:= nomatch),
+            ?assertEqual(1,length(edl_fleet_registry:nodes())),
+            ?assertEqual({ok,[]},edl_fleet_registry:call(tokens))
+        after gen_server:stop(Sup) end
+    after
+        case Old of false -> os:unsetenv("EDL_STATE_DIR"); _ -> os:putenv("EDL_STATE_DIR",Old) end,
+        file:del_dir_r(Dir)
+    end.
+
+silent_member(#{state_dir := Dir,name := Name,token := Token,address := {Host,Port},tls := TLS}) ->
+    {ok,S} = ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer}|TLS],3000),
+    try
+        Id = edl_fleet_node:identity(Dir,Name),
+        H = #{<<"proto">> => 1, <<"node_id">> => Id, <<"token">> => Token, <<"name">> => Name,
+              <<"labels">> => #{},<<"protocols">> => [<<"http">>],
+              <<"capacity">> => 2,<<"version">> => <<"1">>},
+        ok = edl_fleet_session:send(S,hello,H),
+        {ok,admitted,_} = edl_fleet_session:receive_frame(S,3000),
+        {ok,ping,empty} = edl_fleet_session:receive_frame(S,2500),
+        ?assertEqual(1,count()),
+        %% A member that never answers ping must also fail pending calls.
+        ?assertEqual({error,node_unavailable},edl_fleet_registry:request(Id,fs_list,#{})),
+        wait(fun() -> count() =:= 0 end)
+    after ssl:close(S) end.
+
+replay_test() ->
+    Key = crypto:strong_rand_bytes(32),
+    Task = binary:copy(<<"b">>,40),
+    Node = binary:copy(<<"a">>,32),
+    D = #{<<"id">> => Task,<<"protocol">> => <<"bittorrent">>,<<"dir">> => <<"downloads">>,
+          <<"state">> => <<"metadata">>},
+    Digest = edl_fleet_wire:spec_digest(D),
+    Row = D#{digest => Digest},
+    Start = edl_fleet_ops:start_args(<<"magnet">>,<<"magnet:?xt=urn:btih:",Task/binary>>,#{}),
+    K = {Node,Task},
+    #{replay := Box} = edl_fleet_replay:seal(Key,K,Row,Start),
+    ?assertEqual({ok,Start#{<<"dir">> => <<"downloads">>}},edl_fleet_replay:open(Key,K,Digest,Box)),
+    ?assertEqual(error,edl_fleet_replay:open(crypto:strong_rand_bytes(32),K,Digest,Box)),
+    ?assertEqual(error,edl_fleet_replay:open(Key,{Task,Node},Digest,Box)),
+    ?assertEqual(error,edl_fleet_replay:open(Key,K,Task,Box)),
+    <<B,Rest/binary>> = base64:decode(Box),
+    ?assertEqual(error,edl_fleet_replay:open(Key,K,Digest,base64:encode(<<(B bxor 1),Rest/binary>>))),
+    ?assertEqual(Row,edl_fleet_replay:seal(disabled,K,Row,Start)),
+    ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"fleet_role">> => []})),
+    [begin
+        Ineligible = Row#{<<"state">> := State},
+        ?assertEqual(Ineligible,edl_fleet_replay:seal(Key,K,Ineligible,Start))
+     end || State <- [<<"paused">>,<<"error">>,<<"seeding">>,<<"completed">>]].
+
+records_test() ->
+    Dir = <<"test-ledger-",(binary:encode_hex(crypto:strong_rand_bytes(10)))/binary>>,
+    ok = file:make_dir(Dir),
+    File = filename:join(Dir,<<"fleet-tasks.json">>),
+    Node = binary:copy(<<"a">>,32),
+    Task = binary:copy(<<"b">>,40),
+    Nodes = [#{id => Node}],
+    D = #{<<"id">> => Task, <<"state">> => <<"paused">>, <<"dir">> => <<"download">>,
+          <<"protocol">> => <<"http">>, <<"downloaded">> => 42},
+    R = (edl_fleet_records:row(D))#{<<"node">> => Node, <<"protocol">> => <<"http">>,
+                                    <<"lost">> => false, <<"extra">> => 1},
+    try
+        ?assertEqual({ok,[]},edl_fleet_records:load(Dir,Nodes)),
+        ok = file:write_file(File,json:encode([R])),
+        {ok,[{{Node,Task},Restored}]} = edl_fleet_records:load(Dir,Nodes),
+        ?assertEqual(edl_fleet_records:row(D),edl_fleet_records:row(Restored)),
+        ?assertNot(maps:is_key(<<"extra">>,Restored)),
+        ?assertNot(maps:is_key(<<"dir">>,Restored)),
+        Exec = binary:copy(<<"c">>,32),
+        Plan = #{<<"origin">> => Node,<<"delegated_to">> => Exec,<<"fetch_back">> => true,
+                 <<"delegate_mode">> => <<"transfer">>,<<"delegation_rule">> => null},
+        Placement = R#{<<"placement">> => Plan,<<"delegate_lost">> => true},
+        ok = file:write_file(File,json:encode([Placement])),
+        ?assertMatch({ok,[{_,#{placement := Plan,delegate_lost := true}}]},
+                     edl_fleet_records:load(Dir,[#{id => Exec}|Nodes])),
+        ?assertEqual({error,invalid_records},edl_fleet_records:load(Dir,Nodes)),
+        [begin
+             ok = file:write_file(File,json:encode(Bad)),
+             ?assertEqual({error,invalid_records},edl_fleet_records:load(Dir,Nodes))
+         end || Bad <- [[R,R],[R#{<<"bytes">> := -1}],[R#{<<"node">> := Task}],
+                        [R#{<<"spec_digest">> := <<"bad">>}],[R#{<<"lost">> := true}],#{}]]
+    after file:del_dir_r(Dir) end.
+
+directory_test() ->
+    Id = binary:copy(<<"a">>,32),
+    Other = binary:copy(<<"b">>,32),
+    Pin = binary:copy(<<"c">>,64),
+    Key = <<"sha256:",Pin/binary>>,
+    Alt = <<"sha256:",Id/binary,Other/binary>>,
+    Alias = edl_fleet_manifest:key(<<42:256>>),
+    Row = #{<<"alias">> => Alias,<<"key">> => Key,<<"complete">> => true},
+    Msg = #{<<"ref">> => Id,<<"alias">> => Alias},
+    Auth = Msg#{<<"peer">> => Other,<<"key">> => Key,<<"pin">> => Pin,<<"purpose">> => <<"share">>},
+    Opt = #{connected => true,revoked => false,cert => Pin},
+    ?assertEqual({error,fleet_denied},edl_fleet_directory:authorize(Other,Pin,Alias,Key)),
+    ets:new(edl_fleet_nodes,[named_table]),
+    ets:new(edl_fleet_meta,[named_table]),
+    ets:new(edl_fleet_tasks,[named_table]),
+    try
+        ets:insert(edl_fleet_nodes,[{Id,Opt#{cert := binary:copy(<<"d">>,64)}},{Other,Opt}]),
+        edl_fleet_directory:update(Id,{127,0,0,1},0),
+        edl_fleet_directory:update(Id,[Row],1),
+        ?assertMatch(#{<<"key">> := Key,<<"nodes">> := [#{<<"node_id">> := Id}]},
+                     edl_fleet_directory:reply(peers,Msg,Other)),
+        ?assertMatch(#{<<"result">> := <<"member">>},edl_fleet_directory:reply(authorize,Auth,Id)),
+        [ ?assertMatch(#{<<"result">> := <<"denied">>},edl_fleet_directory:reply(authorize,Bad,Id)) ||
+            Bad <- [Auth#{<<"key">> := Alt},Auth#{<<"pin">> := Id},
+                    Auth#{<<"purpose">> := <<"fetch_back">>}]],
+        Task = binary:copy(<<"1">>,40),
+        Fetch = <<"fetch:",Task/binary>>,
+        edl_fleet_directory:update(Id,[Row,Row#{<<"alias">> := Fetch}],1),
+        Check = fun(Request) ->
+            maps:get(<<"result">>,edl_fleet_directory:reply(authorize,Request,Id))
+        end,
+        Access = Auth#{<<"alias">> := Fetch,<<"purpose">> := <<"fetch_back">>},
+        ?assertEqual(<<"denied">>,Check(Access)),
+        Plan = #{<<"origin">> => Other,<<"delegated_to">> => Id,<<"fetch_back">> => true},
+        ets:insert(edl_fleet_tasks,{{Other,Task},#{placement => Plan}}),
+        ?assertEqual(<<"owner">>,Check(Access)),
+        ?assertEqual(<<"denied">>,Check(Access#{<<"purpose">> := <<"share">>})),
+        ?assertEqual(<<"denied">>,Check(Access#{<<"key">> := Alt})),
+        ?assert(edl_fleet_directory:permitted(Other,Id,Fetch,#{Fetch => true})),
+        ets:insert(edl_fleet_tasks,{{Other,Task},#{placement => Plan,delegate_lost => true}}),
+        ?assertEqual(<<"denied">>,Check(Access)),
+        ?assertNot(edl_fleet_directory:permitted(Other,Id,Fetch,#{Fetch => true})),
+        Tunnel = <<"tunnel:",Pin/binary>>,
+        Open = Auth#{<<"alias">> := Tunnel,<<"key">> := Tunnel,<<"purpose">> := <<"tunnel">>},
+        ?assertEqual(<<"denied">>,Check(Open)),
+        ets:insert(edl_fleet_meta,{{grant,Tunnel},Other,Id,Task}),
+        ?assertEqual(<<"member">>,Check(Open)),
+        ?assertEqual(<<"denied">>,Check(Open#{<<"purpose">> := <<"share">>})),
+        ?assertEqual(<<"denied">>,Check(Open#{<<"key">> := Alt})),
+        ?assertNot(edl_fleet_directory:permitted(Id,Other,Tunnel,#{})),
+        ets:delete(edl_fleet_meta,{grant,Tunnel}),
+        ?assertEqual(<<"denied">>,Check(Open)),
+        edl_fleet_directory:update(Other,{127,0,0,1},0),
+        edl_fleet_directory:update(Other,[Row#{<<"key">> := Alt}],2),
+        ?assertMatch(#{<<"nodes">> := [],<<"key">> := null},edl_fleet_directory:reply(peers,Msg,Other)),
+        ets:insert(edl_fleet_nodes,{Other,Opt#{revoked := true}}),
+        ?assertMatch(#{<<"result">> := <<"denied">>},edl_fleet_directory:reply(authorize,Auth,Id)),
+        edl_fleet_directory:forget(Id),
+        ?assertMatch(#{<<"nodes">> := []},edl_fleet_directory:reply(peers,Msg,Other))
+    after
+        ets:delete(edl_fleet_nodes),
+        ets:delete(edl_fleet_tasks),
+        ets:delete(edl_fleet_meta)
+    end.

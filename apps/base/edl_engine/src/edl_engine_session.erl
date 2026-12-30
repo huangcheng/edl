@@ -37,8 +37,8 @@ init([]) ->
 
 handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Config} = S) ->
     case parse_magnet(Magnet) of
-        {ok, #{info_hash := InfoHash, trackers := Trackers, peers := Peers}} ->
-            Id = edl_hex:encode(InfoHash),
+        {ok, #{info_hash := InfoHash, trackers := Trackers, peers := Peers} = Topics} ->
+            Id = edl_bt_metainfo:info_hash_hex(Topics),
             case ets:member(?TABLE, Id) of
                 true ->
                     {reply, {error, already_exists}, S};
@@ -51,6 +51,7 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
                                                 [#{id => Id,
                                                    metainfo => undefined,
                                                    info_hash => InfoHash,
+                                                   topics => maps:with([info_hash_v2, hybrid, web_seeds], Topics),
                                                    trackers => Trackers,
                                                    dir => Dir,
                                                    peer_id => PeerId,
@@ -92,22 +93,28 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
             {reply, {error, {invalid_magnet, Reason}}, S}
     end;
 handle_call({add_url, Url, Opts}, _From, #{config := Config} = S) ->
-    case url_protocol(Url) of
-        {ok, Protocol, Module} ->
-            %% ids derive from the canonical URL so spellings of one
-            %% resource (case, default port, fragment) share one download
-            {ok, Canonical} = edl_url:canonical(Url),
-            Id = edl_hex:encode(crypto:hash(sha, Canonical)),
+    case url_download(Url) of
+        {ok, Protocol, Module, Id, Extra} ->
             case ets:member(?TABLE, Id) of
                 true ->
                     {reply, {error, already_exists}, S};
                 false ->
                     case validate_dir(Opts, Config) of
                         {ok, Dir} ->
-                            Spec = #{id => Id, url => Url, dir => Dir,
-                                     config => Config, opts => Opts},
-                            Child = #{id => Id,
-                                      start => {Module, start_link, [Spec]},
+                            {Worker,Options} = case {maps:is_key(fetch_from,Opts),Protocol} of
+                                {true,ftp} -> {edl_http_download,Opts};
+                                {true,ed2k} ->
+                                    Name = maps:get(name,Extra),
+                                    Check = {edl_ed2k_store,maps:with([name,size,hash,aich],Extra)},
+                                    {edl_http_download,Opts#{filename => <<Name/binary,".part">>,
+                                        finalizer => Check,expected_size => maps:get(size,Extra),
+                                        display_name => Name,parts => edl_ed2k_hash:part_count(maps:get(size,Extra))}};
+                                _ -> {Module,Opts}
+                            end,
+                            Spec = Extra#{id => Id, url => Url, dir => Dir,
+                                          config => Config, opts => Options},
+                            Child = #{id => Id,modules => [Module],
+                                      start => {Worker, start_link, [Spec]},
                                       restart => temporary,
                                       shutdown => 5000,
                                       type => worker},
@@ -277,6 +284,20 @@ parse_torrent(TorrentBin) ->
         _:_ -> {error, invalid_torrent}
     end.
 
+url_download(<<"ed2k:", _/binary>> = Url) ->
+    case edl_ed2k_link:download(Url) of
+        {ok, #{hash := Hash} = File} ->
+            {ok, ed2k, edl_ed2k_download, edl_hex:encode(Hash), File};
+        Error -> Error
+    end;
+url_download(Url) ->
+    case url_protocol(Url) of
+        {ok, Protocol, Module} ->
+            {ok, Canonical} = edl_url:canonical(Url),
+            {ok, Protocol, Module, edl_hex:encode(crypto:hash(sha, Canonical)), #{}};
+        Error -> Error
+    end.
+
 %% Schemes are case-insensitive (RFC 3986 §3.1).
 url_protocol(Url) when is_binary(Url) ->
     %% the URL must canonicalise (non-empty host), otherwise a scheme-only
@@ -284,6 +305,7 @@ url_protocol(Url) when is_binary(Url) ->
     case {edl_url:scheme(Url), edl_url:canonical(Url)} of
         {{ok, <<"http">>}, {ok, _}} -> {ok, http, edl_http_download};
         {{ok, <<"https">>}, {ok, _}} -> {ok, http, edl_http_download};
+        {{ok, <<"ftps">>}, {ok, _}} -> {ok, ftp, edl_ftp_download};
         {{ok, <<"ftp">>}, {ok, _}} -> {ok, ftp, edl_ftp_download};
         {{ok, _}, error} -> {error, invalid_url};
         {{ok, _Other}, {ok, _}} -> {error, unsupported_url};
@@ -385,6 +407,7 @@ child_spec(Id, MI, Dir, Opts, PeerId, Config) ->
         start => {edl_bt_torrent, start_link,
                   [#{id => Id,
                      metainfo => MI,
+                     fleet_role => maps:get(fleet_role,Opts,undefined),
                      dir => Dir,
                      peer_id => PeerId,
                      announce => maps:get(announce, Opts, true),
@@ -476,11 +499,13 @@ rebuild_registry() ->
                             [edl_bt_torrent] -> bittorrent;
                             [edl_http_download] -> http;
                             [edl_ftp_download] -> ftp;
+                            [edl_ed2k_download] -> ed2k;
                             _ -> undefined
                         end,
                         InfoHash = case Protocol of
                             bittorrent ->
                                 case edl_hex:decode(Id) of
+                                    {ok, <<_:32/binary>> = V2} -> edl_bt_v2_hash:truncate(V2);
                                     {ok, IH} -> IH;
                                     error -> undefined
                                 end;
@@ -509,7 +534,7 @@ parse_magnet(_) ->
 
 registry_protocol(Id) ->
     case ets:lookup(?TABLE, Id) of
-        [{_, _, Protocol, _}] when Protocol =:= bittorrent; Protocol =:= http; Protocol =:= ftp ->
+        [{_, _, Protocol, _}] when Protocol =:= bittorrent; Protocol =:= http; Protocol =:= ftp; Protocol =:= ed2k ->
             Protocol;
         _ -> bittorrent
     end.
@@ -518,6 +543,13 @@ registry_protocol(Id) ->
 %% drops it (the data file stays) so a re-add starts clean.
 delete_state_file(Id, Protocol, #{config := Config}) when Protocol =/= bittorrent ->
     StateDir = maps:get(state_dir, Config),
+    case Protocol of
+        ed2k -> gen_server:cast(edl_fleet_share,{forget,Id});
+        P when P =:= http; P =:= ftp ->
+            gen_server:cast(edl_fleet_share,{forget,Id}),
+            _ = file:delete(filename:join(StateDir,<<Id/binary,".manifest">>));
+        _ -> ok
+    end,
     _ = file:delete(filename:join([StateDir, <<Id/binary, ".json">>])),
     ok;
 delete_state_file(_Id, _Protocol, _S) ->

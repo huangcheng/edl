@@ -14,7 +14,19 @@
 -export([decode_json/1, download/1, error/1, max_body/0, read_body/2, reply/4,
          reply_error/3, status_for/1, utf8/1]).
 
-download(#{} = D) ->
+download(#{protocol := http, chunks := Chunks, done := Done, mirrors := Mirrors} = D) ->
+    (common_download(D))#{<<"chunks">> => Chunks, <<"done">> => Done, <<"mirrors">> => Mirrors};
+download(#{protocol := ed2k, parts := Total, parts_have := Have, sources := Sources} = D) ->
+    (common_download(D))#{<<"parts">> => Total, <<"parts_have">> => Have,
+                          <<"sources">> => Sources,
+                          <<"download_rate">> => maps:get(download_rate, D, 0),
+                          <<"upload_rate">> => maps:get(upload_rate, D, 0)};
+download(#{info_hash_v2 := V2} = D) when is_binary(V2) ->
+    (common_download(D))#{<<"info_hash_v2">> => V2, <<"meta_version">> => 2};
+download(#{} = D) -> common_download(D);
+download(_) -> #{}.
+
+common_download(D) ->
     #{
         <<"id">> => maps:get(id, D),
         <<"protocol">> => atom_to_binary(maps:get(protocol, D, bittorrent)),
@@ -30,6 +42,7 @@ download(#{} = D) ->
         <<"left">> => maps:get(left, D, maps:get(total_size, D, 0) - maps:get(downloaded, D, 0)),
         <<"total_size">> => maps:get(total_size, D, 0),
         <<"peers">> => maps:get(peers, D, 0),
+        <<"fleet_peers">> => maps:get(fleet_peers,D,0),
         <<"url">> => utf8(maps:get(url, D, <<>>)),
         <<"download_limit">> => maps:get(download_limit, D, 0),
         <<"upload_limit">> => maps:get(upload_limit, D, 0),
@@ -39,9 +52,7 @@ download(#{} = D) ->
         <<"metadata_size">> => maps:get(metadata_size, D, 0),
         <<"metadata_pieces">> => maps:get(metadata_pieces, D, 0),
         <<"metadata_have">> => maps:get(metadata_have, D, 0)
-    };
-download(_) ->
-    #{}.
+    }.
 
 optional(_Fun, undefined) -> null;
 optional(Fun, V) -> Fun(V).
@@ -68,6 +79,18 @@ utf8(Bin) when is_binary(Bin) ->
 utf8(Other) ->
     unicode:characters_to_binary(io_lib:format("~0p", [Other])).
 
+status_for(rate_limited) -> 429;
+status_for(outside_roots) -> 403;
+status_for(fleet_disabled) -> 503;
+status_for(node_unavailable) -> 503;
+status_for(node_not_found) -> 404;
+status_for(node_drained) -> 409;
+status_for(node_offline) -> 409;
+status_for(no_node_match) -> 409;
+status_for(ambiguous_id) -> 409;
+status_for(fleet_full) -> 409;
+status_for(too_large) -> 413;
+status_for(request_timeout) -> 408;
 status_for(not_found) -> 404;
 status_for(already_exists) -> 409;
 status_for(unsupported) -> 404;

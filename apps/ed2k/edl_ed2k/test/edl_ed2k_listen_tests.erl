@@ -376,3 +376,154 @@ queue_fifo_upload_test() ->
         edl_ed2k_share:stop(Share),
         edl_ed2k_test_server:rm_rf(Dir)
     end.
+
+source_exchange_test() ->
+    Fix = small_file(),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    ok = file:write_file(filename:join(Dir, <<"small.bin">>), maps:get(data, Fix)),
+    {Share, Listen, Port, _} = start_shop(Dir, Fix, #{}),
+    Hash = maps:get(root, Fix),
+    Client = edl_ed2k_test_client,
+    {ok, A} = Client:connect(Port),
+    {ok, B} = Client:connect(Port),
+    {ok, C} = Client:connect(Port),
+    try
+        Tags = [{?CT_EMULE_MISCOPTIONS2, {u32, ?SUPPORTS_SX2}}],
+        ok = Client:send(A, {hello, <<1:128>>, 0, 4662, Tags}),
+        ok = Client:send(A, {start_upload_req, Hash}),
+        {ok, accept_upload_req} = Client:recv_match(A, fun(M) -> M =:= accept_upload_req end, 2000),
+        ?assert(wait_for(fun() -> edl_ed2k_share:sources(Share, Hash) =/= [] end, 2000)),
+        ok = Client:send(B, {hello, <<2:128>>, 0, 4663, Tags}),
+        ok = Client:send(B, {set_req_file_id, Hash}),
+        Ask = {request_sources2, 4, 0, Hash},
+        ok = Client:send(B, Ask),
+        Answer = fun({answer_sources2, _, _, _}) -> true; (_) -> false end,
+        ?assertEqual({ok, {answer_sources2, 4, Hash, [{16#7F000001,4662,0,0,<<1:128>>,0}]}},
+                     Client:recv_match(B, Answer, 2000)),
+        ok = Client:send(B, Ask),
+        ?assertEqual(timeout, Client:recv_match(B, Answer, 150)),
+        Legacy = [{?CT_EMULE_MISCOPTIONS1, {u32, (1 bsl 20) bor (3 bsl 12)}}],
+        ok = Client:send(C, {hello, <<3:128>>, 0, 4664, Legacy}),
+        ok = Client:send(C, {set_req_file_id, Hash}),
+        ok = Client:send(C, {request_sources, Hash}),
+        SX1 = fun({answer_sources, _, _, _}) -> true; (_) -> false end,
+        ?assertMatch({ok, {answer_sources, 28, Hash, [{_,4662,0,0,<<1:128>>,0}]}},
+                     Client:recv_match(C, SX1, 2000)),
+        ok = Client:send(C, {start_upload_req, Hash}),
+        {ok, accept_upload_req} = Client:recv_match(C, fun(M) -> M =:= accept_upload_req end, 2000),
+        ok = Client:send(C, {request_parts, Hash, [{0, ?BS}]}),
+        Packed = fun({compressed_part, _, _, _, _}) -> true; (_) -> false end,
+        {ok, {compressed_part, Hash, 0, Size, Bytes}} = Client:recv_match(C, Packed, 2000),
+        ?assertEqual(Size, byte_size(Bytes)),
+        ?assertEqual(binary:part(maps:get(data, Fix), 0, ?BS), zlib:uncompress(Bytes))
+    after
+        Client:close(A),
+        Client:close(B),
+        Client:close(C),
+        edl_ed2k_listen:stop(Listen),
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
+credit_queue_test() ->
+    Fix = small_file(),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    State = filename:join(Dir,<<"state">>),
+    Hash = maps:get(root,Fix),
+    ok = file:write_file(filename:join(Dir,<<"small.bin">>),maps:get(data,Fix)),
+    {Share,Listen,Port,_} = start_shop(Dir,Fix,#{upload_slots => 1}),
+    Client = edl_ed2k_test_client,
+    {ok,A} = Client:connect(Port),
+    {ok,B} = Client:connect(Port),
+    {ok,C} = Client:connect(Port),
+    Favored = <<3:128>>,
+    try
+        {ok,Ledger} = edl_ed2k_credits:start_link(State),
+        edl_ed2k_credits:add(Favored,999999,0),
+        sys:get_state(Ledger),
+        ?assertEqual(1.0,edl_ed2k_credits:ratio(Favored)),
+        edl_ed2k_credits:add(Favored,1048576-999999,0),
+        sys:get_state(Ledger),
+        ?assertEqual(math:sqrt(3),edl_ed2k_credits:ratio(Favored)),
+        edl_ed2k_credits:add(Favored,100*1048576,0),
+        gen_server:stop(Ledger),
+        {ok,Restored} = edl_ed2k_credits:start_link(State),
+        ?assertEqual(10.0,edl_ed2k_credits:ratio(Favored)),
+        Take = fun(Sock) ->
+            ok = Client:send(Sock,{start_upload_req,Hash}),
+            {ok,Reply} = Client:recv_match(Sock,fun(accept_upload_req) -> true;
+                ({queue_ranking,_}) -> true; (_) -> false end,2000),
+            Reply
+        end,
+        [{ok,_} = Client:hello(Sock,<<I:128>>) || {Sock,I} <- [{A,1},{B,2},{C,3}]],
+        accept_upload_req = Take(A),
+        {queue_ranking,1} = Take(B),
+        _ = Take(C),
+        timer:sleep(100),
+        {queue_ranking,2} = Take(B),
+        Client:close(A),
+        {ok,accept_upload_req} = Client:recv_match(C,fun(M) -> M =:= accept_upload_req end,2000),
+        ok = Client:send(C,{request_parts,Hash,[{0,256}]}),
+        ?assert(wait_for(fun() -> ets:lookup(edl_ed2k_credits,Favored) =:= [{Favored,101*1048576,256}] end,2000)),
+        edl_ed2k_credits:add(Favored,0,300*1048576),
+        sys:get_state(Restored),
+        ?assertEqual(1.0,edl_ed2k_credits:ratio(Favored)),
+        gen_server:stop(Restored),
+        Path = filename:join(State,<<"ed2k-credits.json">>),
+        Bad = json:encode([[binary:encode_hex(Favored),-1,1]]),
+        ok = file:write_file(Path,Bad),
+        {ok,Invalid} = edl_ed2k_credits:start_link(State),
+        ?assertEqual([],ets:tab2list(edl_ed2k_credits)),
+        gen_server:stop(Invalid),
+        ?assertEqual({ok,iolist_to_binary(Bad)},file:read_file(Path))
+    after
+        [Client:close(Sock) || Sock <- [A,B,C]],
+        edl_ed2k_listen:stop(Listen),
+        edl_ed2k_share:stop(Share),
+        catch gen_server:stop(edl_ed2k_credits),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
+obfuscation_test_() -> {timeout,20,fun obfuscated_transfer/0}.
+
+obfuscated_transfer() ->
+    Fix = small_file(),
+    Data = maps:get(data,Fix),
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    Out = edl_ed2k_test_server:mk_tmp_dir(),
+    ok = file:write_file(filename:join(Dir,<<"item.bin">>),Data),
+    Old = application:get_env(edl_ed2k,obfuscation),
+    {Share,Listen,Port,_} = start_shop(Dir,Fix,#{}),
+    IP = {127,0,0,1},
+    User = binary:copy(<<16#55>>,16),
+    try
+        application:set_env(edl_ed2k,obfuscation,true),
+        {ok,Bad} = gen_tcp:connect(IP,Port,[binary,{active,false}],1000),
+        ok = gen_tcp:send(Bad,<<1,0:88>>),
+        ?assertEqual({error,closed},gen_tcp:recv(Bad,0,3000)),
+        gen_tcp:close(Bad),
+        {ok,Plain} = edl_ed2k_test_client:connect(Port),
+        {ok,_} = edl_ed2k_test_client:hello(Plain,<<1:128>>),
+        edl_ed2k_test_client:close(Plain),
+        Opts = #{owner=>self(),addr=>{IP,Port},hash=>maps:get(root,Fix),
+                 size=>byte_size(Data),target_user=>User},
+        {ok,Peer} = edl_ed2k_peer:start(Opts),
+        try
+            receive {ed2k_peer,Peer,{hashset,[]}} -> ok after 3000 -> error(no_hashset) end,
+            ?assertMatch(#{obfuscated:=true},edl_ed2k_peer:status(Peer))
+        after edl_ed2k_peer:stop(Peer) end,
+        Task = #{dir=>Out,state_dir=>Out,name=><<"item.bin">>,size=>byte_size(Data),
+                 hash=>maps:get(root,Fix),peers=>[{obfuscated,{IP,Port},User}],tick_ms=>10},
+        {ok,D} = edl_ed2k_download:start_link(Task),
+        try
+            wait_state(D,seeding,5000),
+            ?assertEqual({ok,Data},file:read_file(filename:join(Out,<<"item.bin">>)))
+        after edl_ed2k_download:stop(D) end
+    after
+        case Old of undefined -> application:unset_env(edl_ed2k,obfuscation);
+                    {ok,V} -> application:set_env(edl_ed2k,obfuscation,V) end,
+        edl_ed2k_listen:stop(Listen),
+        edl_ed2k_share:stop(Share),
+        edl_ed2k_test_server:rm_rf(Dir),
+        edl_ed2k_test_server:rm_rf(Out)
+    end.

@@ -1,4 +1,4 @@
-%% One process per remote peer connection. Owns the TCP socket, performs
+%% One process per remote peer connection. Owns the byte stream, performs
 %% the handshake, decodes wire messages and forwards them to the torrent
 %% process. Started unlinked; the torrent monitors this process, and this
 %% process monitors the torrent so neither side leaks a socket.
@@ -65,22 +65,36 @@ init([inbound, TorrentPid, Spec]) ->
 %% Socket events
 %%-----------------------------------------------------------------------------
 
-handle_info(connect, #{spec := #{addr := {Ip, Port}}} = S) ->
-    Opts = [binary, {packet, raw}, {active, once}, {nodelay, true},
-            {send_timeout, 10000}, {send_timeout_close, true}],
-    case gen_tcp:connect(Ip, Port, Opts, ?CONNECT_TIMEOUT) of
-        {ok, Sock} ->
-            #{info_hash := InfoHash, peer_id := OurPeerId, reserved := Reserved} = maps:get(spec, S),
-            ok = gen_tcp:send(Sock, edl_bt_wire:encode_handshake(Reserved, InfoHash, OurPeerId)),
-            {noreply, S#{sock := Sock, stage := handshake}};
-        {error, Reason} ->
-            notify(S, {peer_failed, self(), {connect, Reason}}),
-            {stop, normal, S}
+handle_info(connect, #{spec := Spec} = S) ->
+    Mode = edl_bt_obfuscation:mode(),
+    Transport = maps:get(transport,Spec,tcp),
+    Streams = case Transport of
+        fleet -> [{fleet,maps:get(info_hash,Spec)}];
+        utp -> [utp,tcp];
+        tcp -> [tcp]
+    end,
+    Methods = case Mode of disabled -> [plain]; enabled -> [mse,plain]; required -> [mse] end,
+    %% A managed stream is already mutually authenticated and encrypted.
+    %% Never dial a data endpoint via a public peer transport.
+    Choices = case Transport of fleet -> [plain]; _ -> Methods end,
+    case dial([{T,M} || M <- Choices,T <- Streams],Spec) of
+        {ok,Sock,Hello,Cipher} ->
+            edl_bt_socket:active(Sock),
+            handshake_data(push_buf(Hello,S#{sock := Sock,stage := handshake,cipher => Cipher}));
+        {error,Reason} ->
+            notify(S,{peer_failed,self(),{connect,Reason}}),
+            {stop,normal,S}
     end;
-handle_info({adopt_socket, Sock, Handshake, Rest}, #{stage := awaiting} = S) ->
-    ok = inet:setopts(Sock, [binary, {packet, raw}, {active, once}, {nodelay, true},
-                             {send_timeout, 10000}, {send_timeout_close, true}]),
-    S1 = S#{sock := Sock,
+handle_info({adopt_socket,Sock,Handshake,Rest},S) ->
+    handle_info({adopt_socket,Sock,Handshake,Rest,plain},S);
+handle_info({adopt_socket, Sock, Handshake, Rest,Cipher}, #{stage := awaiting} = S) ->
+    ok = case Sock of
+        {fleet,_,_} -> edl_bt_socket:active(Sock);
+        {utp,_,_} -> edl_bt_socket:active(Sock);
+        _ -> inet:setopts(Sock, [binary, {packet, raw}, {active, once}, {nodelay, true},
+                                  {send_timeout, 10000}, {send_timeout_close, true}])
+    end,
+    S1 = S#{sock := Sock,cipher => Cipher,
             stage := messages,
             buf => [Rest],
             buf_size => byte_size(Rest),
@@ -90,9 +104,17 @@ handle_info({adopt_socket, Sock, Handshake, Rest}, #{stage := awaiting} = S) ->
         {ok, S2} -> messages_data(S2);
         {stop, S2} -> {stop, normal, S2}
     end;
+handle_info({ssl,Sock,Data},#{sock := {fleet,Sock,_} = Stream} = S) ->
+    handle_info({tcp,Stream,Data},S);
+handle_info({fleet_closed,Sock},#{sock := {fleet,Sock,_} = Stream} = S) ->
+    handle_info({tcp_closed,Stream},S);
+handle_info({ssl_closed,Sock},#{sock := {fleet,Sock,_} = Stream} = S) ->
+    handle_info({tcp_closed,Stream},S);
+handle_info({ssl_error,Sock,Reason},#{sock := {fleet,Sock,_} = Stream} = S) ->
+    handle_info({tcp_error,Stream,Reason},S);
 handle_info({tcp, Sock, Data}, #{sock := Sock} = S) ->
-    inet:setopts(Sock, [{active, once}]),
-    S2 = push_buf(Data, S#{last_recv := now_ms()}),
+    edl_bt_socket:active(Sock),
+    S2 = push_buf(edl_bt_obfuscation:decode(maps:get(cipher,S),Data), S#{last_recv := now_ms()}),
     case maps:get(stage, S2) of
         handshake -> handshake_data(S2);
         messages -> messages_data(S2);
@@ -114,7 +136,7 @@ handle_info(tick, #{sock := Sock, last_recv := LastRecv} = S) ->
             {stop, normal, S};
         false ->
             case Now - LastRecv >= ?KEEPALIVE_AFTER of
-                true -> gen_tcp:send(Sock, edl_bt_wire:encode(keep_alive));
+                true -> send_wire(Sock,edl_bt_wire:encode(keep_alive),S);
                 false -> ok
             end,
             {noreply, S#{tick_timer := erlang:send_after(?TICK_INTERVAL, self(), tick)}}
@@ -128,6 +150,51 @@ handle_info(_Other, S) ->
 %% Protocol stages
 %%-----------------------------------------------------------------------------
 
+%% A failed negotiation always discards the whole stream. Only enabled
+%% permits a new plaintext connection after all MSE attempts fail.
+dial([],_) -> {error,handshake_failed};
+dial([{Transport,Method}|More],#{addr := Addr,info_hash := H,peer_id := Id,reserved := R} = Spec) ->
+    case open(Transport,Addr) of
+        {ok,Sock} ->
+            Hello = edl_bt_wire:encode_handshake(R,H,Id),
+            Exchange = case Method of
+                mse -> edl_bt_obfuscation:connect(Sock,H,Hello,?CONNECT_TIMEOUT);
+                plain ->
+                    case edl_bt_socket:send(Sock,Hello) of
+                        ok -> {ok,plain};
+                        Other -> Other
+                    end
+            end,
+            Result = case Exchange of
+                {ok,Cipher} ->
+                    case edl_bt_socket:recv(Sock,?HANDSHAKE_LEN,?CONNECT_TIMEOUT) of
+                        {ok,Bytes} -> {ok,Sock,edl_bt_obfuscation:decode(Cipher,Bytes),Cipher};
+                        Err -> Err
+                    end;
+                Err -> Err
+            end,
+            case Result of
+                {ok,_,_,_} -> Result;
+                _ -> edl_bt_socket:close(Sock),dial(More,Spec)
+            end;
+        {error,_} -> dial(More,Spec)
+    end.
+
+open({fleet,Hash},Addr) ->
+    try
+        Provider = ets:lookup_element(edl_fleet_share,bt_provider,2),
+        Provider:dial_bt(Addr,Hash)
+    catch _:_ -> {error,fleet_denied} end;
+open(utp,Addr) -> edl_bt_utp_owner:connect(edl_bt_utp_owner,Addr,?CONNECT_TIMEOUT);
+open(tcp,{Ip,Port}) ->
+    Family = case tuple_size(Ip) of 8 -> inet6; _ -> inet end,
+    Opts = [Family,binary,{packet,raw},{active,false},{nodelay,true},
+            {send_timeout,10000},{send_timeout_close,true}],
+    gen_tcp:connect(Ip,Port,Opts,?CONNECT_TIMEOUT).
+
+send_wire(Sock,Data,S) ->
+    edl_bt_socket:send(Sock,edl_bt_obfuscation:encode(maps:get(cipher,S),Data)).
+
 handshake_data(#{buf_size := Size} = S) when Size < ?HANDSHAKE_LEN ->
     {noreply, S};
 handshake_data(#{buf := Chunks} = S) ->
@@ -135,7 +202,11 @@ handshake_data(#{buf := Chunks} = S) ->
     case edl_bt_wire:decode_handshake(Bin) of
         {ok, #{info_hash := RemoteIH} = Handshake, Rest} ->
             #{info_hash := OurIH} = maps:get(spec, S),
-            case RemoteIH =:= OurIH of
+            ValidId = case maps:get(transport,maps:get(spec,S),tcp) of
+                fleet -> case maps:get(peer_id,Handshake) of <<"-EDFL01-",_:96>> -> true; _ -> false end;
+                _ -> true
+            end,
+            case RemoteIH =:= OurIH andalso ValidId of
                 false ->
                     notify(S, {peer_failed, self(), info_hash_mismatch}),
                     {stop, normal, S};
@@ -153,13 +224,19 @@ handshake_data(#{buf := Chunks} = S) ->
 
 post_handshake(Handshake, #{sock := Sock, spec := Spec, pending := Pending} = S) ->
     #{piece_count := Count, have := Have} = Spec,
-    Initial = [{bitfield, edl_bt_piece:bitfield(Have, Count)} || Have =/= 0],
+    Fast = edl_bt_wire:fast(maps:get(reserved, Spec, <<>>)) andalso
+           edl_bt_wire:fast(maps:get(reserved, Handshake, <<>>)),
+    Initial = case Fast of
+                  true when Have =:= 0 -> [have_none];
+                  true when Have =:= (1 bsl Count) - 1 -> [have_all];
+                  _ -> [{bitfield, edl_bt_piece:bitfield(Have, Count)} || Have =/= 0]
+              end,
     Outgoing = Initial ++ lists:reverse(Pending),
     case Outgoing of
         [] ->
             finish_handshake(Handshake, S);
         _ ->
-            case gen_tcp:send(Sock, [edl_bt_wire:encode(M) || M <- Outgoing]) of
+            case send_wire(Sock,[edl_bt_wire:encode(M) || M <- Outgoing],S) of
                 ok -> finish_handshake(Handshake, S);
                 {error, Reason} ->
                     notify(S, {peer_failed, self(), {send, Reason}}),
@@ -168,9 +245,10 @@ post_handshake(Handshake, #{sock := Sock, spec := Spec, pending := Pending} = S)
     end.
 
 finish_handshake(Handshake, #{sock := Sock, torrent := TorrentPid} = S) ->
-    case inet:peername(Sock) of
+    case edl_bt_socket:peername(Sock) of
         {ok, Addr} ->
-            TorrentPid ! {peer_ready, self(), Handshake, Addr},
+            Transport = case Sock of {utp,_,_} -> utp; {fleet,_,_} -> fleet; _ -> tcp end,
+            TorrentPid ! {peer_ready, self(), Handshake#{transport => Transport}, Addr},
             {ok, S#{pending := []}};
         {error, Reason} ->
             %% the peer went away between its handshake and now
@@ -235,7 +313,7 @@ handle_call(_Request, _From, S) ->
     {reply, {error, bad_request}, S}.
 
 send_data(Data, #{sock := Sock} = S) ->
-    case gen_tcp:send(Sock, Data) of
+    case send_wire(Sock,Data,S) of
         ok ->
             {noreply, S};
         {error, Reason} ->
@@ -244,7 +322,7 @@ send_data(Data, #{sock := Sock} = S) ->
     end.
 
 terminate(_Reason, #{sock := Sock}) when Sock =/= undefined ->
-    gen_tcp:close(Sock),
+    edl_bt_socket:close(Sock),
     ok;
 terminate(_Reason, _S) ->
     ok.

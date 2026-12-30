@@ -4,7 +4,7 @@
 -export([canonical/1, redact/1, scheme/1]).
 
 %% Default ports per scheme; a canonical URL omits them.
--define(DEFAULT_PORTS, #{<<"http">> => 80, <<"https">> => 443, <<"ftp">> => 21}).
+-define(DEFAULT_PORTS, #{<<"http">> => 80, <<"https">> => 443, <<"ftp">> => 21, <<"ftps">> => 21}).
 
 %% Lower-cased scheme of a URL ({ok, Scheme}) or `error` when the string has
 %% no parseable scheme. Schemes are case-insensitive (RFC 3986 §3.1).

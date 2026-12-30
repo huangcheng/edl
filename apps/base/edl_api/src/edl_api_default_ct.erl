@@ -11,11 +11,13 @@
 -module(edl_api_default_ct).
 -behaviour(cowboy_middleware).
 
--export([execute/2, origin_allowed/2]).
+-export([execute/2, origin_allowed/2, same_origin/2]).
 
 execute(Req, Env) ->
     Method = cowboy_req:method(Req),
-    case is_mutating(Method) andalso cross_site(Req) of
+    Mcp = maps:get(handler,Env,undefined) =:= edl_mcp_http,
+    OriginChecked = Mcp andalso cowboy_req:header(<<"origin">>,Req) =/= undefined,
+    case is_mutating(Method) andalso not OriginChecked andalso cross_site(Req) of
         true ->
             Body = json:encode(edl_api_json:error(<<"cross-origin request rejected">>)),
             Req2 = cowboy_req:reply(403,
@@ -31,7 +33,7 @@ execute(Req, Env) ->
                                             Body, Req),
                     {stop, Req2};
                 false ->
-                    Req2 = maybe_inject_content_type(Method, Req),
+                    Req2 = case Mcp of true -> Req; false -> maybe_inject_content_type(Method, Req) end,
                     {ok, Req2, Env}
             end
     end.
@@ -72,7 +74,9 @@ origin_allowed(Origin, Req) ->
     %% only an explicitly listed origin is trusted for mutations; the CORS
     %% wildcard ("*") opens reads, it does not disable CSRF protection
     CorsOk = edl_api_cors:allowed_exact(Origin, application:get_env(edl_api, cors_origins, [])),
-    CorsOk orelse
+    CorsOk orelse same_origin(Origin, Req).
+
+same_origin(Origin, Req) ->
         try uri_string:parse(Origin) of
             #{host := Host, scheme := Scheme} = Parsed ->
                 OriginPort = case maps:get(port, Parsed, undefined) of

@@ -1,0 +1,50 @@
+%% The same routes exist on standalone servers so clients can distinguish
+%% a disabled fleet from a missing node.
+-module(edl_api_fleet).
+-export([init/2]).
+
+init(Req,Kind) ->
+    case edl_fleet:role() of
+        control -> handle(cowboy_req:method(Req),Kind,Req);
+        _ -> failure(fleet_disabled,Req)
+    end.
+
+handle(<<"GET">>,summary,Req) ->
+    Nodes = edl_fleet_registry:nodes(),
+    case edl_fleet_registry:call(tokens) of
+        {ok,T} ->
+            reply(200,#{enabled => true,role => control,nodes => length(Nodes),
+                        connected_nodes => length([ok || #{connected := true} <- Nodes]),tokens => length(T)},Req);
+        {error,E} -> failure(E,Req)
+    end;
+handle(<<"GET">>,nodes,Req) -> reply(200,#{nodes => edl_fleet_registry:nodes()},Req);
+handle(<<"GET">>,node,Req) -> respond(200,edl_fleet_registry:call({get,cowboy_req:binding(id,Req)}),Req);
+handle(<<"PATCH">>,node,Req) -> body(Req,fun(Map) -> {patch,cowboy_req:binding(id,Req),Map} end,200);
+handle(<<"POST">>,tokens,Req) -> body(Req,fun(_) -> mint end,201);
+handle(<<"GET">>,tokens,Req) ->
+    case edl_fleet_registry:call(tokens) of
+        {ok,T} -> reply(200,#{tokens => T},Req);
+        {error,E} -> failure(E,Req)
+    end;
+handle(_,_,Req) -> {ok,cowboy_req:reply(405,Req),#{}}.
+
+body(Req,Op,Status) ->
+    case edl_api_json:read_body(Req,min(65536,edl_api_json:max_body())) of
+        {ok,Body,R} ->
+            case edl_api_json:decode_json(case Body of <<>> -> <<"{}">>; _ -> Body end) of
+                {ok,M} when is_map(M) -> respond(Status,edl_fleet_registry:call(Op(M)),R);
+                _ -> failure(invalid_request,R)
+            end;
+        {error,E} -> failure(E,Req)
+    end.
+
+respond(Status,{ok,Result},Req) -> reply(Status,Result,Req);
+respond(_,{error,E},Req) -> failure(E,Req).
+
+failure(Reason,Req) ->
+    {stop,R,_} = edl_api_json:reply_error(Req,#{},Reason),
+    {ok,R,#{}}.
+
+reply(Code,Data,Req) ->
+    Headers = #{<<"content-type">> => <<"application/json">>,<<"cache-control">> => <<"no-store">>},
+    {ok,cowboy_req:reply(Code,Headers,json:encode(Data),Req),#{}}.

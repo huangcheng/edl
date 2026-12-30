@@ -165,8 +165,8 @@ unknown_opcode_test() ->
     ?assertEqual({ok, {unknown, ?KADEMLIA_SEARCH_REQ, <<"kad1">>}},
                  edl_ed2k_kad:decode(<<16#E5, ?KADEMLIA_SEARCH_REQ, Z/binary>>)),
     %% the declared but unmodelled Kad2 opcodes are carried as unknown too
-    ?assertEqual({ok, {unknown, ?KADEMLIA2_SEARCH_KEY_REQ, <<"x">>}},
-                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_SEARCH_KEY_REQ, "x">>)),
+    ?assertEqual({ok, {unknown, ?KADEMLIA2_SEARCH_NOTES_REQ, <<"x">>}},
+                 edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_SEARCH_NOTES_REQ, "x">>)),
     ?assertEqual({ok, {unknown, ?KADEMLIA2_PUBLISH_NOTES_REQ, <<>>}},
                  edl_ed2k_kad:decode(<<16#E4, ?KADEMLIA2_PUBLISH_NOTES_REQ>>)),
     %% an unknown tuple re-encodes to the same datagram
@@ -273,3 +273,98 @@ within_range_test() ->
     ?assert(edl_ed2k_kad:within_range(Zero, <<0:32, 16#FF:8, 16#FF:8, 16#FF:8, 16#FF:8, 0:64>>)),
     ?assert(edl_ed2k_kad:within_range(?A, ?A)),
     ?assertNot(edl_ed2k_kad:within_range(?A, ?B)).
+
+file_key_test() ->
+    Md4 = <<0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15>>,
+    Key = <<3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12>>,
+    ?assertEqual(Key, edl_ed2k_kad:key(Md4)),
+    ?assertEqual(Md4, edl_ed2k_kad:key(Key)),
+    ?assertEqual(binary:decode_unsigned(Md4), edl_ed2k_kad:distance(Key, <<0:128>>)),
+    ?assertEqual({ok, 4662, 3}, edl_ed2k_kad:direct_source(edl_ed2k_kad:source_tags(3, 4662, 4672))),
+    ?assertEqual(error, edl_ed2k_kad:direct_source([{?TAG_SOURCETYPE, {u8, 1}}])).
+
+zone_limit_test() ->
+    Self = <<0:128>>,
+    Contacts = [{edl_ed2k_kad:key(<<255, I:120>>), <<127,0,0,1>>, I, 4662, 8} ||
+                   I <- lists:seq(1, 14)],
+    Table = lists:foldl(fun(C, Acc) -> edl_ed2k_kad_table:insert(Self, C, Acc) end,
+                        [], Contacts),
+    ?assertEqual(10, length(Table)),
+    ?assertEqual(lists:sublist(Contacts, 3), edl_ed2k_kad_table:closest(Self, 3, Table)).
+
+keyword_test() ->
+    Key = binary:decode_hex(<<"7A0148A452D821AFE80AC15F9D72A67A">>),
+    ?assertEqual([{<<"abc">>, Key}], edl_ed2k_kad:keywords(<<"ABC-x_abc.a">>)),
+    ?assertEqual([], edl_ed2k_kad:keywords(<<255,0,1>>)),
+    Query = {search_key_req, Key, 257},
+    Wire = <<16#E4, 16#33, Key/binary, 1, 1>>,
+    ?assertEqual(Wire, edl_ed2k_kad:encode(Query)),
+    ?assertEqual({ok, Query}, edl_ed2k_kad:decode(Wire)),
+    Tags = edl_ed2k_kad:keyword_tags(<<"abc">>, 3),
+    Pub = {publish_key_req, Key, [{?A, Tags}]},
+    Bytes = <<16#E4,16#43,Key/binary,1,0,?A/binary,3,
+              2,1,0,1,3,0,"abc",11,1,0,2,3:64/little,3,1,0,21,1:32/little>>,
+    ?assertEqual(Bytes, edl_ed2k_kad:encode(Pub)),
+    ?assertEqual({ok, Pub}, edl_ed2k_kad:decode(Bytes)),
+    ?assertEqual({ok, <<"abc">>, 3}, edl_ed2k_kad:keyword_file(Key, Tags)),
+    ?assertEqual(error, edl_ed2k_kad:keyword_file(?A, Tags)),
+    ?assertEqual(error, edl_ed2k_kad:keyword_file(Key, edl_ed2k_kad:keyword_tags(<<"../abc">>, 3))),
+    [?assertMatch({error, {bad_payload, _}}, edl_ed2k_kad:decode(Bad)) ||
+        Bad <- [<<16#E4,16#33,"x">>, <<16#E4,16#33,Key/binary,0,128>>,
+                <<16#E4,16#43,Key/binary,1,0>>, <<Bytes/binary,0>>]].
+
+restrictive_keyword_test() ->
+    %% (contains "sample" OR extension "bin") AND NOT size <= 2.
+    B = <<0,2,0,1,1,6,0,"SaMpLe",2,3,0,"BIN",1,0,4,8,2:64/little,4,1,0,2>>,
+    Q = {search_key_req,?A,257,B},
+    Wire = <<16#e4,16#33,?A/binary,1,129,B/binary>>,
+    ?assertEqual(Wire,edl_ed2k_kad:encode(Q)),
+    ?assertEqual({ok,Q},edl_ed2k_kad:decode(Wire)),
+    {ok,Expr} = edl_ed2k_kad:expression(B),
+    ?assert(edl_ed2k_kad:matches(Expr,<<"Sample.txt">>,3)),
+    ?assert(edl_ed2k_kad:matches(Expr,<<"abc.bin">>,3)),
+    ?assertNot(edl_ed2k_kad:matches(Expr,<<"abc.bin">>,2)),
+    ?assertNot(edl_ed2k_kad:matches(Expr,<<"abc.txt">>,3)),
+    {ok,Both} = edl_ed2k_kad:expression(<<0,0,1,3,0,"abc",3,3:32/little,0,1,0,2>>),
+    ?assert(edl_ed2k_kad:matches(Both,<<"abc.bin">>,3)),
+    ?assertNot(edl_ed2k_kad:matches(Both,<<"abc.bin">>,4)),
+    [ ?assertMatch({error,{bad_payload,16#33}},
+        edl_ed2k_kad:decode(<<16#e4,16#33,?A/binary,0,128,Bad/binary>>))
+      || Bad <- [<<B/binary,0>>,<<1,1,0,255>>,<<3,0:32,6,1,0,2>>,<<0,3>>,<<0:400>>] ].
+
+port_consensus_test() ->
+    T = edl_ed2k_kad_table,
+    First = T:port_vote(a,4600,{0,#{}}),
+    ?assertEqual(First,T:port_vote(a,4601,First)),
+    Second = T:port_vote(b,4601,First),
+    ?assertMatch({4601,_},T:port_vote(c,4601,Second)),
+    ?assertMatch({4600,_},T:port_vote(b,4600,First)),
+    Unreliable = T:port_vote(c,4602,Second),
+    ?assertEqual(Unreliable,T:port_vote(d,4601,Unreliable)),
+    ?assertMatch({0,_},Unreliable).
+
+helper_selection_test() ->
+    T = edl_ed2k_kad_table,
+    C = fun(N,V) -> {<<N:128>>,<<127,0,0,N>>,4600,4700,V} end,
+    Args = [<<1:128>>,{127,0,0,2},#{{127,0,0,3}=>true},{127,0,0,4}],
+    Skip = [C(1,8),C(2,8),C(3,8),C(4,8),C(5,5)],
+    ?assertEqual(none,apply(T,helper,Args++[Skip])),
+    ?assertEqual({{127,0,0,6},4700},apply(T,helper,Args++[Skip++[C(6,6)]])).
+
+buddy_vectors_test() ->
+    K = edl_ed2k_kad,
+    B = <<1:128>>,
+    U = <<2:128>>,
+    ?assertEqual(<<16#ff:8,(-1):119,0:1>>,K:buddy_id(B)),
+    [begin
+         Data = <<16#e4,Op,B/binary,U/binary,16#36,16#12>>,
+         M = {Kind,B,U,4662},
+         ?assertEqual(Data,K:encode(M)),
+         ?assertEqual({ok,M},K:decode(Data)),
+         ?assertMatch({error,_},K:decode(binary:part(Data,0,35)))
+     end || {Op,Kind} <- [{16#51,find_buddy},{16#5a,buddy_found},{16#52,callback_req}]],
+    ?assertEqual({ok,{buddy_found,B,U,4662,3}},K:decode(<<16#e4,16#5a,B/binary,U/binary,54,18,3>>)),
+    Tags = K:buddy_tags(3,4600,4600,B,{<<1,2,3,4>>,4601}),
+    ?assertEqual({ok,4600,3,B,{{1,2,3,4},4601}},K:buddy_source(Tags)),
+    ?assertEqual(error,K:direct_source(Tags)),
+    ?assertEqual(error,K:buddy_source(lists:keydelete(<<16#f8>>,1,Tags))).

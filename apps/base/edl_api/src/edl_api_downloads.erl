@@ -2,9 +2,10 @@
 %% POST /api/downloads       -> add a download
 %%    JSON:      {"torrent": "<base64 .torrent>", "dir": "...", "peers": [["1.2.3.4", 6881]]}
 %%    Raw body:  application/x-bittorrent or application/octet-stream (.torrent bytes)
-%%    or        {"url": "http(s)://... | ftp://... | magnet:..."} for URL and
+%%    or        {"url": "http(s)://... | ftp(s)://... | magnet:..."} for URL and
 %%              magnet downloads, or {"magnet": "magnet:..."}
 -module(edl_api_downloads).
+-export([opts_from/1, decode_base64/1]).
 -export([init/2]).
 -export([allowed_methods/2, content_types_provided/2, content_types_accepted/2,
          to_json/2, from_json/2, from_torrent/2]).
@@ -24,9 +25,9 @@ content_types_accepted(Req, State) ->
       {{<<"application">>, <<"octet-stream">>, '*'}, from_torrent}], Req, State}.
 
 to_json(Req, State) ->
-    case edl_engine:list() of
+    case edl_api_tasks:list() of
         {ok, List} ->
-            Body = json:encode(#{<<"downloads">> => [edl_api_json:download(D) || D <- List]}),
+            Body = json:encode(#{<<"downloads">> => List}),
             {Body, Req, State};
         {error, Reason} ->
             %% an unavailable engine is reported, never shown as "no downloads"
@@ -98,25 +99,25 @@ from_torrent(Req0, State) ->
     end.
 
 add(Req, State, TorrentBin, Opts) ->
-    case edl_engine:add(TorrentBin, Opts) of
+    case edl_api_tasks:add(<<"torrent">>,TorrentBin,Opts) of
         {ok, Id} ->
-            edl_api_json:reply(Req, State, 201, #{<<"id">> => Id});
+            edl_api_json:reply(Req, State, 201, Id);
         {error, Reason} ->
             edl_api_json:reply_error(Req, State, Reason)
     end.
 
 add_url(Req, State, Url, Opts) ->
-    case edl_engine:add_url(Url, Opts) of
+    case edl_api_tasks:add(<<"url">>,Url,Opts) of
         {ok, Id} ->
-            edl_api_json:reply(Req, State, 201, #{<<"id">> => Id});
+            edl_api_json:reply(Req, State, 201, Id);
         {error, Reason} ->
             edl_api_json:reply_error(Req, State, Reason)
     end.
 
 add_magnet(Req, State, Magnet, Opts) ->
-    case edl_engine:add_magnet(Magnet, Opts) of
+    case edl_api_tasks:add(<<"magnet">>,Magnet,Opts) of
         {ok, Id} ->
-            edl_api_json:reply(Req, State, 201, #{<<"id">> => Id});
+            edl_api_json:reply(Req, State, 201, Id);
         {error, {invalid_magnet, Reason}} ->
             edl_api_json:reply(Req, State, 400, edl_api_json:error({invalid_magnet, Reason}));
         {error, Reason} ->
@@ -131,6 +132,42 @@ decode_base64(B64) ->
     end.
 
 
+%% Never silently execute a remotely targeted download on the local node.
+opts_from(Map) when is_map_key(<<"node">>,Map); is_map_key(<<"node_labels">>,Map);
+                    is_map_key(<<"delegate_to">>,Map); is_map_key(<<"delegate_labels">>,Map);
+                    is_map_key(<<"delegate_mode">>,Map); is_map_key(<<"fetch_back">>,Map) ->
+    case edl_fleet:role() of
+        standalone -> {error,<<"fleet_disabled">>};
+        node -> {error,placement_unavailable};
+        control ->
+            Target = maps:with([<<"node">>,<<"node_labels">>],Map),
+            Delegation = maps:with([<<"delegate_to">>,<<"delegate_labels">>,<<"delegate_mode">>,<<"fetch_back">>],Map),
+            case maps:to_list(Target) of
+                [] when map_size(Delegation)>0 -> placement(Map,local,Delegation);
+                [{<<"node">>,Id}] when is_binary(Id),byte_size(Id)>0 -> placement(Map,Id,Delegation);
+                [{<<"node_labels">>,Labels}] ->
+                    case edl_fleet_wire:labels(Labels) of
+                        true -> placement(Map,Labels,Delegation);
+                        false -> {error,invalid_selector}
+                    end;
+                _ -> {error,invalid_selector}
+            end
+    end;
+opts_from(Map) when is_map_key(<<"seed_to_fleet">>,Map); is_map_key(<<"mirrors">>,Map); is_map_key(<<"checksum">>,Map) ->
+    case edl_url:scheme(maps:get(<<"url">>,Map,undefined)) of
+        {ok,Scheme} when Scheme =:= <<"http">>; Scheme =:= <<"https">>;
+                          (Scheme =:= <<"ftp">> orelse Scheme =:= <<"ftps">>) andalso
+                          not is_map_key(<<"mirrors">>,Map) ->
+            case edl_http_chunks:options(Map) of
+                {ok,HTTP} ->
+                    case opts_from(maps:without([<<"mirrors">>,<<"checksum">>,<<"seed_to_fleet">>],Map)) of
+                        {ok,Base} -> {ok,maps:merge(Base,HTTP)};
+                        Error -> Error
+                    end;
+                Error -> Error
+            end;
+        _ -> {error,invalid_http_options}
+    end;
 opts_from(Map) ->
     DirOpts = case maps:find(<<"dir">>, Map) of
         {ok, Dir} when is_binary(Dir), byte_size(Dir) > 0 -> {ok, #{dir => Dir}};
@@ -152,6 +189,13 @@ opts_from(Map) ->
             end;
         {error, _} = Err ->
             Err
+    end.
+
+placement(Map,Selector,Delegation) ->
+    Base = maps:without([<<"node">>,<<"node_labels">>|maps:keys(Delegation)],Map),
+    case opts_from(Base) of
+        {ok,Opts} -> {ok,Opts#{target => Selector,delegation => Delegation}};
+        Error -> Error
     end.
 
 peers([], Acc) ->

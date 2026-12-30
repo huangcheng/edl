@@ -8,7 +8,7 @@
 %% client-supplied path.
 %%
 %% The upload queue follows the protocol queue: at most upload_slots
-%% (default 10) peers hold a slot; everyone else is queued FIFO and receives
+%% (default 10) peers hold a slot; ties are FIFO and each waiting peer receives
 %% its 1-based rank. When a slot is released (cancel, end of download, or a
 %% peer process dying) the queue head is granted the slot and notified with
 %% {edl_ed2k_share_slot, Share, Hash}. Both slot holders and queued peers
@@ -20,8 +20,8 @@
 -include_lib("kernel/include/file.hrl").
 -include_lib("edl_ed2k_core/include/edl_ed2k_wire.hrl").
 
--export([start_link/0, start_link/1, lookup/2, add_file/2, rebuild/1,
-         request_upload/3, release/2, status/1, stop/1]).
+-export([register_source/3, sources/2, start_link/0, start_link/1, lookup/2, add_file/2, rebuild/1,
+         request_upload/3, request_upload/4, release/2, status/1, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(DEFAULT_UPLOAD_SLOTS, 10).
@@ -38,7 +38,10 @@
     %% hashes added through add_file/2 while a builder was running: they are
     %% newer than the scan and survive the merge
     pending_added = #{} :: #{binary() => true},
+    owners = #{},
+    sources = #{},
     slots = #{} :: #{pid() => binary()},
+    waiting = #{},
     queue = [] :: [{pid(), binary()}],
     queue_len = 0 :: non_neg_integer(),
     monitors = #{} :: #{pid() => reference()}
@@ -73,12 +76,15 @@ rebuild(Share) ->
     gen_server:call(Share, rebuild, 5000).
 
 %% Ask for an upload slot for a file. {accept} means the caller may send
-%% ACCEPTUPLOADREQ; {queued, Rank} means the caller is in the FIFO queue and
+%% ACCEPTUPLOADREQ; {queued, Rank} means the caller is in the upload queue and
 %% will receive {edl_ed2k_share_slot, Share, Hash} when promoted.
 -spec request_upload(gen_server:server_ref(), pid(), binary()) ->
           accept | {queued, pos_integer()} | {error, term()}.
 request_upload(Share, Peer, Hash) ->
-    gen_server:call(Share, {request_upload, Peer, Hash}, 5000).
+    request_upload(Share,Peer,Hash,undefined).
+
+request_upload(Share,Peer,Hash,User) ->
+    gen_server:call(Share,{request_upload,Peer,Hash,User},5000).
 
 -spec release(gen_server:server_ref(), pid()) -> ok.
 release(Share, Peer) ->
@@ -92,6 +98,12 @@ status(Share) ->
 stop(Share) ->
     _ = try gen_server:stop(Share) catch _:_ -> ok end,
     ok.
+
+register_source(Share, Hash, Source) ->
+    gen_server:cast(Share, {source, self(), Hash, Source}).
+
+sources(Share, Hash) ->
+    gen_server:call(Share, {sources, self(), Hash}).
 
 %% --- gen_server --------------------------------------------------------------
 
@@ -125,19 +137,24 @@ handle_call({lookup, Hash}, _From, S) when is_binary(Hash) ->
         {ok, Entry} -> {reply, {ok, Entry}, S};
         error -> {reply, error, S}
     end;
-handle_call({add_file, Entry}, _From, S) ->
+handle_call({add_file, Entry}, {Caller, _}, S) ->
     case validate_entry(Entry) of
         ok ->
             Hash = maps:get(hash, Entry),
             %% updating an already indexed hash is allowed at the cap
             case map_size(S#state.index) < ?MAX_FILES orelse maps:is_key(Hash, S#state.index) of
                 true ->
-                    Entry1 = maps:with([path, name, size, hash, hashset], Entry),
+                    File = maps:with([path, name, size, hash, hashset], Entry),
+                    Entry1 = case maps:get(temporary, Entry, false) of
+                        true -> File#{owner => Caller};
+                        false -> File
+                    end,
                     Pending = case S#state.builder of
                                   undefined -> S#state.pending_added;
                                   _ -> (S#state.pending_added)#{Hash => true}
                               end,
-                    {reply, ok, S#state{index = (S#state.index)#{Hash => Entry1},
+                    S1 = owner(Hash, Caller, maps:get(temporary, Entry, false), S),
+                    {reply, ok, S1#state{index = (S#state.index)#{Hash => Entry1},
                                         pending_added = Pending}};
                 false ->
                     {reply, {error, too_many}, S}
@@ -150,16 +167,19 @@ handle_call(rebuild, _From, S) ->
         undefined -> {reply, ok, start_build(S)};
         _ -> {reply, ok, S}
     end;
-handle_call({request_upload, Peer, Hash}, _From, S) when is_pid(Peer), is_binary(Hash) ->
+handle_call({request_upload, Peer, Hash, User}, _From, S) when is_pid(Peer), is_binary(Hash) ->
     case maps:find(Hash, S#state.index) of
         error ->
             {reply, {error, no_file}, S};
         {ok, _Entry} ->
-            {Reply, S1} = queue_request(Peer, Hash, S),
+            {Reply, S1} = queue_request(Peer, Hash, User, S),
             {reply, Reply, S1}
     end;
 handle_call({release, Peer}, _From, S) when is_pid(Peer) ->
     {reply, ok, release_peer(Peer, S)};
+handle_call({sources, Peer, Hash}, _From, S) ->
+    {reply, [Src || {Pid, {H, Src}} <- maps:to_list(S#state.sources),
+                    H =:= Hash, Pid =/= Peer], S};
 handle_call(status, _From, S) ->
     {reply, #{ready => S#state.ready,
               files => map_size(S#state.index),
@@ -169,6 +189,30 @@ handle_call(status, _From, S) ->
 handle_call(_Req, _From, S) ->
     {reply, {error, unknown_call}, S}.
 
+%% Partial entries have no path. Their owner has to authorize the
+%% entire requested interval against its current verified set.
+handle_cast({partial, Owner, #{hash := Hash} = Entry}, #state{index = Index} = S) ->
+    case maps:get(Hash,Index,undefined) of
+        #{owner := Owner, store := _} ->
+            {noreply,S#state{index = Index#{Hash := Entry#{owner => Owner}}}};
+        undefined when map_size(Index) < ?MAX_FILES ->
+            Next = owner(Hash,Owner,true,S),
+            Owner ! {partial_ready,self(),Hash},
+            {noreply,Next#state{index = Index#{Hash => Entry#{owner => Owner}}}};
+        _ -> {noreply,S}
+    end;
+handle_cast({withdraw, Owner, Hash}, #state{index = Index} = S) ->
+    case maps:get(Hash,Index,undefined) of
+        #{owner := Owner, store := _} ->
+            Next = owner(Hash,Owner,false,S),
+            {noreply,withdraw(Hash,Next)};
+        _ -> {noreply,S}
+    end;
+handle_cast({source, Peer, Hash, Source}, S) ->
+    case maps:find(Peer, S#state.slots) of
+        {ok, Hash} -> {noreply, S#state{sources = (S#state.sources)#{Peer => {Hash, Source}}}};
+        _ -> {noreply, S}
+    end;
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
@@ -177,8 +221,16 @@ handle_info({edl_ed2k_share_built, Builder, Index}, S = #state{builder = Builder
     %% entries added through add_file/2 while the builder ran are newer and
     %% stay; everything else in the fresh index replaces the old one so
     %% deleted or renamed files disappear on a rebuild
-    Room = max(0, ?MAX_FILES - map_size(Index)),
-    PendingKeys = maps:keys(S#state.pending_added),
+    %% Keep live downloads across rescans, including their rate owner.
+    Live = maps:with(maps:values(S#state.owners), S#state.index),
+    Scanned = maps:without(maps:keys(Live), Index),
+    Available = ?MAX_FILES - map_size(Live),
+    Fresh = case map_size(Scanned) > Available of
+        true -> maps:with(lists:sublist(maps:keys(Scanned), Available), Scanned);
+        false -> Scanned
+    end,
+    Room = Available - map_size(Fresh),
+    PendingKeys = maps:keys(maps:without(maps:keys(Live), S#state.pending_added)),
     case length(PendingKeys) > Room of
         true -> logger:warning("edl: ed2k share index at ~p files, ~p pending entries dropped",
                                [?MAX_FILES, length(PendingKeys) - Room]);
@@ -186,11 +238,15 @@ handle_info({edl_ed2k_share_built, Builder, Index}, S = #state{builder = Builder
     end,
     KeptKeys = lists:sublist(PendingKeys, Room),
     Kept = maps:with(KeptKeys, S#state.index),
-    {noreply, S#state{index = maps:merge(Index, Kept), ready = true,
+    {noreply, S#state{index = maps:merge(maps:merge(Fresh, Live), Kept), ready = true,
                       builder = undefined, builder_ref = undefined,
                       pending_added = #{}}};
 handle_info({edl_ed2k_share_built, _Other, _Index}, S) ->
     {noreply, S};
+handle_info({'DOWN', Ref, process, _, _}, #state{owners = Owners} = S)
+  when is_map_key(Ref, Owners) ->
+    {Hash, Rest} = maps:take(Ref, Owners),
+    {noreply,withdraw(Hash,S#state{owners = Rest})};
 handle_info({'DOWN', Ref, process, Pid, Reason}, S) ->
     if
         Ref =:= S#state.builder_ref ->
@@ -228,12 +284,12 @@ code_change(_OldVsn, S, _Extra) ->
 
 %% --- upload queue ------------------------------------------------------------
 
-queue_request(Peer, Hash, S) ->
+queue_request(Peer, Hash, User, S) ->
     case maps:is_key(Peer, S#state.slots) of
         true ->
             {accept, S};
         false ->
-            case queue_position(Peer, S#state.queue) of
+            case queue_position(Peer, ranked(S)) of
                 {ok, Rank} ->
                     %% a re-request may name another file: keep the queue
                     %% entry's hash in sync with what the peer waits for
@@ -249,7 +305,7 @@ queue_request(Peer, Hash, S) ->
                             {{error, too_many}, S};
                         false ->
                             S1 = ensure_monitored(Peer, S),
-                            {Rank, S2} = put_queue(Peer, Hash, S1),
+                            {Rank, S2} = put_queue(Peer, Hash, User, S1),
                             {{queued, Rank}, S2}
                     end
             end
@@ -259,10 +315,24 @@ put_slot(Peer, Hash, S) ->
     S1 = ensure_monitored(Peer, S),
     S1#state{slots = (S1#state.slots)#{Peer => Hash}}.
 
-put_queue(Peer, Hash, S) ->
+%% aMule UploadClient.cpp CalculateScoreInternal, equal file priorities.
+%% Keep the original arrival order for ties and retain it on queue retries.
+ranked(#state{queue = Queue,waiting = Waiting}) ->
+    Now = erlang:monotonic_time(millisecond),
+    Scores = [begin
+                  {Start,User} = maps:get(P,Waiting),
+                  Score = (Now-Start) * edl_ed2k_credits:ratio(User),
+                  {-Score,Pair}
+              end || {P,_} = Pair <- Queue],
+    [Entry || {_,Entry} <- lists:keysort(1,Scores)].
+
+put_queue(Peer, Hash, User, S) ->
+    Waiting = (S#state.waiting)#{Peer => {erlang:monotonic_time(millisecond),User}},
     Queue = S#state.queue ++ [{Peer, Hash}],
     Len = S#state.queue_len + 1,
-    {Len, S#state{queue = Queue, queue_len = Len}}.
+    Next = S#state{queue = Queue, queue_len = Len,waiting = Waiting},
+    {ok,Rank} = queue_position(Peer,ranked(Next)),
+    {Rank, Next}.
 
 queue_position(Peer, Queue) ->
     queue_position(Peer, Queue, 1).
@@ -297,8 +367,9 @@ release_peer(Peer, S) ->
     S1 = demonitor_peer(Peer, S),
     HadSlot = maps:is_key(Peer, S1#state.slots),
     Queue1 = [E || {P, _} = E <- S1#state.queue, P =/= Peer],
-    S2 = S1#state{slots = maps:remove(Peer, S1#state.slots),
-                  queue = Queue1, queue_len = length(Queue1)},
+    S2 = S1#state{sources = maps:remove(Peer, S1#state.sources),
+                  slots = maps:remove(Peer, S1#state.slots),
+                  queue = Queue1, queue_len = length(Queue1),waiting = maps:remove(Peer,S1#state.waiting)},
     case HadSlot of
         true -> promote_next(S2);
         false -> S2
@@ -306,10 +377,12 @@ release_peer(Peer, S) ->
 
 promote_next(S = #state{queue = []}) ->
     S;
-promote_next(S = #state{queue = [{Next, Hash} | Rest], queue_len = Len}) ->
+promote_next(S = #state{queue_len = Len}) ->
+    [{Next,Hash}|_] = ranked(S),
+    Rest = lists:keydelete(Next,1,S#state.queue),
     %% the promoted peer keeps its monitor from when it joined the queue
     Next ! {edl_ed2k_share_slot, self(), Hash},
-    S#state{queue = Rest, queue_len = Len - 1, slots = (S#state.slots)#{Next => Hash}}.
+    S#state{queue = Rest, queue_len = Len - 1, waiting = maps:remove(Next,S#state.waiting), slots = (S#state.slots)#{Next => Hash}}.
 
 demonitor_builder(S = #state{builder_ref = Ref}) when Ref =/= undefined ->
     erlang:demonitor(Ref, [flush]),
@@ -437,3 +510,20 @@ hash_parts_loop(Fd, Offset, Size, PartSize, Acc) ->
         _ ->
             error(short_read)
     end.
+
+%% Engine downloads remain shared only for the lifetime of their owner.
+owner(Hash, Caller, Temporary, S) ->
+    Rest = maps:filter(fun(Ref, H) when H =:= Hash ->
+                               erlang:demonitor(Ref, [flush]), false;
+                          (_, _) -> true
+                       end, S#state.owners),
+    case Temporary of
+        true -> S#state{owners = Rest#{erlang:monitor(process, Caller) => Hash}};
+        _ -> S#state{owners = Rest}
+    end.
+
+withdraw(Hash,S) ->
+    [gen_server:cast(P, stop) || {P,H} <- maps:to_list(S#state.slots) ++ S#state.queue,
+                                  H =:= Hash],
+    S#state{index = maps:remove(Hash,S#state.index),
+            pending_added = maps:remove(Hash,S#state.pending_added)}.

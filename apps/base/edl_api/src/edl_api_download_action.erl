@@ -14,9 +14,9 @@ resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
     Action = cowboy_req:binding(action, Req),
     Valid = lists:member(Action, [<<"pause">>, <<"resume">>]),
-    case Valid andalso edl_engine:status(Id) of
-        #{} ->
-            {true, Req, State#{id => Id, action => Action}};
+    case Valid andalso edl_api_tasks:resolve(Req,Id) of
+        {ok,Owner,_} ->
+            {true, Req, State#{owner => Owner,id => Id, action => Action}};
         {error, not_found} ->
             {false, Req, State};
         {error, Reason} ->
@@ -34,8 +34,8 @@ from_json(Req, State) ->
     case State of
         #{id := Id, action := Action} ->
             Result = case Action of
-                <<"pause">> -> edl_engine:pause(Id);
-                <<"resume">> -> edl_engine:resume(Id)
+                <<"pause">> -> edl_api_tasks:run(maps:get(owner,State),Id,pause);
+                <<"resume">> -> edl_api_tasks:run(maps:get(owner,State),Id,resume)
             end,
             case Result of
                 ok ->

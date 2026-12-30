@@ -56,7 +56,7 @@ get_peers_test() ->
     ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, Peers, Nodes}}}, edl_bt_krpc:decode(Both)),
     ?assertNotEqual(nomatch, binary:match(Both, <<"6:values">>)),
     ?assertNotEqual(nomatch, binary:match(Both, <<"5:nodes">>)),
-    %% an 18-byte (IPv6) value is well-formed but unusable: skipped, not an error
+    %% the IPv6 unspecified address cannot name a peer: skipped, not an error
     V6 = <<"d1:rd2:id20:abcdefghij01234567895:token8:aoeusnth6:valuesl18:", 0:128, 6881:16,
            "6:", 127, 0, 0, 1, 6881:16, "ee1:t2:aa1:y1:re">>,
     ?assertEqual({ok, {response, <<"aa">>, {get_peers, ?ID1, ?TOKEN, [{{127, 0, 0, 1}, 6881}], []}}},
@@ -86,7 +86,7 @@ error_test() ->
     ok.
 
 %% BEP-42: every reply may name the requestor's address top-level so it can
-%% learn its external address; absent, IPv6 or malformed decodes as undefined.
+%% learn its external address; absent, unspecified IPv6 or malformed decodes as undefined.
 ip_field_test() ->
     Me = {{124, 31, 75, 21}, 6881},
     R = edl_bt_krpc:encode({response, <<"aa">>, {ping, ?ID1}}, #{ip => Me}),
@@ -171,3 +171,26 @@ max_response_size_test() ->
     ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 6881, 0}])),
     ?assertError(function_clause, edl_bt_krpc:compact_nodes([{?ID1, {127, 0, 0, 1}, 70000}])),
     ok.
+
+bep32_test() ->
+    Query = {query, <<"aa">>, {find_node, ?ID1, ?ID2, [inet, inet6]}},
+    Q = <<"d1:ad2:id20:abcdefghij01234567896:target20:mnopqrstuvwxyz123456"
+          "4:wantl2:n42:n6ee1:q9:find_node1:t2:aa1:y1:qe">>,
+    ?assertEqual(Q, edl_bt_krpc:encode(Query)),
+    ?assertEqual({ok, Query}, edl_bt_krpc:decode(Q)),
+    IP = {0,0,0,0,0,0,0,1},
+    Entry = {?ID2, IP, 6881},
+    Reply = {response, <<"aa">>, {find_node, ?ID1, [Entry]}},
+    R = <<"d1:rd2:id20:abcdefghij01234567896:nodes638:mnopqrstuvwxyz123456",
+          1:128,6881:16,"e1:t2:aa1:y1:re">>,
+    ?assertEqual(R, edl_bt_krpc:encode(Reply)),
+    ?assertEqual({ok, Reply}, edl_bt_krpc:decode(R)),
+    Bad = <<"d1:rd2:id20:abcdefghij01234567896:nodes61:xe1:t2:aa1:y1:re">>,
+    ?assertEqual({error, bad_nodes6}, edl_bt_krpc:decode(Bad)),
+    P = {IP,6881},
+    Mixed = {response, <<"aa">>, {get_peers,?ID1,?TOKEN,[P,{{127,0,0,1},6881}],[]}},
+    ?assertEqual({ok,Mixed,P}, edl_bt_krpc:decode_ip(edl_bt_krpc:encode(Mixed, #{ip => P}))),
+    Big = {response, <<"aa">>, {find_node, ?ID1, lists:duplicate(40,Entry)}},
+    Limited = edl_bt_krpc:encode(Big, #{max_bytes => 1024}),
+    ?assert(byte_size(Limited) =< 1024),
+    ?assertMatch({ok,{response,_,{find_node,_,[Entry|_]}}},edl_bt_krpc:decode(Limited)).

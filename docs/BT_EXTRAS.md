@@ -2,23 +2,31 @@
 
 # edl BitTorrent extras — BEP-6 and BEP-52 design and delivery plan
 
-Milestone: **M9 — BitTorrent extras: BEP-6 + BEP-52** (⬜ planned). This
+Milestone: **M9 — BitTorrent extras: BEP-6 + BEP-52** (✅ local acceptance). This
 is the working design behind the M9 contract in
 [ROADMAP.md](ROADMAP.md): the roadmap stays the acceptance contract, this
 document carries the architecture, the decisions that are ours, and the
 delivery order.
 
-## 1. Starting point
+## 1. Current implementation
 
-- `edl_bt_wire` already encodes and decodes the fast messages (ids 13–17)
-  but `edl_bt_peer` sets no fast reserved bit, so none may be sent; ids
-  21–23 (v2 hash messages) are rejected as unknown.
-- `edl_bt_torrent` handles `have_all` and `have_none`, ignores
-  `allowed_fast`, and never sends `reject`.
-- `edl_bt_metainfo` rejects `meta version` 2; `edl_bt_magnet` accepts v1
-  `btih` only; there is no `edl_bt_v2_hash`.
-- `edl_bt_storage` assumes one piece length across the concatenated file
-  space; v2 pieces are per file with padding to the piece boundary.
+The TCP peer and listener negotiate Fast. The wire codec implements
+messages 13–17 and 21–23. The v2 implementation validates the raw info
+hash, file alignment, piece layers and Merkle proofs. Storage handles
+short file tails and virtual hybrid padding. Layer and leaf replies use
+monitored workers with two requests per peer and eight per torrent.
+Hybrid fallback runs at a maintenance sweep with no peers, pending writes
+or tracker request. It reuses verified pieces and starts discovery with
+the truncated v2 hash. Only one swarm is active at a time.
+
+The engine tests exercise both hybrid wire lengths and fallback, proof
+serving after a restart, a changed file, and cache reuse. The HTTP suite
+resumes a v2 magnet from authenticated metadata. A multi-file test replaces a peer that sends a bad proof and retries a
+corrupt piece. The packaged daemon downloads v2 and hybrid files and a
+v2 magnet from libtorrent on loopback. A separate test decodes tracker requests for
+v1 start, v1 stop and truncated v2 start. It checks both hashes against
+[libtorrent DHT announce alerts](https://libtorrent.org/reference-Alerts.html#dht-announce-alert)
+from an isolated node with public bootstrap disabled.
 
 ## 2. What is fixed here and what is not
 
@@ -41,26 +49,22 @@ delivery order.
 - **Have-all / have-none.** Against a fast peer a complete seed sends
   `have_all` instead of a full bitfield (empty: `have_none`); the
   bitfield stays for non-fast peers. Inbound, the existing handling
-  applies; a second initial availability message replaces the first
-  (a peer may correct itself once after a choke), later ones are
-  ignored.
+  applies; a second initial availability message closes the connection
+  as required by BEP-6.
 - **Reject.** While a peer is fast, every request we will not serve is
   answered with `reject`: choked (unless the piece is in the peer's
   allowed-fast set), missing piece, or invalid range. Outbound, a
   `reject` clears the matching in-flight request immediately instead of
-  waiting for the request timeout; a reject with no matching request is
-  ignored. This is the main source of stuck-request bugs — one test
+  waiting for the request timeout; an unsolicited reject closes the connection. This is the main source of stuck-request bugs — one test
   covers the exact round trip.
 - **Allowed fast.** While choking a peer we keep an allowed-fast set for
-  it: up to 10 pieces it needs, rotated every 60 s with `allowed_fast`
-  messages; requests for those pieces are served while choked and a
-  peer may request them while choked (bounded by `max_outstanding`).
-  Sets stay within the piece count and are forgotten on unchoke with a
-  full queue.
+  it using the canonical BEP-6 IPv4 algorithm (up to 10 pieces).
+  The set stays fixed for the connection. Peers may request these pieces
+  while choked, subject to the outstanding request limit.
+
 - **Suggest.** `suggest` is a scheduling hint only: an outbound request
-  for a suggested piece is chosen first among equals; we send `suggest`
-  for the next needed piece to each fast peer when its pipeline has
-  room. A suggest for an invalid index is ignored.
+  for a suggested piece is chosen first among equals. A suggest for an
+  invalid index is ignored. Outbound hints are optional and remain open.
 - No new configuration keys: the extension is negotiated per
   connection.
 
@@ -114,11 +118,9 @@ delivery order.
   messages.
 - **Wire.** Where the wire carries 20 bytes only — handshake, tracker
   announce, DHT, ut_metadata key — the v2 hash is truncated to its first
-  20 bytes per BEP-52; the exact announce rules (v2-only announces with
-  the truncated hash, hybrids announce both swarms) are re-read from the
-  BEP at implementation. The pure truncation helper gets tests of its
-  own, and the DHT announce path is covered by an extension of the
-  existing `edl_dht` announce.
+  20 bytes per BEP-52. Hybrid discovery uses the active swarm hash.
+  The loopback transition test observes the v1 start and stop, the
+  truncated v2 start, and both announcements on a second DHT node.
 - **Magnet.** `xt=urn:btmh:1220<64 hex>` is accepted; a magnet may carry
   `btih`, `btmh` or both; an unsupported `xt` never hides a supported
   one (today's rule kept).
@@ -148,11 +150,11 @@ delivery order.
 | | `edl_bt_wire` | ids 21–23 encode/decode with caps |
 | | `edl_bt_piece` | unchanged (bitfields stay v1-shaped; v2 keeps the same per-torrent bitmap over global piece indexes) |
 | `edl_bt` | `edl_bt_peer` | fast reserved bit, initial availability choice, reject/suggest/allowed-fast handling |
-| | `edl_bt_torrent` | reject emission, allowed-fast serving/rotation while choking, suggest emission; layout abstraction, per-file pieces, layer fetch/store, hybrid swarm choice, v2 metadata |
+| | `edl_bt_torrent` | reject emission, allowed-fast serving while choking, suggest handling; layout abstraction, per-file pieces, layer fetch/store, hybrid swarm choice, v2 metadata |
 | | `edl_bt_storage` | file/offset addressing under both layouts |
 | | `edl_bt_announcer` | v2/hybrid announce hashes |
 | | `edl_bt_listener` | fast reserved bit for inbound (`reserved/1`) |
-| `edl_bt_dht` / `edl_dht` | announce | truncated v2 hash, hybrid announce both |
+| `edl_bt_dht` / `edl_dht` | announce | truncated v2 hash, hybrid discovery follows the active swarm |
 | `edl_engine` | dispatch, snapshots | `info_hash_v2`, `meta_version` in status; id rule |
 | `edl_api` | OpenAPI | new status fields only |
 
@@ -161,31 +163,31 @@ delivery order.
 Dependencies: M9.1 and M9.2 are independent and pure-behavior first;
 M9.3 needs M9.2; M9.4 needs M9.3; M9.5 last.
 
-- [ ] **M9.1 Fast extension behaviour.** Reserved bit (listener and
+- [x] **M9.1 Fast extension behaviour.** Reserved bit (listener and
       peer), initial availability choice, reject emission and handling,
-      allowed-fast set with rotation, suggest hints. Gate: negotiation
+      canonical allowed-fast set, suggest hints. Gate: negotiation
       on/off over loopback; a request refused while choked yields reject
       and a freed in-flight slot; have_all/have_none interop with a fast
       test peer; an allowed-fast request while choked is served; a fast
       message from a non-fast peer drops the connection.
-- [ ] **M9.2 v2 pure core.** `edl_bt_v2_hash`, metainfo v2/hybrid
+- [x] **M9.2 v2 pure core.** `edl_bt_v2_hash`, metainfo v2/hybrid
       builds, magnet `btmh`, wire ids 21–23, truncation helper. Gate:
       golden vectors for the Merkle tree, proofs, piece layers and
       hash messages; v2-only and hybrid metainfo fixtures parse with
       both hashes; hostile fixtures (deep tree, bad root length, layer
       size mismatch) rejected.
-- [ ] **M9.3 v2 transfer.** Layout abstraction in storage and the
+- [x] **M9.3 v2 transfer.** Layout abstraction in storage and the
       coordinator, per-file pieces, layer fetch/verify/store, v2 swarm
       download and seeding. Gate: in-test v2 seeder and leecher complete
       a multi-file download using hash requests; a bad layer drops the
       peer and is refetched; a corrupt piece is rejected and
       re-requested; restart does not refetch layers.
-- [ ] **M9.4 Hybrid and announce.** Dual-hash status and id, v1
+- [x] **M9.4 Hybrid and announce.** Dual-hash status and id, v1
       preference with v2 fallback, per-file selection, tracker and DHT
       announce rules. Gate: hybrid interoperates over both swarms;
       fallback switches when v1 has no peers; announces carry the hashes
       the BEP requires.
-- [ ] **M9.5 Integration.** v2 magnet metadata via ut_metadata, engine
+- [x] **M9.5 Integration.** v2 magnet metadata via ut_metadata, engine
       status fields, README, OpenAPI. Gate: v2 magnet added over
       `httpc` completes and reports the v2 id; API suites and every
       app's standalone suite green; compile, eunit, xref green.

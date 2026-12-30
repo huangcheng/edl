@@ -75,3 +75,11 @@ refund_test() ->
     ?assert(Full == 4000),
     ?assertEqual(unlimited, edl_rate_limit:refund(unlimited, 10, 0)),
     ok.
+
+paced_test() ->
+    {false,Cold} = edl_rate_limit:allow(edl_rate_limit:paced(1024,16384),16384,-16000),
+    {true,A} = edl_rate_limit:allow(Cold,16384,-1000),
+    {false,B} = edl_rate_limit:allow(A,16384,0),
+    ?assertEqual(15000,edl_rate_limit:wait_ms(B,16384)),
+    ?assertMatch({true,_},edl_rate_limit:allow(B,16384,15000)),
+    ?assertEqual(unlimited,edl_rate_limit:paced(0,16384)).

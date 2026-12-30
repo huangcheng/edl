@@ -1,7 +1,7 @@
 # edl
 
 **edl** is a multi-protocol downloader in Erlang/OTP: BitTorrent (`.torrent`
-and magnet), ed2k, HTTP/HTTPS and FTP — one daemon, one API.
+and magnet), ed2k, HTTP/HTTPS and FTP/FTPS — one daemon, one API.
 
 The protocols are all "distribution native" — swarms, segmented transfers,
 unreliable peers — and so is Erlang: one lightweight process per transfer /
@@ -13,10 +13,10 @@ Headless by design: it runs as a daemon/service and exposes an HTTP API
 (REST + Server-Sent Events) so any web GUI — à la
 [rclone-web](https://github.com/rclone/rclone-web) — can be built on top.
 
-**Status: walking skeleton, BitTorrent v1 core working end to end**
-(announce → connect → handshake → request → verify → write → seed, with
-resume-from-disk). ed2k / HTTP / FTP are scaffolded as protocol handlers and
-land in upcoming milestones (see [Roadmap](#roadmap)).
+BitTorrent v1, v2 and hybrid torrents, HTTP/HTTPS and FTP/FTPS support end-to-end downloads.
+The ed2k implementation supports direct IPv4 file transfers, server
+discovery, source exchange and opt-in Kad source discovery. See
+[limitations](#current-limitations-honest-list) before enabling sharing.
 
 Both BitTorrent and the eDonkey Network are required, first-class protocol
 families. See [AGENTS.md](AGENTS.md) for the strict conformance rules.
@@ -34,13 +34,15 @@ apps/
 │   ├── edl_api/       Cowboy REST + SSE (stdlib `json`; only dep: cowboy)
 │   └── edl_daemon/    top-level release application
 ├── bittorrent/    BitTorrent protocol family
-│   ├── edl_bt_core/   pure spec layer: bencode (BEP-3), metainfo v1, magnet,
+│   ├── edl_bt_core/   pure spec layer: bencode (BEP-3), metainfo v1/v2, magnet,
 │   │                  wire codec, piece math, HTTP+UDP tracker codecs
 │   ├── edl_bt/        behavior: torrent + peer processes, announcer, storage
 │   └── edl_bt_dht/    BEP-5 Kademlia + BEP-42: KRPC codec, routing table, node
 ├── http/          edl_http/   HTTP/HTTPS downloads: ranged segmented transfers
-├── ftp/           edl_ftp/    FTP downloads: EPSV/PASV with REST resume
-└── ed2k/          edl_ed2k/   eDonkey2000 handler (placeholder, M8)
+├── ftp/           edl_ftp/    FTP/FTPS downloads with REST resume
+└── ed2k/
+    ├── edl_ed2k_core/  links, hashing, eDonkey/eMule and Kad2 codecs
+    └── edl_ed2k/       transfers, servers, sharing and Kad source lookup
 ```
 
 Process model:
@@ -159,15 +161,36 @@ exposed.
 | `edl_engine.download_dir` | `"./downloads"` | default download directory |
 | `edl_engine.remember_last_dir` | `true` | remember an explicit per-download `dir` as the next default |
 | `edl_engine.listen_port` | `6881` | BT listen port (0 = ephemeral; actual port is advertised) |
+| `edl_bt.utp` | `false` | Enable uTP on the peer port over UDP and prefer it for peers advertising uTP via PEX |
+| `edl_engine.encryption` | `disabled` | Peer obfuscation mode, one of `disabled`, `enabled` or `required` |
+| `edl_bt.listen_ipv6` | `true` | Also listen on IPv6 when available. Both families share the pending handshake and torrent peer caps |
+| `edl_bt.web_seeds` | `true` | Allow HTTP(S) web seeds supplied by metainfo or magnet links, including private torrents |
+| `edl_ftp.starttls` | `false` | Request an optional TLS upgrade for `ftp://` URLs. Use `ftps://` to require encryption |
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
 | `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
 | `edl_engine.state_dir` | `"./state"` | resume state for URL downloads |
 | `edl_engine.http_connections` | `4` | segmented HTTP/HTTPS connections |
-| `edl_engine.https_ca_file` | unset | extra CA bundle (PEM or DER) trusted on top of the host's store for HTTPS downloads and tracker announces |
+| `edl_engine.https_ca_file` | unset | extra CA bundle (PEM or DER) trusted on top of the host's store for HTTPS, FTPS and tracker announces |
 | `edl_engine.allowed_dirs` | `[]` | directories `download_dir` and the API `dir` option may write to (paths are normalised, so `..` cannot escape); empty = unrestricted |
 | `edl_engine.max_download_rate` | `0` | global download limit in KiB/s (0 = unlimited); applies to downloads added after a change |
 | `edl_engine.max_upload_rate` | `0` | global upload limit in KiB/s (0 = unlimited; BitTorrent); applies to downloads added after a change |
+| `edl_ed2k.listen_port` | `0` | TCP port, also UDP when Kad is enabled. Zero disables public inbound sockets |
+| `edl_ed2k.servers` | `[]` | list of `{Host, Port}` pairs for server discovery with a nonzero listen port |
+| `edl_ed2k.shared_dir` | unset | optional binary directory to index for uploads when listening |
+| `edl_ed2k.server_obfuscation` | `false` | Require stream negotiation on all configured server ports |
+| `edl_ed2k.kad_firewall_checks` | `false` | Check TCP listener reachability and enable Kad callbacks |
+| `edl_ed2k.kad_udp_helper` | `[]` | One TCP endpoint outside the routing table, or `auto` to select a fresh Kad helper |
+| `edl_ed2k.kad_buddy` | `disabled` | `request` a callback relay or `serve` one after reachability checks |
+| `edl_ed2k.secure_ident_file` | unset | dedicated aMule-format identity for signed credit accounting |
+| `edl_ed2k.obfuscation` | `false` | eMule peer stream negotiation for clients with known hashes |
+| `edl_ed2k.credits` | `true` | weight waiting time by verified contributions when listening |
+| `edl_ed2k.upload_slots` | `10` | simultaneous upload slots (1–1000) |
+| `edl_ed2k.max_inflight_blocks` | `3` | per-source pending block cap |
+| `edl_ed2k.kad_enabled` | `false` | enable UDP Kad2 direct sources with a nonzero listen port |
+| `edl_ed2k.kad_keywords` | `false` | also publish completed filenames to Kad for keyword lookup |
+| `edl_ed2k.kad_bootstrap` | `[]` | list of `{Host, Port}` pairs for Kad bootstrap |
 | `edl_dht.enabled` | `true` | run a BitTorrent DHT node (BEP-5/42): trackerless peer discovery for non-private torrents |
+| `edl_dht.ipv6` | `true` | Run a second BEP-32 node when IPv6 listening is enabled and a global IPv6 address is available. Separate BEP-42 IDs persist in `dht.id` and `dht6.id`. |
 | `edl_dht.port` | `edl_engine.listen_port` | UDP port of the DHT node (0 = ephemeral; falls back to an ephemeral port when busy) |
 | `edl_dht.bootstrap` | `router.bittorrent.com:6881`, `router.utorrent.com:6881`, `dht.transmissionbt.com:6881` | routers contacted when the routing table is thin |
 | `edl_dht.external_ip` | unset | the node's public IPv4 address: the node ID is generated per BEP-42 for it (persisted under `state_dir`). Unset means a random ID until three DHT responders agree on the address (BEP-42 `ip` field), when a compliant ID is generated; strict public nodes may ignore a random ID until then |
@@ -182,11 +205,18 @@ exposed.
 | `edl_daemon.log_level` | `info` | logger level |
 
 Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
-`EDL_LISTEN_PORT`, `EDL_MAX_PEERS_PER_TORRENT`, `EDL_UPLOAD_SLOTS`,
+`EDL_LISTEN_PORT`, `EDL_ENCRYPTION`, `EDL_BT_UTP`, `EDL_BT_LISTEN_IPV6`, `EDL_BT_WEB_SEEDS`, `EDL_FTP_STARTTLS`,
+`EDL_MAX_PEERS_PER_TORRENT`, `EDL_UPLOAD_SLOTS`,
 `EDL_ALLOWED_DIRS`, `EDL_MAX_DOWNLOAD_RATE`, `EDL_MAX_UPLOAD_RATE`,
 `EDL_REMEMBER_LAST_DIR`, `EDL_STATE_DIR`, `EDL_HTTP_CONNECTIONS`, `EDL_HTTPS_CA_FILE`,
-`EDL_DHT_ENABLED`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
-`EDL_DHT_BOOTSTRAP` (comma-separated `host:port`),
+`EDL_ED2K_LISTEN_PORT`, `EDL_ED2K_SERVERS`, `EDL_ED2K_SHARED_DIR`,
+`EDL_ED2K_OBFUSCATION`, `EDL_ED2K_SERVER_OBFUSCATION`, `EDL_ED2K_CREDITS`, `EDL_ED2K_UPLOAD_SLOTS`, `EDL_ED2K_MAX_INFLIGHT_BLOCKS`,
+`EDL_ED2K_KAD_ENABLED`, `EDL_ED2K_KAD_FIREWALL_CHECKS`, `EDL_ED2K_KAD_UDP_HELPER` (`auto` or TCP `host:port`),
+`EDL_ED2K_KAD_BUDDY`, `EDL_ED2K_SECURE_IDENT_FILE`,
+`EDL_ED2K_KAD_KEYWORDS`, `EDL_ED2K_KAD_BOOTSTRAP` (both ed2k endpoint lists
+use comma-separated `host:port` entries),
+`EDL_DHT_ENABLED`, `EDL_DHT_IPV6`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
+`EDL_DHT_BOOTSTRAP` (comma-separated `host:port` or `[IPv6]:port`),
 `EDL_API_IP`, `EDL_API_PORT`, `EDL_API_HOST_CHECK`,
 `EDL_API_ALLOWED_HOSTS` (comma-separated), `EDL_API_TOKEN`,
 `EDL_API_CORS_ORIGINS`, `EDL_API_MAX_BODY`, `EDL_LOG_DIR`, `EDL_LOG_LEVEL`.
@@ -218,11 +248,17 @@ which handler owns it.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/health` | liveness probe |
+| GET | `/api/fs` | Folder picker roots, or a capped listing with `?path=` inside a configured root |
+| GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
+| GET | `/api/fleet/nodes` | Nodes with connection state, capacity, protocols and labels |
+| GET | `/api/fleet/nodes/:id/fs` | Browse the member's configured roots or supply `?path=` |
+| GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |
+| GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |
 | GET | `/api/openapi.json` | OpenAPI 3.1 description |
 | GET/PATCH | `/api/config` | download folder and global bandwidth limits (KiB/s; 0 = unlimited; applies to downloads added afterwards) |
 | GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
 | POST | `/api/downloads` | add a download (JSON below, raw `.torrent` body, or a magnet link); 409 when it already exists |
-| GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` is BitTorrent only) |
+| GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` applies to BitTorrent and ed2k) |
 | DELETE | `/api/downloads/:id` | remove download (files are kept; URL resume state is dropped) |
 | GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
 | POST | `/api/downloads/:id/pause` | pause |
@@ -242,16 +278,78 @@ curl -X POST http://127.0.0.1:37878/api/downloads \
      -H 'Content-Type: application/x-bittorrent' \
      --data-binary @file.torrent
 
-# or a URL (HTTP/HTTPS or FTP)
+# or a URL (HTTP/HTTPS or FTP/FTPS)
 curl -X POST http://127.0.0.1:37878/api/downloads \
      -H 'Content-Type: application/json' \
      -d '{"url": "https://example.com/file.zip", "dir": "/path/to/downloads"}'
 ```
 
+For HTTP and HTTPS, `mirrors` accepts one to eight additional HTTP(S)
+URLs without credentials. The origin must support byte ranges and return
+a strong ETag. Each mirror must report the same ETag and size. Use
+`checksum` with `sha256:` followed by 64 hex digits to verify the file
+independently of those headers. During verification the state is
+`checking`. A mismatch leaves the data for inspection, removes the
+checkpoint and reports `checksum_mismatch`.
+
+Ranged files of at least 1 MiB use 1 MiB chunks. `chunks` gives the
+total, `done` the saved count, and `mirrors` the number of usable
+additional sources. Only committed chunks count toward progress.
+Resume can change the number of connections. A changed size or ETag
+invalidates progress. Smaller, unknown-length and non-range downloads
+use a single stream and report zero chunks.
+
+For ed2k, POST a file link in the JSON `url` field. For example,
+`{"url":"ed2k://|file|abc.bin|3|a448017aaf21d8525fc10ae87aa6729d|/"}`.
+The ID is the lowercase 32-digit MD4 root. Duplicate roots return 409.
+Use a direct `|/|sources,<IPv4>:<port>|/` suffix or configure discovery.
+Without sources a download waits for peers. The optional `p=` hashset
+is checked against the root, and `h=` requires a matching Base32 AICH
+root before rename. Status includes `parts`, `parts_have` and
+`sources` with `total`, `connected` and `dropped`. Removal retains data
+files. Re-adding checks existing parts against a verified hashset.
+Peers negotiate SX1/SX2 and compressed blocks. A listening high-ID client
+can request a callback for a low-ID source on the same server. A low-ID
+client can dial back to serve verified data. For ed2k, `uploaded` counts
+payload bytes sent during this session. `download_rate` and `upload_rate`
+sample uncompressed payload bytes per second. All peers uploading the
+same download share its `upload_limit` in KiB/s.
+
+With a listener, edl records verified contributions and successful uploads
+for up to 10,000 peer hashes in `ed2k-credits.json` under the state directory.
+The eMule credit ratio weights waiting time. A claimed user hash grants
+no file access. Set `EDL_ED2K_CREDITS=false` to disable accounting and
+use FIFO scheduling. With `EDL_ED2K_SECURE_IDENT_FILE`, only peers that
+prove their key earn credit. Use a separate legacy identity solely for
+this protocol. Protect the state directory as private data.
+
+**Sharing is opt-in.** Setting a nonzero ed2k listen port accepts TCP
+connections on all IPv4 interfaces. It shares completed ed2k downloads
+and verified parts of active downloads. AICH links wait for the complete
+tree check. Pausing withdraws partial uploads. With Kad enabled, an active
+partial source may be published once it can serve verified data.
+Only point `shared_dir` at files intended for publication. Server and Kad
+discovery disclose file identifiers to other nodes. Enabling
+`kad_keywords` also sends completed filenames and sizes to Kad peers.
+Disabling it stops future publication after restart. Existing remote
+entries can persist until expiry. Traffic is plaintext by default.
+With `EDL_ED2K_OBFUSCATION=true`, incoming connections can use eMule
+stream obfuscation. Outgoing peer connections use it when source
+exchange supplies a supported user hash. This does not authenticate
+peers or protect confidential data. To use obfuscated server ports, set
+`EDL_ED2K_SERVER_OBFUSCATION=true` and list only those ports in
+`EDL_ED2K_SERVERS`. Negotiation failures close the connection.
+Kad discovery remains plaintext. UDP firewall replies use obfuscation. For offline native resume files see [part migration](docs/operations.md#native-ed2k-migration).
+
 Optional `"peers": [["1.2.3.4", 6881]]` seeds explicit BitTorrent peers.
 
-Magnet links (BitTorrent v1) start a download without a `.torrent`:
+Magnet links start a download without a `.torrent`:
 `{"magnet": "magnet:?xt=urn:btih:..."}` (or `"url"` set to the magnet).
+For v2 use `xt=urn:btmh:1220<64 hex digits>`. Hybrid magnets can
+supply both topics. The daemon checks both hashes when both are present.
+It prefers v1 for hybrids and tries v2 when the peer set is empty at
+a maintenance sweep. A v2-only magnet selects the v2 swarm directly.
+
 The metadata is fetched from peers over the extension protocol (BEP-10 /
 BEP-9 ut_metadata), verified against the info hash, cached in the state
 directory and then downloaded like any torrent. Until it arrives the
@@ -259,9 +357,29 @@ download is in state `metadata` with `metadata_have` / `metadata_pieces`
 progress; peers come from the magnet's `tr` trackers, `x.pe` addresses,
 the DHT (BEP-5, when `edl_dht.enabled`) and the `peers` option.
 
-`id` is the lowercase hex info_hash for BitTorrent, or the SHA-1 hex of the
+For BitTorrent, `id` is the lowercase hex v1 hash when present, otherwise
+the full 64-digit v2 hash. Status includes `info_hash_v2` and
+`meta_version` (2) for v2 and hybrid downloads. `info_hash` remains
+the v1 hash for hybrids and the first 20 bytes of SHA-256 for v2-only
+downloads. Magnet downloads verify peer-supplied piece layers against the
+file roots and revalidate cached layers before reuse.
+
+Web seeds can supply missing pieces via BEP-19 `url-list`, magnet
+`ws`, or single-file BEP-17 `httpseeds`. The daemon contacts up to four
+seeds concurrently, verifies every piece and backs off for five minutes
+after three failures. These URLs can cause outbound HTTP requests even
+for private torrents. Disable `edl_bt.web_seeds` to prevent those requests.
+
+Use `ftps://` for explicit TLS on port 21. The client requires `AUTH TLS`
+before login, verifies the server certificate, and requires `PBSZ 0` and
+`PROT P` for data. A server refusal or a failed handshake ends the task.
+Plain `ftp://` sends credentials and data in cleartext by default. With
+`edl_ftp.starttls` enabled it can still proceed in cleartext if the
+server rejects the upgrade. Both schemes report `protocol` as `ftp`.
+
+For HTTP/HTTPS/FTP/FTPS, `id` is the SHA-1 hex of the
 canonical URL (scheme/host lower-cased, default port and fragment dropped)
-for HTTP/HTTPS/FTP, so spellings of one resource share one download. URL
+so spellings of one resource share one download. URL
 downloads stream to disk chunk by chunk, honour the download rate limit,
 follow redirects (up to httpc's limit of four; a loop is an error), take
 chunked bodies of unknown length in one stream, and re-probe on resume (a
@@ -285,6 +403,149 @@ curl -N http://127.0.0.1:37878/api/events
 # every protocol emits download_added / state_changed / download_completed
 ```
 
+## Fleet control
+
+The default role is standalone. The optional control listener accepts
+mutually authenticated TLS sessions. First enrollment requires a
+single-use token. Reconnects require the same node identity and client
+certificate. A revoked identity cannot rejoin. The control HTTP API
+requires a bearer token and TLS or an explicitly trusted private proxy.
+The [operations guide](docs/operations.md#fleet-enrollment) describes
+certificate creation, enrollment and limits.
+
+| Key | Default | Environment override |
+| --- | --- | --- |
+| `edl_fleet.enabled` | false | `EDL_FLEET_ENABLED` |
+| `edl_fleet.role` | standalone | `EDL_ROLE` |
+| `edl_fleet.peers` | empty | `EDL_FLEET_PEERS`, comma-separated pinned static peers |
+| `edl_fleet.data_enabled` | false | `EDL_FLEET_DATA_ENABLED` enables managed member exchange |
+| `edl_fleet.relay_enabled` | true | `EDL_FLEET_RELAY` permits fallback through the control |
+| `edl_fleet.replay_key_file` | unset | `EDL_FLEET_REPLAY_KEY_FILE` enables [encrypted recovery](docs/operations.md#fleet-tasks-and-http-resume) of active direct assignments |
+| `edl_fleet.egress_rules_file` | unset | `EDL_FLEET_EGRESS_RULES_FILE` selects ordered JSON rules |
+| `edl_fleet.proxy_ports` | 80, 443 | `EDL_FLEET_PROXY_PORTS` restricts executor destinations |
+| `edl_fleet.data_bind` | loopback | `EDL_FLEET_DATA_BIND` |
+| `edl_fleet.data_port` | 37880 | `EDL_FLEET_DATA_PORT` |
+| `edl_fleet.seed_to_fleet` | true for HTTP, checksummed FTP and ed2k sharing | `EDL_FLEET_SEED_TO_FLEET` |
+| `edl_fleet.max_fleet_peers` | 4 | `EDL_FLEET_MAX_FLEET_PEERS` |
+| `edl_fleet.max_transfers_per_node` | 4 | `EDL_FLEET_MAX_TRANSFERS` |
+| `edl_fleet.control_listen` | loopback, port 37879 | `EDL_FLEET_CONTROL_LISTEN` |
+| `edl_fleet.control_addr` | from join | `EDL_CONTROL_ADDR` |
+| `edl_fleet.tls_dir` | `./fleet` | `EDL_FLEET_TLS_DIR` |
+| `edl_fleet.name` | edl | `EDL_FLEET_NAME` |
+| `edl_fleet.labels` | empty | `EDL_FLEET_LABELS` as comma-separated key=value pairs |
+| `edl_fleet.token_ttl` | 600 seconds | `EDL_FLEET_TOKEN_TTL` |
+| `edl_fleet.max_nodes` | 64 | `EDL_FLEET_MAX_NODES` |
+| `edl_fleet.max_tokens` | 100 | `EDL_FLEET_MAX_TOKENS` |
+| `edl_fleet.max_tasks_per_node` | 8 advertised slots | `EDL_FLEET_MAX_TASKS_PER_NODE` |
+| `edl_fleet.fs_roots` | allowed directories, otherwise the download directory | `EDL_FLEET_FS_ROOTS` |
+| `edl_fleet.fs_max_entries` | 500 | `EDL_FLEET_FS_MAX_ENTRIES` |
+| `edl_api.tls_cert`, `edl_api.tls_key` | unset | `EDL_API_TLS_CERT`, `EDL_API_TLS_KEY` |
+| `edl_api.trusted_proxy` | false | `EDL_API_TRUSTED_PROXY` |
+
+### Static HTTP peers
+
+When fleet is enabled with the standalone role, the daemon requires a
+static identity. Follow [the setup guide](docs/operations.md#static-http-peers).
+Both ends pin the other's leaf certificate. A peer can obtain data for a
+matching URL hash, size and strong ETag. This includes downloads from
+private origins. Set `"seed_to_fleet":false` on the HTTP download to opt
+out of sharing or disable seeding globally. Removing the download
+withdraws it and deletes the manifest while keeping the data file.
+
+**Only configure peers you trust.** The first responding peer supplies the
+manifest digest. Chunk hashes and a composed digest detect inconsistent
+content. A peer that invents both data and hashes can still supply false
+content. Supply `"checksum":"sha256:<hex>"` from an independent trusted
+source to verify the whole file. A fresh download needs the origin for
+its validator. A resumed task with a saved validator can use peers alone.
+
+### Managed peer exchange
+
+Enrolled members can opt in to HTTP, FTP, ed2k and BitTorrent exchange with
+`EDL_FLEET_DATA_ENABLED=true`. This also allows other admitted members
+to retrieve eligible content. HTTP sharing uses the same opt-out as
+static peers. FTP and FTPS require a caller-supplied SHA-256 checksum
+and a positive SIZE response. The worker checks the final file before
+sharing. An ed2k member can share completed files even when its public
+listener is off. Disable ed2k seeding to the fleet with
+`EDL_FLEET_SEED_TO_FLEET=false`. BitTorrent requires verified non-private metadata. A
+torrent uses at most four fleet connections within the existing peer
+budget. `fleet_peers` counts these connections, including pending dials.
+They never appear in public PEX. See the [operations guide](docs/operations.md#managed-data-connections)
+for certificate requirements and relay behavior.
+
+### Delegating downloads
+
+On the control API, specify an enrolled owner using `node` or
+`node_labels` and a second member using `delegate_to` or `delegate_labels`.
+For automatic selection see [egress rules](docs/operations.md#egress-rules).
+Set `EDL_FLEET_DATA_ENABLED=true` on both members for proxy and fetch-back.
+
+* HTTP and HTTPS default to `delegate_mode: "proxy"`. The owner retains
+  storage, checkpoints and HTTPS verification. The executor connects
+  only to the granted host and port. Redirects, URL credentials and
+  mirrors are unavailable on this path.
+* In `"transfer"` mode, `fetch_back` defaults to true. The executor
+  downloads the file. The owner verifies HTTP and FTP chunks or public
+  BitTorrent pieces. The owner needs a complete public torrent file
+  for BitTorrent fetch-back. For ed2k, the owner checks the size,
+  MD4 root and any AICH digest in the link before promoting the staged
+  file. Magnets and private torrents support remote-only transfer with `fetch_back: false`.
+* The status fields `node`, `origin`, `delegated_to`, `delegate_mode`,
+  `fetch_back` and `delegation_rule` describe placement. During active
+  fetch-back, `phase` is `"fetch_back"`. Actions address the owner.
+  A lost executor produces `delegate_lost` without automatic reassignment.
+
+### Control placement
+
+On the control API, add `"node":"<member-id-or-name>"` or
+`"node_labels":{"role":"worker"}` to a JSON download request. A selector
+chooses the least loaded eligible member. Omit both fields for local
+execution. The control merges member snapshots with its own downloads.
+Use `?node=<owner-id>` for detail, files, pause, resume, limits and removal.
+Ambiguous IDs return 409. An unknown target returns 404. A drained,
+offline or full target returns 409. An unreachable member returns 503 for
+actions and its last snapshot shows `node_offline`. Remote payloads must
+fit the 64 KiB control frame after JSON and base64 encoding.
+
+The folder picker returns `roots` and `default_dir` without a path.
+An absolute path returns `path`, `parent`, `entries` and `truncated`.
+Directory names and paths are private operator data. Restrict the roots
+and keep the API private. Traversal returns 400, escapes return 403 and
+missing directories return 404. The listing limit is 120 calls per minute.
+
+## Model Context Protocol
+
+Set `EDL_MCP_ENABLED=true` and provide a nonempty `EDL_MCP_TOKEN` or
+`EDL_API_TOKEN` through the service environment. Restart edl. Connect
+a Streamable HTTP client to the API listener at `/mcp` with bearer
+authentication in the Authorization header. Query-string tokens are
+ignored. MCP is off by default and fails closed without a token.
+
+The [2026-07-28 transport](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+supports discovery, 11 download and configuration tools, JSON resources
+at `edl://downloads`, `edl://downloads/{id}` and `edl://config`, and
+request-scoped SSE subscriptions. Legacy 2025-11-25 clients can initialize
+a session on the same route. Removing a download keeps the data files.
+The token grants write access and exposes names and folders. Keep the
+listener on loopback or behind a trusted TLS proxy.
+
+See the [operations guide](docs/operations.md#agent-access) for limits and
+[the MCP contract](docs/MCP.md) for tool inputs and event filters.
+
+## Peer transports
+
+With `EDL_BT_UTP=true`, allow UDP as well as TCP on the peer port.
+If DHT was configured for the same UDP port, it advertises a separate
+automatically assigned port. A failed outbound uTP stream can retry over TCP.
+
+`EDL_ENCRYPTION=enabled` tries MSE/PE first and allows a new plaintext
+connection if negotiation fails. `required` refuses plaintext in both
+directions and requires RC4 support in the runtime. Unrecognized environment
+values select `required`. MSE/PE is legacy traffic obfuscation. It cannot
+authenticate a peer or protect against active interception. This setting
+only applies to BitTorrent peers.
+
 ## Protocol / BEP coverage
 
 | Area | Status |
@@ -293,14 +554,19 @@ curl -N http://127.0.0.1:37878/api/events
 | BEP-23 compact tracker peer lists | ✅ |
 | BEP-15 UDP tracker protocol | ✅ |
 | BEP-20 peer ID conventions (`-ED0001-…`) | ✅ |
-| Magnet URI parsing (v1 xt) | ✅ |
+| Magnet URI parsing (btih and btmh) | ✅ |
 | BEP-5 / BEP-42 DHT + security | ✅ trackerless peer discovery; the node ID follows the external address once three responders agree on it |
 | BEP-10 extension protocol · BEP-9 ut_metadata | ✅ magnet-only downloads from tracker/seed peers |
 | BEP-11 PEX | ✅ once a minute per peer, seed flag, never for private torrents |
-| BEP-6 fast extension · BEP-52 BitTorrent v2 | ⬜ M9 |
-| HTTP/HTTPS downloads | ✅ M6 (streamed, segmented, resume, redirects, chunked, Content-Disposition; no web seeds) |
-| FTP downloads | ✅ M6 (EPSV/PASV, REST resume, rate limit) |
-| ed2k (server + Kad) | ⬜ M8 |
+| BEP-6 fast extension | Loopback and aria2 transfers |
+| BEP-29 uTP | Opt-in IPv4 and IPv6 streams, selective ACKs, congestion control and TCP fallback |
+| MSE/PE | Opt-in peer obfuscation with an optional aria2 release test |
+| BEP-52 BitTorrent v2 | M9 v2 and hybrid transfers, hash proofs and magnet layer cache |
+| BEP-17/19 web seeds | HTTP(S) piece and file requests with hash verification |
+| BEP-7/15 IPv6 tracker and peers | Compact peers6, IPv6 UDP tracker and TCP sockets. BEP-32 dual-stack DHT |
+| HTTP/HTTPS downloads | ✅ M6 (streamed, segmented, resume, redirects, chunked, Content-Disposition) |
+| FTP/FTPS downloads | EPSV/PASV, REST resume, rate limit and explicit TLS |
+| ed2k | M8 direct transfers, server discovery, SX1/SX2, Kad2 source lookup and publication |
 
 Spec-alignment strategy: golden test vectors per BEP (byte-exact codecs)
 plus an in-test seeder for wire-level interop; interop runs against real
@@ -311,22 +577,29 @@ clients (e.g. transmission-daemon) are planned for CI.
 - The DHT node ID is random until `edl_dht.external_ip` is set or three
   DHT responders agree on the node's public address (BEP-42 `ip` field);
   strict public nodes may ignore a random ID until then.
-  Fast-extension codecs are present but not wired into transfers.
-- **ed2k has link/hash codecs only**; the server, peer, Kad and transfer
-  layers are not implemented yet (M8).
-- **BEP-52 BitTorrent v2 / hybrid is not implemented** (M9).
-- **Single node only**: there is no control plane or device fleet yet
-  (M11); each daemon runs independently.
-- **No MCP server yet**: agents must use the REST API (M12).
-- **No dashboard yet**: humans use the REST API directly (M13).
-- **HTTPS to origins/tracker needs a system CA store**; without one the
-  request fails instead of running unverified.
+- **ed2k** supports direct IPv4 and same-server low-ID callbacks.
+  An isolated aMule transfer exercises compression and signed credits.
+  [Kad checks and buddy callbacks](docs/M10.md#7-ed2k-extras-after-m8)
+  have loopback coverage. Public NAT behavior remains unverified.
+  The migration tool imports classic, large-file and split metadata.
+- **BitTorrent v2** accepts up to 4,096 files, 1,048,576 pieces and
+  1 MiB of piece hashes per file. Hybrid downloads use one swarm at a
+  time. Tracker and DHT fallback have loopback tests. The release test also downloads v2, hybrid and v2 magnet payloads from libtorrent when its Python binding is available.
+- **FTPS** uses explicit TLS. The packaged release passes a loopback
+  server that requires TLS 1.2 session ID reuse across control and data
+  connections and a separate test that requires TLS 1.3 ticket resumption.
+- **Fleet control** supports enrollment, health, labels, drain and revocation. Placement and remote actions work while connected. Compact placement records survive restart. Missing tasks need an explicit re-add unless eligible for opt-in recovery. Managed proxy and fetch-back require two enrolled members. Static FTP exchange requires a checksum and the origin’s SIZE response.
+- MCP fleet management requires the control role. Drain changes also require explicit MCP admin permission.
+- **Dashboard** runs as a separate FastAPI and React application. See [the dashboard guide](docs/DASHBOARD.md) for deployment and acceptance checks.
+- **HTTP and HTTPS** need the system CA bundle on minimal installations
+  where OTP initializes trust during HTTP probes. HTTPS always verifies
+  the peer. `EDL_HTTPS_CA_FILE` adds trusted roots.
 - **Add returns immediately**: file layout creation and resume hash-checking
   run in the background (`state: "checking"` until it finishes; a failed
   check is reported as `state: "error"` and retried by `resume`).
 - **Resume re-hashes files** at startup (no fast-resume state file yet).
 - **Bandwidth limits apply to new downloads** when changed globally; use the
-  per-download endpoint for running ones. Upload limits are BitTorrent only.
+  per-download endpoint for running ones. Upload limits apply to BitTorrent and ed2k.
 - **API without TLS**: terminate TLS at a reverse proxy for remote use.
 - **Windows service**: scripts are provided in `packaging/windows/`; verify
   on a real Windows host before deployment.
@@ -342,25 +615,25 @@ Detailed stage plans, specs and acceptance criteria:
    rarest-first + endgame, async upload serving, concurrency fixes.
 3. ✅ **M4 API maturity** — bearer auth, OpenAPI 3.1, CORS, bandwidth and
    file-selection endpoints.
-4. ✅ **M5 daemon packaging** — systemd, Windows service scripts, logging,
-   env config, remote attach docs.
+4. 🚧 **M5 daemon packaging** — systemd, Windows service scripts, logging,
+   env config, remote attach docs. The Linux release passed in a container.
+   Hosted CI remains unconfirmed and Windows checks are deferred.
 5. ✅ **M6 HTTP/HTTPS + FTP** — ranged GET with resume, segmented downloads,
    passive-mode FTP with progress; `{"url": ...}` API.
-6. **M7 DHT + magnet** — BEP-5/42 DHT, BEP-10 extension protocol,
+6. ✅ **M7 DHT + magnet** — BEP-5/42 DHT, BEP-10 extension protocol,
    BEP-9 ut_metadata, BEP-11 PEX; magnet-only downloads.
-7. **M8 ed2k** — link/hash codecs, server + peer wire downloads, Kad,
+7. ✅ **M8 ed2k** — link/hash codecs, server + peer wire downloads, Kad,
    source exchange, sharing.
-8. **M9 BitTorrent extras** — BEP-6 fast extension, BEP-52 v2/hybrid.
-9. **M10 optional** — uTP, MSE/PE encryption, web seeds, IPv6, ed2k extras.
+8. ✅ **M9 BitTorrent extras** — BEP-6 fast extension, BEP-52 v2/hybrid.
+9. ✅ **M10 optional** — web seeds, IPv6 transport and explicit FTPS are integrated. uTP and MSE/PE are opt-in. Peer obfuscation, credits and native part migration have tests. Server obfuscation has a loopback login test. Kad TCP, UDP and buddy callbacks pass on loopback. The aMule test verifies signed credits.
 10. **M11 distributed fleet** — control plane + nodes over an authenticated
-    mTLS control mesh, task placement per device, fleet-private piece
-    exchange with a relay fallback, delegated egress (HTTP/HTTPS proxy,
-    verified fetch-back). Design: [docs/FLEET.md](docs/FLEET.md).
-11. **M12 MCP server** — agent management over MCP 2026-07-28 (Streamable
-    HTTP, dual-era legacy support): download/config/fleet tools,
+    mTLS control mesh, placement, static HTTP/FTP peers and managed exchange.
+    Relay, delegation and encrypted recovery have packaged loopback tests. Windows enrollment is deferred. See [docs/FLEET.md](docs/FLEET.md).
+11. ✅ **M12 MCP server** — agent management over MCP 2026-07-28 (Streamable
+    HTTP, dual-era legacy support): download and configuration tools,
     `edl://` resources and subscription streams. Design:
     [docs/MCP.md](docs/MCP.md).
-12. **M13 dashboard client** — separate FastAPI backend-for-frontend +
+12. ✅ **M13 dashboard client** — separate FastAPI backend-for-frontend +
     React SPA for human management (downloads, fleet, settings, live
     events). Design: [docs/DASHBOARD.md](docs/DASHBOARD.md).
 

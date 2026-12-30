@@ -2,7 +2,7 @@
     {description, "FTP downloads: passive-mode transfers with EPSV/PASV, REST resume and rate limiting"},
     {vsn, "0.1.0"},
     {registered, []},
-    {applications, [kernel, stdlib, edl_core]},
+    {applications, [kernel, stdlib, ssl, edl_core]},
     {env, []},
     {modules, []},
     {links, []}

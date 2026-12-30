@@ -160,7 +160,9 @@ listener_test_() ->
      end,
      fun(Dir) ->
          [{"inbound peer handshake is accepted",
-           {timeout, 60, fun() -> inbound_handshake(Dir) end}}]
+           {timeout, 60, fun() -> inbound_handshake(Dir) end}},
+          {"BEP-6 choked uploads and rejection", {timeout, 20, fun() -> fast_upload(Dir) end}},
+          {"BEP-6 choked downloads and rejection", {timeout, 20, fun() -> fast_download(Dir) end}}]
      end}.
 
 inbound_handshake(Dir) ->
@@ -210,8 +212,16 @@ behaviour_test_() ->
          edl_bt_test_lib:rm_rf(Dir)
      end,
      fun(Dir) ->
-         [{"16 KiB blocks download under a 64 KiB/s limit, then seed to a leecher",
+         [{"selection preserves a boundary and unskip restarts immediately",
+           {timeout,15,fun() -> select_files(Dir) end}},
+          {"sustained transfer stays within the rate budget",
+           {timeout,20,fun() -> sustained_rate(Dir) end}},
+          {"16 KiB blocks download under a 64 KiB/s limit, then seed to a leecher",
            {timeout, 120, fun() -> multi_block_download_and_seed(Dir) end}},
+          {"HTTP tracker returns a compact IPv6 peer for a v2 torrent",
+           {timeout, 20, fun() -> peers6_download(Dir) end}},
+          {"IPv6 UDP tracker to IPv6 seeder",
+           {timeout, 30, fun() -> ipv6_download(Dir) end}},
           {"inbound peers beyond max_peers_per_torrent are refused",
            {timeout, 60, fun() -> inbound_peer_cap(Dir) end}}]
      end}.
@@ -235,7 +245,15 @@ magnet_test_() ->
      end,
      fun({_StateDir, Dir}) ->
          [{"magnet -> metadata over ut_metadata -> download; cache reuse",
-           {timeout, 90, fun() -> magnet_download(Dir) end}}]
+           {timeout, 90, fun() -> magnet_download(Dir) end}},
+          {"BEP-52 authenticated magnet layers and restart",
+           {timeout, 30, fun() -> v2_magnet(Dir) end}},
+          {"BEP-52 multi-file magnet retries a bad proof and a corrupt piece",
+           {timeout, 45, fun() -> v2_recovery(Dir) end}},
+          {"BEP-52 leaf proofs for pieces containing multiple blocks",
+           {timeout, 30, fun() -> v2_leaves(Dir) end}},
+          {"BEP-52 hybrid verifies both digests without writing padding",
+           {timeout, 45, fun() -> hybrid_padding(Dir) end}}]
      end}.
 
 magnet_download(Dir) ->
@@ -532,7 +550,7 @@ private_download(Dir, Node) ->
                 ?assertEqual(0, maps:get(have, Status)),
                 ?assertEqual(1, maps:get(peers, Status)),
                 #{reserved := Reserved} = edl_bt_torrent:peer_spec(torrent_pid()),
-                ?assertEqual(<<0:40, 16#10:8, 0:8, 0:8>>, Reserved),
+                ?assertEqual(<<0:40, 16#10:8, 0:8, 4:8>>, Reserved),
                 ?assertEqual([], maps:get(serving, edl_bt_dht_node:status(Node))),
                 ok = edl_engine:remove(Id)
             after
@@ -638,7 +656,9 @@ dht_test_() ->
      end,
      fun({Base, _StateDir, Dir, Node}) ->
          [{"trackerless magnet through a loopback DHT",
-           {timeout, 90, fun() -> dht_download(Dir, Node, Base) end}}]
+           {timeout, 90, fun() -> dht_download(Dir, Node, Base) end}},
+          {"hybrid fallback changes HTTP tracker and DHT keys",
+           {timeout, 40, fun() -> hybrid_discovery(Dir, Node, Base) end}}]
      end}.
 
 %% The engine's node, started by hand (the fixtures disable the supervised
@@ -850,7 +870,32 @@ inbound_peer_cap(Dir) ->
         %% the refused peer may already have received our bitfield (sent
         %% before the torrent is told about the connection); it is then closed
         ?assertEqual(closed, wait_closed(S3, 20)),
-        [gen_tcp:close(S) || S <- [S1, S2, S3]]
+        %% The IPv6 listener shares the two occupied slots.
+        {ok, S4} = gen_tcp:connect({0,0,0,0,0,0,0,1}, Port,
+                                   [inet6,binary,{active,false}], 5000),
+        ok = gen_tcp:send(S4, edl_bt_wire:encode_handshake(<<0:64>>, InfoHash, <<99:160>>)),
+        {ok, _} = gen_tcp:recv(S4, 68, 5000),
+        ?assertEqual(closed, wait_closed(S4, 20)),
+        [gen_tcp:close(S) || S <- [S1, S2, S3, S4]],
+        ok = wait_for_peers(Id,0,50),
+        [{Id,Torrent,_,_}] = ets:lookup(edl_downloads,Id),
+        {monitors,Baseline} = process_info(Torrent,monitors),
+        lists:foreach(fun(Tag) ->
+            Sock = Handshake(Tag),
+            %% An unchoke proves that the torrent registered this peer.
+            ok = gen_tcp:send(Sock,edl_bt_wire:encode(interested)),
+            await_unchoke(Sock),
+            {monitors,Live} = process_info(Torrent,monitors),
+            [{process,Peer}] = Live -- Baseline,
+            Ref = monitor(process,Peer),
+            ok = gen_tcp:close(Sock),
+            receive {'DOWN',Ref,process,Peer,_} -> ok after 2000 -> error(peer_leaked) end,
+            ok = wait_for_peers(Id,0,30)
+        end,lists:seq(1,24)),
+        {monitors,Final} = process_info(Torrent,monitors),
+        ?assertEqual(lists:sort(Baseline),lists:sort(Final)),
+        {message_queue_len,Depth} = process_info(Torrent,message_queue_len),
+        ?assert(Depth < 8)
     after
         ok = edl_engine:remove(Id)
     end.
@@ -973,3 +1018,462 @@ wait_for_peers(Id, Count, Tries) ->
             timer:sleep(50),
             wait_for_peers(Id, Count, Tries - 1)
     end.
+
+fast_socket(Hash, Bits) ->
+    {ok, Sock} = gen_tcp:connect({127,0,0,1}, edl_bt_listener:port(),
+                                 [binary, {active, false}], 3000),
+    Hs = edl_bt_wire:encode_handshake(<<Bits:64>>, Hash, crypto:strong_rand_bytes(20)),
+    ok = gen_tcp:send(Sock, Hs),
+    {ok, Reply} = gen_tcp:recv(Sock, 68, 3000),
+    {ok, #{reserved := Reserved}, <<>>} = edl_bt_wire:decode_handshake(Reply),
+    ?assert(edl_bt_wire:fast(Reserved)),
+    Sock.
+
+fast_recv(Sock) ->
+    peer_frame(Sock, 3000).
+
+peer_frame(Sock, Timeout) ->
+    {ok, <<Len:32>>} = gen_tcp:recv(Sock, 4, Timeout),
+    {ok, Body} = gen_tcp:recv(Sock, Len, 3000),
+    {ok, Msg, <<>>} = edl_bt_wire:take(<<Len:32,Body/binary>>),
+    Msg.
+
+fast_upload(Dir) ->
+    Data = crypto:strong_rand_bytes(12 * 1024),
+    Bin = edl_bt_test_lib:make_torrent(1024, Data),
+    {ok, #{info_hash := Hash}} = edl_bt_metainfo:parse(Bin),
+    ok = file:write_file(filename:join(Dir, <<"test.bin">>), Data),
+    {ok, Id} = edl_engine:add(Bin, #{dir => Dir, announce => false}),
+    ok = wait_for_state(Id, seeding, 100),
+    Sock = fast_socket(Hash, 4),
+    try
+        have_all = fast_recv(Sock),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode(have_none)),
+        Allowed = [begin {allowed_fast, I} = fast_recv(Sock), I end || _ <- lists:seq(1,10)],
+        [Good | _] = Allowed,
+        [Bad | _] = lists:seq(0,11) -- Allowed,
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({request, Bad, 0, 32})),
+        ?assertEqual({reject, Bad, 0, 32}, fast_recv(Sock)),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({request, Good, 1024, 32})),
+        ?assertEqual({reject, Good, 1024, 32}, fast_recv(Sock)),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({request, Good, 0, 32})),
+        ?assertEqual({piece, Good, 0, binary:part(Data, Good * 1024, 32)}, fast_recv(Sock)),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode(have_all)),
+        ?assertEqual({error, closed}, gen_tcp:recv(Sock, 1, 3000)),
+        Plain = fast_socket(Hash, 0),
+        {bitfield, _} = fast_recv(Plain),
+        ok = gen_tcp:send(Plain, edl_bt_wire:encode(have_none)),
+        ?assertEqual({error, closed}, gen_tcp:recv(Plain, 1, 3000)),
+        gen_tcp:close(Plain),
+        Extended = fast_socket(Hash, (16#10 bsl 16) bor 4),
+        try
+            have_all = fast_recv(Extended),
+            Ext = edl_bt_wire:encode({extended, 0, edl_bt_ext:encode_handshake(#{m => #{}})}),
+            ok = gen_tcp:send(Extended, [Ext, edl_bt_wire:encode(have_none)]),
+            [{allowed_fast,_} = fast_recv(Extended) || _ <- lists:seq(1,10)],
+            {extended,0,_} = fast_recv(Extended),
+            ok = gen_tcp:send(Extended, edl_bt_wire:encode({request, Good, 0, 32})),
+            ?assertEqual({piece, Good, 0, binary:part(Data, Good * 1024, 32)}, fast_recv(Extended))
+        after gen_tcp:close(Extended) end
+    after
+        gen_tcp:close(Sock),
+        edl_engine:remove(Id)
+    end.
+
+fast_download(Dir) ->
+    Data = crypto:strong_rand_bytes(2048),
+    Bin = edl_bt_test_lib:make_torrent(1024, Data),
+    {ok, #{info_hash := Hash}} = edl_bt_metainfo:parse(Bin),
+    Target = filename:join(Dir, <<"fast">>),
+    {ok, Id} = edl_engine:add(Bin, #{dir => Target, announce => false}),
+    ok = wait_for_state(Id, downloading, 100),
+    Sock = fast_socket(Hash, 4),
+    try
+        have_none = fast_recv(Sock),
+        {allowed_fast, _} = fast_recv(Sock),
+        {allowed_fast, _} = fast_recv(Sock),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode(have_all)),
+        interested = fast_recv(Sock),
+        ?assertEqual({error, timeout}, gen_tcp:recv(Sock, 1, 100)),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({allowed_fast, 1})),
+        {request, 1, 0, 1024} = fast_recv(Sock),
+        ok = gen_tcp:send(Sock, [edl_bt_wire:encode({reject, 1, 0, 1024}),
+                                 edl_bt_wire:encode({allowed_fast, 0})]),
+        {request, 0, 0, 1024} = fast_recv(Sock),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({piece, 0, 0, binary:part(Data, 0, 1024)})),
+        {have, 0} = fast_recv(Sock),
+        timer:sleep(1100),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode(unchoke)),
+        {request, 1, 0, 1024} = fast_recv(Sock),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({piece, 1, 0, binary:part(Data, 1024, 1024)})),
+        ok = wait_for_state(Id, seeding, 100),
+        ?assertEqual({ok, Data}, file:read_file(filename:join(Target, <<"test.bin">>)))
+    after
+        gen_tcp:close(Sock),
+        edl_engine:remove(Id)
+    end.
+
+v2_magnet(Dir) ->
+    Data = crypto:strong_rand_bytes(17000),
+    <<First:16384/binary, Tail/binary>> = Data,
+    A = crypto:hash(sha256, First),
+    B = crypto:hash(sha256, Tail),
+    Root = crypto:hash(sha256, [A,B]),
+    Info = #{<<"meta version">> => 2, <<"piece length">> => 16384, <<"name">> => <<"v2.bin">>,
+             <<"file tree">> => #{<<"v2.bin">> => #{<<>> => #{<<"length">> => 17000,
+                                                   <<"pieces root">> => Root}}}},
+    Raw = edl_bt_bencode:encode_bin(Info),
+    Full = crypto:hash(sha256, Raw),
+    Short = binary:part(Full, 0, 20),
+    Id = edl_hex:encode(Full),
+    Magnet = <<"magnet:?xt=urn:btmh:1220", Id/binary>>,
+    {ok, Peer} = edl_bt_test_peer:start(Short, Data, 16384, #{info_raw => Raw, capture => self()}),
+    try
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, announce => false,
+                                                 seed_peers => [edl_bt_test_peer:addr(Peer)]}),
+        receive {asked_for_layer, Root} -> ok after 4000 -> error(no_layer_query) end,
+        ok = wait_for_state(Id, seeding, 80),
+        ?assertEqual({ok, Data}, file:read_file(filename:join(Dir, <<"v2.bin">>))),
+        #{info_hash_v2 := Id, downloaded := 17000, left := 0} = edl_engine:status(Id),
+        ok = edl_engine:remove(Id)
+    after
+        edl_bt_test_peer:stop(Peer)
+    end,
+    {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, announce => false}),
+    ok = wait_for_state(Id, seeding, 50),
+    Sock = fast_socket(Short, 0),
+    try
+        {bitfield, _} = fast_recv(Sock),
+        Req = {Root,0,0,2,0},
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({hash_request, Req})),
+        ?assertEqual({hashes, Req, [A,B]}, fast_recv(Sock)),
+        Bad = {Root,0,2,2,0},
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({hash_request, Bad})),
+        ?assertEqual({hash_reject, Bad}, fast_recv(Sock))
+    after
+        gen_tcp:close(Sock),
+        edl_engine:remove(Id)
+    end.
+
+v2_leaves(Dir) ->
+    Data = crypto:strong_rand_bytes(33000),
+    [A,B,C] = edl_bt_v2_hash:leaves(Data),
+    Z = <<0:256>>,
+    L = crypto:hash(sha256, [A,B]),
+    R = crypto:hash(sha256, [C,Z]),
+    Root = crypto:hash(sha256, [L,R]),
+    Name = <<"leaf.bin">>,
+    Info = #{<<"meta version">> => 2, <<"piece length">> => 32768, <<"name">> => Name,
+             <<"file tree">> => #{Name => #{<<>> => #{<<"length">> => 33000,
+                                                   <<"pieces root">> => Root}}}},
+    Torrent = fun(Layer) -> edl_bt_bencode:encode_bin(
+        #{<<"info">> => Info, <<"piece layers">> => #{Root => Layer}}) end,
+    ?assertMatch({error,_}, edl_bt_metainfo:parse(Torrent(<<R/binary,L/binary>>))),
+    Bin = Torrent(<<L/binary,R/binary>>),
+    {ok, #{info_hash := Hash}} = edl_bt_metainfo:parse(Bin),
+    Path = filename:join(Dir, Name),
+    ok = file:write_file(Path, Data),
+    {ok, Id} = edl_engine:add(Bin, #{dir => Dir, announce => false}),
+    ok = wait_for_state(Id, seeding, 80),
+    Sock = fast_socket(Hash, 0),
+    try
+        {bitfield, _} = fast_recv(Sock),
+        Q = {Root,0,2,2,1},
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({hash_request, Q})),
+        ?assertEqual({hashes,Q,[C,Z,L]}, fast_recv(Sock)),
+        All = {Root,0,0,4,1},
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({hash_request, All})),
+        ?assertEqual({hashes,All,[A,B,C,Z]}, fast_recv(Sock)),
+        ok = file:write_file(Path, <<0:264000>>),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode({hash_request, Q})),
+        ?assertEqual({hash_reject,Q}, fast_recv(Sock))
+    after
+        gen_tcp:close(Sock),
+        edl_engine:remove(Id)
+    end.
+
+hybrid_padding(Dir) ->
+    A = <<"abc">>,
+    B = <<"defg">>,
+    Padded = <<A/binary,0:131048>>,
+    Data = <<Padded/binary,B/binary>>,
+    Leaf = fun(D) -> #{<<>> => #{<<"length">> => byte_size(D),
+                                  <<"pieces root">> => crypto:hash(sha256,D)}} end,
+    Files = [#{<<"path">> => [<<"a">>], <<"length">> => 3},
+             #{<<"path">> => [<<".pad">>,<<"16381">>], <<"length">> => 16381, <<"attr">> => <<"p">>},
+             #{<<"path">> => [<<"b">>], <<"length">> => 4}],
+    Info = #{<<"meta version">> => 2, <<"piece length">> => 16384, <<"name">> => <<"hybrid">>,
+             <<"file tree">> => #{<<"a">> => Leaf(A), <<"b">> => Leaf(B)}, <<"files">> => Files,
+             <<"pieces">> => <<(crypto:hash(sha,Padded))/binary,(crypto:hash(sha,B))/binary>>},
+    Bin = edl_bt_bencode:encode_bin(#{<<"info">> => Info, <<"piece layers">> => #{}}),
+    {ok, #{info_hash := Hash, info_hash_v2 := Full} = MI} = edl_bt_metainfo:parse(Bin),
+    ?assertEqual(3, edl_bt_metainfo:piece_size(edl_bt_metainfo:v2_view(MI),0)),
+    {ok, Seeder} = edl_bt_test_peer:start(Hash, Data, 16384, #{}),
+    try
+        {ok, Id} = edl_engine:add(Bin, #{dir => Dir, announce => false,
+                                      seed_peers => [edl_bt_test_peer:addr(Seeder)]}),
+        ok = wait_for_state(Id, seeding, 100),
+        Out = filename:join(Dir, <<"hybrid">>),
+        ?assertEqual({ok,A}, file:read_file(filename:join(Out,<<"a">>))),
+        ?assertEqual({ok,B}, file:read_file(filename:join(Out,<<"b">>))),
+        ?assertNot(filelib:is_dir(filename:join(Out,<<".pad">>))),
+        ok = edl_engine:remove(Id)
+    after
+        edl_bt_test_peer:stop(Seeder)
+    end,
+    V2Id = edl_hex:encode(Full),
+    Magnet = <<"magnet:?xt=urn:btmh:1220", V2Id/binary>>,
+    {ok, Peer} = edl_bt_test_peer:start(binary:part(Full,0,20), Data, 16384,
+                                        #{info_raw => edl_bt_bencode:encode_bin(Info)}),
+    try
+        {ok, V2Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, announce => false,
+                                           seed_peers => [edl_bt_test_peer:addr(Peer)]}),
+        ok = wait_for_state(V2Id, seeding, 100),
+        ?assertMatch(#{downloaded := 7, left := 0}, edl_engine:status(V2Id)),
+        ok = edl_engine:remove(V2Id),
+        FallbackDir = filename:join(Dir, <<"fallback">>),
+        V1Id = edl_hex:encode(Hash),
+        Both = <<Magnet/binary, "&xt=urn:btih:", V1Id/binary>>,
+        {ok, V1Id} = edl_engine:add_magnet(Both, #{dir => FallbackDir, announce => false,
+                                             seed_peers => [edl_bt_test_peer:addr(Peer)]}),
+        ok = wait_for_state(V1Id, seeding, 250),
+        ?assertMatch(#{info_hash := V1Id, info_hash_v2 := V2Id, left := 0}, edl_engine:status(V1Id)),
+        ?assertEqual({ok,A}, file:read_file(filename:join([FallbackDir, <<"hybrid">>, <<"a">>]))),
+        ?assertEqual({ok,B}, file:read_file(filename:join([FallbackDir, <<"hybrid">>, <<"b">>]))),
+        Sock = fast_socket(binary:part(Full,0,20), 0),
+        gen_tcp:close(Sock),
+        ok = edl_engine:remove(V1Id)
+    after
+        edl_bt_test_peer:stop(Peer)
+    end.
+
+v2_recovery(Dir) ->
+    First = crypto:strong_rand_bytes(16384),
+    Last = <<"last block">>,
+    A = <<First/binary,Last/binary>>,
+    B = <<"another file">>,
+    Hashes = edl_bt_v2_hash:leaves(A),
+    Root = edl_bt_v2_hash:root(Hashes,2),
+    Leaf = fun(D,R) -> #{<<>> => #{<<"length">> => byte_size(D), <<"pieces root">> => R}} end,
+    Raw = edl_bt_bencode:encode_bin(#{<<"meta version">> => 2, <<"piece length">> => 16384,
+            <<"name">> => <<"recovery">>, <<"file tree">> =>
+                #{<<"a">> => Leaf(A,Root), <<"b">> => Leaf(B,crypto:hash(sha256,B))}}),
+    Full = crypto:hash(sha256, Raw),
+    Short = edl_bt_v2_hash:truncate(Full),
+    Id = edl_hex:encode(Full),
+    Magnet = <<"magnet:?xt=urn:btmh:1220", Id/binary>>,
+    %% This seed provides the genuine info dictionary and a different layer.
+    {ok, Peer} = edl_bt_test_peer:start(Short, <<First/binary,"bad">>, 16384,
+                                        #{info_raw => Raw, capture => self()}),
+    try
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, announce => false,
+                                          seed_peers => [edl_bt_test_peer:addr(Peer)]}),
+        receive {asked_for_layer, Root} -> ok after 4000 -> error(no_layer_query) end,
+        ok = wait_for_peers(Id, 0, 100),
+        ?assertMatch(#{state := metadata}, edl_engine:status(Id))
+    after
+        edl_bt_test_peer:stop(Peer)
+    end,
+    Sock = fast_socket(Short, 0),
+    try
+        {hash_request, {Root,0,0,2,0} = Q} = fast_recv(Sock),
+        ok = gen_tcp:send(Sock, [edl_bt_wire:encode(M) ||
+            M <- [{hashes,Q,Hashes},{bitfield,<<16#E0>>},unchoke]]),
+        ok = serve_recovery(Sock, #{0 => First, 1 => Last, 2 => B}, false),
+        ok = wait_for_state(Id, seeding, 80),
+        Out = filename:join(Dir, <<"recovery">>),
+        ?assertEqual({ok,A}, file:read_file(filename:join(Out,<<"a">>))),
+        ?assertEqual({ok,B}, file:read_file(filename:join(Out,<<"b">>)))
+    after
+        gen_tcp:close(Sock),
+        edl_engine:remove(Id)
+    end,
+    {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir, announce => false}),
+    ok = wait_for_state(Id, seeding, 50),
+    ok = edl_engine:remove(Id).
+
+serve_recovery(_, Remaining, true) when map_size(Remaining) =:= 0 -> ok;
+serve_recovery(Sock, Remaining, SentBad) ->
+    case peer_frame(Sock, 20000) of
+        {request, I, 0, Length} ->
+            Data = maps:get(I, Remaining),
+            ?assertEqual(byte_size(Data), Length),
+            Bad = I =:= 1 andalso not SentBad,
+            Chunk = case Bad of true -> <<0:(8*Length)>>; false -> Data end,
+            ok = gen_tcp:send(Sock, edl_bt_wire:encode({piece,I,0,Chunk})),
+            Left = case Bad of true -> Remaining; false -> maps:remove(I,Remaining) end,
+            serve_recovery(Sock, Left, SentBad orelse Bad);
+        _ -> serve_recovery(Sock, Remaining, SentBad)
+    end.
+
+ipv6_download(Dir) ->
+    Ip = {0,0,0,0,0,0,0,1},
+    {ok, Sock} = gen_udp:open(0, [inet6,binary,{ip,Ip},{active,false}]),
+    {ok, TrackerPort} = inet:port(Sock),
+    Url = iolist_to_binary(["udp://[::1]:", integer_to_list(TrackerPort),"/announce"]),
+    Data = crypto:strong_rand_bytes(2244),
+    Bin = edl_bt_test_lib:make_torrent(1024,Data,#{<<"name">> => <<"ipv6.bin">>}),
+    {ok,Top,<<>>} = edl_bt_bencode:decode(Bin),
+    Torrent = edl_bt_bencode:encode_bin(Top#{<<"announce">> => Url}),
+    {ok,#{info_hash := Hash}} = edl_bt_metainfo:parse(Torrent),
+    {ok,Seeder} = edl_bt_test_peer:start(Hash, Data, 1024, #{family => inet6}),
+    {Ip,Port} = edl_bt_test_peer:addr(Seeder),
+    {ok,Id} = edl_engine:add(Torrent,#{dir => Dir}),
+    try
+        {ok,{Ip,P,<<16#41727101980:64,0:32,T1:32>>}} = gen_udp:recv(Sock,0,5000),
+        ok = gen_udp:send(Sock,Ip,P,<<0:32,T1:32,42:64>>),
+        {ok,{Ip,P,<<42:64,1:32,T2:32,Hash:20/binary,_/binary>>}} = gen_udp:recv(Sock,0,5000),
+        ok = gen_udp:send(Sock,Ip,P,<<1:32,T2:32,1800:32,0:32,1:32,1:128,Port:16>>),
+        ok = wait_for_state(Id,seeding,100),
+        ?assertEqual({ok,Data}, file:read_file(filename:join(Dir,<<"ipv6.bin">>)))
+    after
+        edl_engine:remove(Id),
+        edl_bt_test_peer:stop(Seeder),
+        gen_udp:close(Sock)
+    end.
+
+peers6_download(Dir) ->
+    {ok,Listen} = gen_tcp:listen(0,[binary,{active,false},{packet,http_bin},{ip,loopback}]),
+    {ok,TrackerPort} = inet:port(Listen),
+    Url = iolist_to_binary(["http://localhost:",integer_to_list(TrackerPort),"/announce"]),
+    Data = crypto:strong_rand_bytes(1234),
+    Name = <<"peers6.bin">>,
+    Leaf = #{<<>> => #{<<"length">> => 1234, <<"pieces root">> => crypto:hash(sha256,Data)}},
+    Info = #{<<"meta version">> => 2, <<"name">> => Name, <<"piece length">> => 16384,
+             <<"file tree">> => #{Name => Leaf}},
+    Torrent = edl_bt_bencode:encode_bin(#{<<"info">> => Info, <<"announce">> => Url,
+                                        <<"piece layers">> => #{}}),
+    <<Hash:20/binary,_/binary>> = crypto:hash(sha256,edl_bt_bencode:encode_bin(Info)),
+    {ok,Seeder} = edl_bt_test_peer:start(Hash,Data,16384,#{family => inet6}),
+    {_,Port} = edl_bt_test_peer:addr(Seeder),
+    {ok,Id} = edl_engine:add(Torrent,#{dir => Dir}),
+    try
+        {ok,Sock} = gen_tcp:accept(Listen,5000),
+        {ok,{http_request,'GET',{abs_path,Path},_}} = gen_tcp:recv(Sock,0,5000),
+        [_,Rest] = binary:split(Path,<<"info_hash=">>),
+        [Encoded|_] = binary:split(Rest,<<"&">>),
+        %% Decode arbitrary octets without treating the hash as UTF-8.
+        ?assertEqual(Hash,decode_hash(Encoded)),
+        ok = tracker_headers(Sock),
+        Body = edl_bt_bencode:encode_bin(#{<<"interval">> => 1800, <<"peers6">> => <<1:128,Port:16>>}),
+        ok = gen_tcp:send(Sock,["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
+                                integer_to_list(byte_size(Body)),"\r\n\r\n",Body]),
+        gen_tcp:close(Sock),
+        gen_tcp:close(Listen),
+        ok = wait_for_state(Id,seeding,100),
+        ?assertEqual({ok,Data}, file:read_file(filename:join(Dir,Name)))
+    after
+        gen_tcp:close(Listen),
+        edl_engine:remove(Id),
+        edl_bt_test_peer:stop(Seeder)
+    end.
+
+tracker_headers(Sock) ->
+    case gen_tcp:recv(Sock,0,3000) of
+        {ok,http_eoh} -> ok;
+        {ok,{http_header,_,_,_,_}} -> tracker_headers(Sock)
+    end.
+
+decode_hash(<<>>) -> <<>>;
+decode_hash(<<$%,H:2/binary,Rest/binary>>) ->
+    <<(binary_to_integer(H,16)),(decode_hash(Rest))/binary>>;
+decode_hash(<<C,Rest/binary>>) -> <<C,(decode_hash(Rest))/binary>>.
+
+select_files(Dir) ->
+    Data = crypto:strong_rand_bytes(3 * 16384),
+    Hashes = << <<(crypto:hash(sha,Piece))/binary>> || <<Piece:16384/binary>> <= Data >>,
+    Files = [#{<<"length">> => 24576, <<"path">> => [Name]} || Name <- [<<"a">>,<<"b">>]],
+    Info = #{<<"piece length">> => 16384,<<"files">> => Files,<<"pieces">> => Hashes,<<"name">> => <<"selection">>},
+    Bin = edl_bt_bencode:encode_bin(#{<<"info">> => Info}),
+    {ok,#{info_hash := Hash}} = edl_bt_metainfo:parse(Bin),
+    {ok,Peer} = edl_bt_test_peer:start(Hash,Data,16384,#{gate => self(),capture => self()}),
+    try
+        {ok,Id} = edl_engine:add(Bin,#{dir => Dir,announce => false,seed_peers => [edl_bt_test_peer:addr(Peer)]}),
+        receive
+            {peer_waiting,Pid} ->
+                ?assertMatch({error,invalid_file_changes},edl_engine:set_files(Id,[{2,skip}])),
+                {ok,_} = edl_engine:set_files(Id,[{0,skip}]),
+                Pid ! serve
+        after 4000 -> error(no_peer) end,
+        ?assertEqual([1,2],lists:sort([requested_index(),requested_index()])),
+        receive {requested_block,_,_} -> error(skipped_piece_requested) after 350 -> ok end,
+        {ok,_} = edl_engine:set_files(Id,[{0,high}]),
+        ?assertEqual(0,requested_index()),
+        ok = wait_for_state(Id,seeding,30),
+        {ok,A} = file:read_file(filename:join([Dir,<<"selection">>,<<"a">>])),
+        {ok,B} = file:read_file(filename:join([Dir,<<"selection">>,<<"b">>])),
+        ?assertEqual(Data,<<A/binary,B/binary>>),
+        ok = edl_engine:remove(Id)
+    after edl_bt_test_peer:stop(Peer) end.
+
+requested_index() ->
+    receive {requested_block,I,0} -> I after 2000 -> error(no_request) end.
+
+sustained_rate(Dir) ->
+    Data = crypto:strong_rand_bytes(512*1024),
+    Bin = edl_bt_test_lib:make_torrent(32768,Data,#{<<"name">> => <<"paced.bin">>}),
+    {ok,#{info_hash := Hash}} = edl_bt_metainfo:parse(Bin),
+    {ok,Peer} = edl_bt_test_peer:start(Hash,Data,32768),
+    try
+        Start = erlang:monotonic_time(millisecond),
+        {ok,Id} = edl_engine:add(Bin,#{dir => Dir,announce => false,seed_peers => [edl_bt_test_peer:addr(Peer)]}),
+        ok = wait_for_state(Id,seeding,140),
+        Rate = 512000 / (erlang:monotonic_time(millisecond)-Start),
+        ?assert(Rate >= 0.90*64 andalso Rate =< 1.10*64),
+        ok = edl_engine:remove(Id)
+    after edl_bt_test_peer:stop(Peer) end.
+
+await_unchoke(Sock) ->
+    {ok,<<N:32>>} = gen_tcp:recv(Sock,4,2500),
+    case gen_tcp:recv(Sock,N,2500) of
+        {ok,<<1>>} -> ok;
+        {ok,_} -> await_unchoke(Sock)
+    end.
+
+hybrid_discovery(Dir,Node,Base) ->
+    {ok,L} = gen_tcp:listen(0,[binary,{active,false},{packet,http_bin},{ip,loopback}]),
+    {ok,Port} = inet:port(L),
+    Tracker = uri_string:quote(iolist_to_binary(["http://127.0.0.1:",integer_to_list(Port),"/announce"])),
+    H1 = crypto:hash(sha,<<"hybrid-fallback">>),
+    H2 = crypto:hash(sha256,<<"hybrid-fallback">>),
+    Id = edl_hex:encode(H1),
+    Full = edl_hex:encode(H2),
+    <<Short:20/binary,_/binary>> = H2,
+    Magnet = <<"magnet:?xt=urn:btih:",Id/binary,"&xt=urn:btmh:1220",Full/binary,"&tr=",Tracker/binary>>,
+    NodePort = maps:get(port,edl_bt_dht_node:status(Node)),
+    {ok,Holder} = dht_node(#{name => edl_test_dht_transition,
+                             bootstrap => [{{127,0,0,1},NodePort}]},Base),
+    Seen = fun(H) -> maps:is_key(H,maps:get(announced,edl_bt_dht_node:status(Holder))) end,
+    try
+        ok = wait_until(fun() -> maps:get(nodes,edl_bt_dht_node:status(Holder)) >= 1 end,100),
+        {ok,Id} = edl_engine:add_magnet(Magnet,#{dir => Dir}),
+        {H1,started} = get_announce(L),
+        ok = wait_until(fun() -> Seen(H1) andalso
+                               maps:get(announce_interval,edl_engine:status(Id)) =:= 120000 end,150),
+        ?assertNot(Seen(Short)),
+        torrent_pid() ! sweep,
+        %% The best-effort stopped request runs independently.
+        ?assertEqual(lists:sort([{H1,stopped},{Short,started}]),
+                     lists:sort([get_announce(L),get_announce(L)])),
+        ok = wait_until(fun() -> Seen(Short) end,150),
+        ?assertMatch(#{info_hash := Id,info_hash_v2 := Full},edl_engine:status(Id))
+    after
+        gen_tcp:close(L),
+        edl_engine:remove(Id),
+        gen_server:stop(Holder)
+    end.
+
+get_announce(L) ->
+    {ok,S} = gen_tcp:accept(L,5000),
+    try
+        {ok,{http_request,'GET',{abs_path,Path},_}} = gen_tcp:recv(S,0,3000),
+        [_,Tail] = binary:split(Path,<<"info_hash=">>),
+        [Encoded|_] = binary:split(Tail,<<"&">>),
+        [Event] = [A || A <- [started,stopped],
+                   binary:match(Path,<<"event=",(atom_to_binary(A))/binary>>) =/= nomatch],
+        ok = tracker_headers(S),
+        Body = <<"d8:intervali120e5:peers0:e">>,
+        ok = gen_tcp:send(S,["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
+                             integer_to_list(byte_size(Body)),"\r\n\r\n",Body]),
+        {decode_hash(Encoded),Event}
+    after gen_tcp:close(S) end.

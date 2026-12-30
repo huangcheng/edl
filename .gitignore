@@ -10,3 +10,9 @@ log/
 gitleaks-report.*
 *.sarif
 .qwen/
+
+# Runtime fleet identity and enrollment material
+/fleet/
+initial.token
+node-key.pem
+ca-key.pem

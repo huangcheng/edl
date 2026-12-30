@@ -1,0 +1,230 @@
+%% Node-side execution. Only an authenticated control session can call
+%% these operations. Never deserialize Erlang terms, module names or atoms.
+-module(edl_fleet_ops).
+-export([execute/2, snapshots/0, unpack/2, start_args/3, protocol/2, errors/0]).
+
+protocol(<<"torrent">>,_) -> <<"bittorrent">>;
+protocol(<<"magnet">>,_) -> <<"bittorrent">>;
+protocol(<<"url">>,<<"ed2k:",_/binary>>) -> <<"ed2k">>;
+protocol(<<"url">>,URL) ->
+    case edl_url:scheme(URL) of
+        {ok,<<"ftps">>} -> <<"ftp">>;
+        {ok,P} -> P;
+        _ -> invalid
+    end;
+protocol(_,_) -> invalid.
+
+start_args(Type,Value,Opts) ->
+    Peers = [[list_to_binary(inet:ntoa(IP)),Port] || {IP,Port} <- maps:get(seed_peers,Opts,[])],
+    Data = case Type of <<"torrent">> -> base64:encode(Value); _ -> Value end,
+    Extra = case maps:find(checksum,Opts) of
+        {ok,Digest} -> #{<<"checksum">> => <<"sha256:",(binary:encode_hex(Digest,lowercase))/binary>>};
+        error -> #{}
+    end,
+    HTTP = case maps:find(mirrors,Opts) of
+        {ok,URLs} -> Extra#{<<"mirrors">> => URLs};
+        error -> Extra
+    end,
+    Options = case maps:find(seed_to_fleet,Opts) of
+        {ok,Seed} -> HTTP#{<<"seed_to_fleet">> => Seed};
+        error -> HTTP
+    end,
+    WithRole = case maps:get(fleet_role,Opts,undefined) of
+        undefined -> Options;
+        {Role,Id} -> Options#{<<"fleet_role">> => [atom_to_binary(Role),Id]}
+    end,
+    WithRole#{<<"type">> => Type, <<"data">> => Data, <<"peers">> => Peers,
+      <<"dir">> => maps:get(dir,Opts,null)}.
+
+execute(#{<<"ref">> := Ref, <<"args">> := Args} = Request,Capacity) ->
+    Action = maps:get(<<"action">>,Request,<<"start">>),
+    Result = try run(Action,Args,Capacity)
+             catch _:_ -> {error,invalid_request} end,
+    Response = case Result of
+        {ok,Map} -> #{<<"ref">> => Ref, <<"result">> => Map};
+        {error,{engine_unavailable,_}} -> fail(Ref,node_unavailable);
+        {error,Reason} ->
+            case lists:member(Reason,errors()) of
+                true -> fail(Ref,Reason);
+                false -> fail(Ref,invalid_request)
+            end
+    end,
+    case edl_fleet_wire:encode(op_reply,Response) of
+        {ok,_} -> Response;
+        _ -> fail(Ref,too_large)
+    end.
+
+errors() -> [invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
+             already_exists,unsupported,invalid_limits,invalid_url,node_drained,
+             node_unavailable,no_node_match,invalid_torrent,invalid_magnet].
+
+fail(Ref,E) -> #{<<"ref">> => Ref, <<"error">> => atom_to_binary(E)}.
+
+run(<<"fs_list">>,M,_) ->
+    case edl_fleet_fs:browse(maps:get(<<"path">>,M,undefined)) of
+        {ok,#{entries := Rows} = Result} ->
+            %% Leave room for the envelope. A long directory may hit the
+            %% frame limit before the configured entry cap.
+            Entries = fit(Rows, 64000 - iolist_size(json:encode(Result#{entries := []})), []),
+            {ok,Result#{entries := Entries,truncated := maps:get(truncated,Result) orelse Entries =/= Rows}};
+        Other -> Other
+    end;
+run(<<"start">>,#{<<"type">> := Type, <<"data">> := Data, <<"peers">> := Peers,
+                  <<"dir">> := Dir} = Request,Capacity) when is_binary(Data),is_list(Peers),length(Peers) =< 256 ->
+    {ok,Tasks} = edl_engine:list(),
+    Active = [T || #{state := State} = T <- Tasks,not lists:member(State,[paused,error,completed,seeding])],
+    case length(Active) < Capacity andalso length(Tasks) < 256 of
+        false -> {error,no_node_match};
+        true ->
+            {ok,HTTP} = edl_http_chunks:options(Request),
+            true = map_size(HTTP) =:= 0 orelse lists:member(protocol(Type,Data),[<<"http">>,<<"https">>])
+                orelse (protocol(Type,Data)=:= <<"ftp">> andalso not maps:is_key(mirrors,HTTP)),
+            Base0 = HTTP#{seed_peers => lists:map(fun peer/1,Peers)},
+            Base = case maps:find(<<"fleet_role">>,Request) of
+                {ok,[<<"proxy">>,Exec]} when Type =:= <<"url">> ->
+                    true = edl_fleet_wire:hex(Exec,32),
+                    {ok,_} = edl_fleet_egress:target(Data),
+                    #{managed := true} = edl_fleet_share:config(),
+                    Base0#{tunnel => {edl_fleet_tunnel,Exec}};
+                error -> Base0;
+                {ok,[Role,Remote]} when Type =:= <<"url">> ->
+                    true = edl_fleet_wire:hex(Remote,32),
+                    #{managed := true} = edl_fleet_share:config(),
+                    Proto = case protocol(Type,Data) of
+                        <<"ftp">> -> ftp;
+                        <<"ed2k">> -> ed2k;
+                        P when P =:= <<"http">>; P =:= <<"https">> -> http
+                    end,
+                    case Role of
+                        <<"executor">> -> Base0#{offer => {edl_fleet_data,Remote},seed_to_fleet => false};
+                        <<"owner">> -> Base0#{fetch_from => {edl_fleet_data,Remote},
+                                              protocol => Proto,seed_to_fleet => false}
+                    end;
+                {ok,[Role,Remote]} when Type =:= <<"torrent">> ->
+                    true = edl_fleet_wire:hex(Remote,32),
+                    #{managed := true} = edl_fleet_share:config(),
+                    [R] = [K || K <- [owner,executor],atom_to_binary(K) =:= Role],
+                    Base0#{fleet_role => {R,Remote}}
+            end,
+            Opts = case Dir of
+                null -> Base;
+                B when is_binary(B),byte_size(B)>0,byte_size(B)=<4096 -> Base#{dir => B}
+            end,
+            case start(Type,Data,Opts) of
+                {ok,Id} -> status(Id);
+                Error -> Error
+            end
+    end;
+run(Action,#{<<"id">> := Id} = M,_) ->
+    true = edl_fleet_wire:task_id(Id),
+    case Action of
+        <<"pause">> -> changed(edl_engine:pause(Id),Id);
+        <<"resume">> -> changed(edl_engine:resume(Id),Id);
+        <<"remove">> ->
+            case edl_engine:remove(Id) of
+                ok -> {ok,#{<<"removed">> => Id}};
+                Error -> Error
+            end;
+        <<"files">> -> files(edl_engine:get_files(Id));
+        <<"set_files">> ->
+            Changes = lists:map(fun([I,P]) when is_integer(I),I >= 0 ->
+                [Atom] = [K || K <- [skip,normal,high,low], atom_to_binary(K) =:= P],
+                {I,Atom}
+            end,maps:get(<<"changes">>,M)),
+            files(edl_engine:set_files(Id,Changes));
+        <<"limits">> ->
+            L = maps:from_list([{K,maps:get(atom_to_binary(K),M)} || K <- [up,down],
+                                maps:is_key(atom_to_binary(K),M)]),
+            true = lists:all(fun(V) -> is_integer(V) andalso V >= 0 end,maps:values(L)),
+            changed(edl_engine:set_limits(Id,L),Id)
+    end.
+
+fit([],_,Acc) -> lists:reverse(Acc);
+fit([Row|Rest],Budget,Acc) ->
+    case Budget-iolist_size(json:encode(Row))-1 of
+        N when N >= 0 -> fit(Rest,N,[Row|Acc]);
+        _ -> lists:reverse(Acc)
+    end.
+
+peer([Host,Port]) when is_binary(Host),is_integer(Port),Port>0,Port=<65535 ->
+    {ok,IP} = inet:parse_address(binary_to_list(Host)),
+    {IP,Port}.
+
+start(<<"url">>,Data,Opts) -> edl_engine:add_url(Data,Opts);
+start(<<"magnet">>,Data,Opts) -> edl_engine:add_magnet(Data,Opts);
+start(<<"torrent">>,Data,Opts) -> edl_engine:add(base64:decode(Data),Opts).
+
+changed(ok,Id) -> status(Id);
+changed(Error,_) -> Error.
+
+status(Id) ->
+    case edl_engine:status(Id) of
+        #{} = D -> {ok,summary(D)};
+        Error -> Error
+    end.
+
+files({ok,Files}) ->
+    {ok,#{<<"files">> => [#{<<"index">> => I, <<"path">> => utf8(iolist_to_binary(lists:join(<<"/">>,P))),
+                               <<"length">> => N, <<"priority">> => atom_to_binary(V)}
+                             || {I,P,N,V} <- Files]}};
+files(Error) -> Error.
+
+snapshots() ->
+    try
+        Rows = ets:select(edl_downloads,[{{{status,'_'},'$1'},[],['$1']}],256),
+        case Rows of
+            '$end_of_table' -> #{};
+            {List,_} -> maps:from_list([{I,summary(D)} || #{id := I} = D <- List])
+        end
+    catch error:badarg -> #{} end.
+
+%% Avoid forwarding raw engine error terms or URLs containing credentials.
+summary(D) ->
+    Fields = [id,protocol,name,dir,info_hash,state,progress,pieces,have,downloaded,uploaded,
+              left,total_size,peers,fleet_peers,download_limit,upload_limit,announce_interval,
+              metadata_size,metadata_pieces,metadata_have,info_hash_v2,parts,parts_have,
+              upload_rate,download_rate,sources,chunks,mirrors,done],
+    M = maps:from_list([{atom_to_binary(K),value(V)} || {K,V} <- maps:to_list(maps:with(Fields,D)),
+                        V =/= undefined]),
+    case maps:get(info_hash_v2,D,undefined) of
+        undefined -> M;
+        _ -> M#{<<"meta_version">> => 2}
+    end.
+
+value(A) when is_atom(A) -> atom_to_binary(A);
+value(B) when is_binary(B) -> utf8(B);
+value(Map) when is_map(Map) -> maps:from_list([{atom_to_binary(K),V} || {K,V} <- maps:to_list(Map)]);
+value(N) -> N.
+
+utf8(B) ->
+    case unicode:characters_to_binary(B) of
+        Valid when is_binary(Valid) -> Valid;
+        _ -> unicode:characters_to_binary(B,latin1)
+    end.
+
+unpack(_,#{<<"error">> := E}) ->
+    case [A || A <- errors(),atom_to_binary(A) =:= E] of
+        [A] -> {error,A};
+        [] -> {error,node_unavailable}
+    end;
+unpack(#{<<"action">> := <<"fs_list">>,<<"args">> := Args},#{<<"result">> := R}) ->
+    edl_fleet_fs:validate_reply(maps:get(<<"path">>,Args,undefined),R);
+unpack(#{<<"action">> := A},#{<<"result">> := #{<<"files">> := Files}})
+  when (A =:= <<"files">> orelse A =:= <<"set_files">>),is_list(Files) ->
+    case lists:all(fun(#{<<"index">> := I,<<"path">> := P,<<"length">> := N,<<"priority">> := V} = M) ->
+        map_size(M) =:= 4 andalso is_integer(I) andalso I >= 0 andalso is_binary(P) andalso
+        is_integer(N) andalso N >= 0 andalso lists:member(V,[<<"skip">>,<<"normal">>,<<"high">>,<<"low">>]);
+        (_) -> false end,Files) of
+        true -> {ok,Files};
+        false -> {error,node_unavailable}
+    end;
+unpack(#{<<"action">> := <<"remove">>, <<"args">> := #{<<"id">> := Id}},
+       #{<<"result">> := #{<<"removed">> := Id}}) -> ok;
+unpack(#{<<"args">> := Args} = M,#{<<"result">> := #{<<"id">> := Id} = D}) ->
+    Action = maps:get(<<"action">>,M,<<"start">>),
+    case lists:member(Action,[<<"start">>,<<"pause">>,<<"resume">>,<<"limits">>]) andalso
+         maps:get(<<"id">>,Args,Id) =:= Id andalso edl_fleet_wire:summary(D) of
+        true -> {ok,D};
+        false -> {error,node_unavailable}
+    end;
+unpack(_,_) -> {error,node_unavailable}.

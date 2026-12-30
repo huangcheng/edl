@@ -43,7 +43,11 @@ new(MI, Dir) ->
             Indexed = [{Idx, filename:join([Dir, Name | Comps]), Len, Off}
                        || {Idx, {Comps, Len, Off}}
                               <- lists:zip(lists:seq(0, length(Files) - 1), Files)],
-            {ok, #{dir => Dir, metainfo => MI, files => list_to_tuple(Indexed),
+            %% Transfer workers need only the layout. In particular, keep
+            %% Merkle layers and all other piece digests out of reader copies.
+            Layout = maps:with([piece_count, piece_length, total_size, piece_sizes, padding,
+                                files, name, info_hash], MI),
+            {ok, #{dir => Dir, metainfo => Layout, files => list_to_tuple(Indexed),
                    owner => self(), fds => #{}, fd_order => []}};
         false ->
             {error, {invalid_name, Name}}
@@ -138,8 +142,7 @@ piece_range(#{metainfo := MI}, Index) ->
     case Index >= 0 andalso Index < Count of
         true ->
             PL = maps:get(piece_length, MI),
-            Total = maps:get(total_size, MI),
-            Size = edl_bt_piece:size_at(PL, Total, Index),
+            Size = edl_bt_metainfo:piece_size(MI, Index),
             {ok, Index * PL, Size};
         false ->
             {error, {bad_piece_index, Index}}
@@ -180,8 +183,9 @@ slices_from(Entries, I, Start, End, Acc) ->
             end
     end.
 
-create_layout(#{files := Entries}) ->
-    create_layout(tuple_to_list(Entries));
+create_layout(#{files := Entries, metainfo := MI}) ->
+    Pads = maps:get(padding, MI, #{}),
+    create_layout([E || {I,_,_,_} = E <- tuple_to_list(Entries), not maps:is_key(I, Pads)]);
 create_layout([]) ->
     ok;
 create_layout([{_Idx, Path, _Len, _Off} | Rest]) ->
@@ -201,6 +205,9 @@ write_slices(State, Slices, Data) ->
 
 write_slices(State, [], _Data, _Acc) ->
     {ok, State};
+write_slices(#{metainfo := #{padding := Pads}} = S, [{I,_,_,_} | Rest], Data, Acc)
+  when is_map_key(I, Pads) ->
+    write_slices(S, Rest, Data, Acc);
 write_slices(State0, [{Idx, FileOff, DataOff, Len} | Rest], Data, Acc) ->
     case fd_rw(State0, Idx) of
         {ok, Fd, Temporary, State1} ->
@@ -228,6 +235,8 @@ read_slices_cached(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) 
         {{error, Reason}, State1} -> {error, Reason, State1}
     end.
 
+read_file_range_cached(#{metainfo := #{padding := Pads}} = S, I, _, Len, _) when is_map_key(I, Pads) ->
+    {{ok, <<0:(8*Len)>>}, S};
 read_file_range_cached(#{files := Entries, fds := Fds, fd_order := Order, owner := Owner} = State, Idx, FileOff, Len, Missing) ->
     {Idx, Path, _, _} = element(Idx + 1, Entries),
     case {Owner =:= self(), maps:find(Idx, Fds)} of
@@ -336,6 +345,8 @@ evict(State) ->
 %% process that opened it; any other caller opens a temporary one.
 %% Missing/short data is zero-filled for hash-checking (Missing = zeros)
 %% and reported as {error, eof} when serving (Missing = error).
+read_file_range(#{metainfo := #{padding := Pads}}, I, _, Len, _) when is_map_key(I, Pads) ->
+    {ok, <<0:(8*Len)>>};
 read_file_range(#{files := Entries, fds := Fds, owner := Owner} = _State, Idx, FileOff, Len, Missing) ->
     Opened = case maps:find(Idx, Fds) of
                  {ok, Fd} when Owner =:= self() -> {ok, Fd, false};

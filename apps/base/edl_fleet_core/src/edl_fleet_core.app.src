@@ -1,0 +1,4 @@
+{application, edl_fleet_core, [
+    {description, "Fleet control frames and placement rules"},
+    {vsn, "0.1.0"}, {applications, [kernel,stdlib,crypto,edl_core]}, {modules, []}
+]}.

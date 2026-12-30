@@ -10,6 +10,30 @@
   ],
   "security": [{"bearerAuth": []}],
   "paths": {
+    "/api/fs": {
+      "get": {"summary": "Browse configured local roots or list a directory", "parameters": [{"name":"path","in":"query","schema":{"type":"string"}}],
+        "responses": {"200":{"description":"Roots or bounded directory listing"},"400":{"description":"Invalid path"},"403":{"description":"Outside roots"},"404":{"description":"Missing directory"},"429":{"description":"Browse rate exceeded"}}}
+    },
+    "/api/fleet/nodes/{id}/fs": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+      "get": {"summary":"Browse a member's roots or list a directory","parameters":[{"name":"path","in":"query","schema":{"type":"string"}}],
+        "responses":{"200":{"description":"Roots or bounded directory listing"},"400":{"description":"Invalid path"},"403":{"description":"Outside roots"},"404":{"description":"Missing node or directory"},"429":{"description":"Browse rate exceeded"},"503":{"description":"Member unavailable"}}}
+    },
+    "/api/fleet": {
+      "get": {"summary": "Fleet summary", "responses": {"200":{"description":"Summary","content":{"application/json":{"schema":{"$ref":"#/components/schemas/FleetSummary"}}}},"503":{"description":"Fleet disabled"}}}
+    },
+    "/api/fleet/nodes": {
+      "get": {"summary":"List fleet nodes","responses":{"200":{"description":"Known nodes"},"503":{"description":"Fleet disabled"}}}
+    },
+    "/api/fleet/nodes/{id}": {
+      "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string","pattern":"^[a-f0-9]{32}$"}}],
+      "get":{"summary":"Inspect a fleet node","responses":{"200":{"description":"Node","content":{"application/json":{"schema":{"$ref":"#/components/schemas/FleetNode"}}}},"404":{"description":"Unknown node"},"503":{"description":"Fleet disabled"}}},
+      "patch":{"summary":"Change labels, drain, or revoke a node","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"properties":{"drained":{"type":"boolean"},"revoked":{"const":true},"labels":{"type":"object","additionalProperties":{"type":"string"}}}}}}},"responses":{"200":{"description":"Updated node"},"400":{"description":"Invalid changes"},"404":{"description":"Unknown node"},"503":{"description":"Fleet disabled"}}}
+    },
+    "/api/fleet/tokens": {
+      "get":{"summary":"List unspent unexpired token IDs","responses":{"200":{"description":"Token metadata only"},"503":{"description":"Fleet disabled"}}},
+      "post":{"summary":"Mint a single-use enrollment token","responses":{"201":{"description":"Token shown once","content":{"application/json":{"schema":{"$ref":"#/components/schemas/FleetToken"}}}},"409":{"description":"Capacity reached"},"503":{"description":"Fleet disabled"}}}
+    },
     "/api/health": {
       "get": {"summary": "Liveness probe", "security": [], "responses": {"200": {"description": "OK"}}}
     },
@@ -39,11 +63,11 @@
             "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
           }
         },
-        "responses": {"201": {"description": "Created", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}}}}}}, "400": {"$ref": "#/components/responses/BadRequest"}, "413": {"description": "Body too large"}}
+        "responses": {"201": {"description": "Created", "content": {"application/json": {"schema": {"type": "object", "properties": {"id": {"type": "string"}, "node":{"type":"string"}}}}}}, "404":{"description":"Unknown node"}, "409":{"description":"Duplicate download or unavailable placement"}, "503":{"description":"Member unavailable"}, "400": {"$ref": "#/components/responses/BadRequest"}, "413": {"description": "Body too large"}}
       }
     },
     "/api/downloads/{id}": {
-      "parameters": [{"$ref": "#/components/parameters/Id"}],
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "get": {"summary": "Download status", "responses": {"200": {"description": "Status", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Download"}}}}, "404": {"$ref": "#/components/responses/NotFound"}}},
       "patch": {
         "summary": "Set per-download bandwidth limits (KiB/s; 0 = unlimited)",
@@ -53,7 +77,7 @@
       "delete": {"summary": "Remove download (files are kept)", "responses": {"204": {"description": "Removed"}, "404": {"$ref": "#/components/responses/NotFound"}}}
     },
     "/api/downloads/{id}/files": {
-      "parameters": [{"$ref": "#/components/parameters/Id"}],
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "get": {"summary": "BitTorrent file selection", "responses": {"200": {"description": "Files", "content": {"application/json": {"schema": {"type": "object", "properties": {"files": {"type": "array", "items": {"$ref": "#/components/schemas/File"}}}}}}}, "404": {"$ref": "#/components/responses/NotFound"}}},
       "patch": {
         "summary": "Set file priorities",
@@ -62,11 +86,11 @@
       }
     },
     "/api/downloads/{id}/pause": {
-      "parameters": [{"$ref": "#/components/parameters/Id"}],
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "post": {"summary": "Pause", "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}}, "400": {"$ref": "#/components/responses/BadRequest"}, "404": {"$ref": "#/components/responses/NotFound"}}}
     },
     "/api/downloads/{id}/resume": {
-      "parameters": [{"$ref": "#/components/parameters/Id"}],
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "post": {"summary": "Resume", "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}}}, "400": {"$ref": "#/components/responses/BadRequest"}, "404": {"$ref": "#/components/responses/NotFound"}}}
     },
     "/api/events": {
@@ -90,6 +114,9 @@
       "NotFound": {"description": "Not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
     },
     "schemas": {
+      "FleetSummary": {"type":"object","properties":{"enabled":{"type":"boolean"},"role":{"type":"string"},"nodes":{"type":"integer"},"connected_nodes":{"type":"integer"},"tokens":{"type":"integer"}}},
+      "FleetNode": {"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"labels":{"type":"object"},"connected":{"type":"boolean"},"drained":{"type":"boolean"},"revoked":{"type":"boolean"},"capacity":{"type":"integer"},"tasks":{"type":"integer"},"protocols":{"type":"array","items":{"type":"string"}}}},
+      "FleetToken": {"type":"object","properties":{"id":{"type":"string"},"token":{"type":"string","writeOnly":false},"expires_at":{"type":"integer"}}},
       "Config": {
         "type": "object",
         "properties": {
@@ -111,9 +138,18 @@
         "type": "object",
         "oneOf": [{"required": ["torrent"]}, {"required": ["url"]}, {"required": ["magnet"]}],
         "properties": {
+          "node": {"type":"string","description":"Owner ID or name, mutually exclusive with node_labels"},
+          "node_labels": {"type":"object","additionalProperties":{"type":"string"}},
+          "delegate_to": {"type":"string","description":"Executor ID or name, mutually exclusive with delegate_labels"},
+          "delegate_labels": {"type":"object","additionalProperties":{"type":"string"}},
+          "delegate_mode": {"type":"string","enum":["proxy","transfer"]},
+          "fetch_back": {"type":"boolean","description":"Only in transfer mode. Defaults to true."},
+          "mirrors": {"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","format":"uri"},"description":"HTTP(S) mirror URLs without credentials"},
+          "seed_to_fleet": {"type":"boolean","description":"Allow HTTP or checksummed FTP sharing with configured fleet peers"},
+          "checksum": {"type":"string","pattern":"^sha256:[a-fA-F0-9]{64}$"},
           "torrent": {"type": "string", "format": "byte", "description": "Base64 .torrent"},
-          "url": {"type": "string", "description": "http/https/ftp URL or magnet: link"},
-          "magnet": {"type": "string", "description": "magnet: link (v1 info hash); metadata is fetched from peers"},
+          "url": {"type": "string", "description": "http/https/ftp/ftps URL, ed2k file link or magnet: link"},
+          "magnet": {"type": "string", "description": "Magnet link with btih, btmh or both. Metadata is fetched from peers."},
           "dir": {"type": "string", "description": "Target directory (must be inside edl_engine.allowed_dirs when set)"},
           "peers": {"type": "array", "items": {"type": "array", "items": {}}}
         }
@@ -139,19 +175,39 @@
         "type": "object",
         "properties": {
           "id": {"type": "string"},
-          "protocol": {"type": "string", "enum": ["bittorrent", "http", "ftp"]},
+          "protocol": {"type": "string", "enum": ["bittorrent", "http", "ftp", "ed2k"]},
+          "node": {"type":"string"},
+          "origin": {"type":"string"},
+          "phase": {"type":"string","enum":["fetch_back"]},
+          "delegation_rule": {"type":["object","null"],"properties":{"index":{"type":"integer","minimum":1},"match":{"type":"string"}}},
+          "fetch_back": {"type":"boolean"},
+          "delegated_to": {"type":["string","null"]},
+          "delegate_mode": {"type":["string","null"]},
+          "chunks": {"type":"integer","description":"Total HTTP chunks, zero for single-stream mode"},
+          "done": {"type":"integer","description":"Completed HTTP chunks"},
+          "mirrors": {"type":"integer","description":"Usable HTTP mirrors"},
+          "parts": {"type": "integer"},
+          "parts_have": {"type": "integer"},
+          "sources": {"type": "object", "properties": {
+            "total": {"type": "integer"}, "connected": {"type": "integer"}, "dropped": {"type": "integer"}
+          }},
           "name": {"type": "string"},
           "dir": {"type": "string"},
           "info_hash": {"type": "string"},
-          "state": {"type": "string", "enum": ["checking", "connecting", "downloading", "seeding", "paused", "completed", "metadata", "error"]},
+          "meta_version": {"type": "integer", "enum": [2]},
+          "info_hash_v2": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "state": {"type": "string", "enum": ["checking", "connecting", "downloading", "seeding", "paused", "completed", "metadata", "error", "node_offline"]},
           "progress": {"type": "number"},
           "pieces": {"type": "integer"},
           "have": {"type": "integer"},
           "downloaded": {"type": "integer"},
+          "download_rate": {"type": "integer", "description": "ed2k received bytes per second"},
+          "upload_rate": {"type": "integer", "description": "ed2k sent bytes per second"},
           "uploaded": {"type": "integer"},
           "left": {"type": "integer"},
           "total_size": {"type": "integer"},
           "peers": {"type": "integer"},
+          "fleet_peers": {"type":"integer","minimum":0,"maximum":4},
           "url": {"type": "string", "description": "Source URL (HTTP/FTP; credentials removed)"},
           "download_limit": {"type": "integer"},
           "upload_limit": {"type": "integer"},

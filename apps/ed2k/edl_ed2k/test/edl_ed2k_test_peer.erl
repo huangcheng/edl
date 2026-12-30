@@ -183,9 +183,26 @@ send(Sock, Msg) ->
     _ = try gen_tcp:send(Sock, edl_ed2k_wire:encode(Msg)) catch _:_ -> ok end,
     ok.
 
+respond(Sock, {hello, Hash, Id, Port, Tags, {_,_}}, S) ->
+    respond(Sock,{hello,Hash,Id,Port,Tags},S);
 respond(Sock, {hello, _Hash, _Id, _Port, _Tags}, S) ->
-    Tags = [{?CT_NAME, {str, <<"testpeer">>}}],
+    Tags = [{?CT_NAME, {str, <<"testpeer">>}}] ++
+        [{?CT_EMULE_MISCOPTIONS1,{u32,3 bsl 12}} || maps:is_key(sx1,S#state.mode)] ++
+        [{?CT_EMULE_MISCOPTIONS1,{u32,2}} || maps:is_key(multi,S#state.mode)] ++
+        [{?CT_EMULE_MISCOPTIONS2, {u32, ?SUPPORTS_SX2}} ||
+            maps:is_key(sx, S#state.mode) orelse maps:is_key(multi,S#state.mode)],
     send(Sock, {hello_answer, binary:copy(<<16#22>>, 16), 16#04030201, 4662, Tags}),
+    S;
+respond(Sock,{request_sources,Hash},S) ->
+    send(Sock,{answer_sources,3,Hash,maps:get(sx1,S#state.mode)}),
+    S;
+respond(Sock, {multi_sources2,4,0,Hash},S) ->
+    send(Sock,{answer_sources2,4,Hash,maps:get(multi,S#state.mode)}),
+    S;
+respond(Sock, {request_sources2, 4, 0, Hash}, S) ->
+    Message = {answer_sources2, 4, Hash, maps:get(sx, S#state.mode)},
+    send(Sock, Message),
+    send(Sock, Message),
     S;
 respond(Sock, {request_filename, Hash}, S) ->
     case no_file(S) orelse Hash =/= S#state.hash of
@@ -200,7 +217,7 @@ respond(Sock, {set_req_file_id, Hash}, S) ->
         false ->
             %% 0 is aMule's OP_FILESTATUS count for a complete shared file
             Count = maps:get(status_count, S#state.mode, 0),
-            send(Sock, {file_status, Hash, Count, <<>>})
+            send(Sock, {file_status, Hash, Count, maps:get(status_bits,S#state.mode,<<>>)})
     end,
     S;
 respond(Sock, {hashset_request, Hash}, S) ->
@@ -232,7 +249,7 @@ respond(Sock, {request_parts, Hash, Ranges}, S) ->
     case upload_accepted(Sock, S) of
         true ->
             serve_blocks(S, Hash, Ranges,
-                         fun({Start, _End}, Data) -> send(Sock, {sending_part, Hash, Start, Data}) end);
+                         fun({Start, _End}, Data) -> fragments(Sock,Hash,Start,Data,S#state.mode) end);
         false ->
             S
     end;
@@ -292,3 +309,13 @@ corrupt(Data) ->
 
 no_file(S) ->
     maps:get(no_file, S#state.mode, false).
+
+fragments(Sock,Hash,Start,Data,#{fragment := packed}) ->
+    Z = zlib:compress(Data),
+    <<A:3/binary,B/binary>> = Z,
+    send(Sock,{compressed_part,Hash,Start,byte_size(Z),A}),
+    send(Sock,{compressed_part,Hash,Start,byte_size(Z),B});
+fragments(Sock,Hash,Start,<<A:100/binary,B/binary>>,#{fragment := plain}) ->
+    send(Sock,{sending_part,Hash,Start,A}),
+    send(Sock,{sending_part,Hash,Start+100,B});
+fragments(Sock,Hash,Start,Data,_) -> send(Sock,{sending_part,Hash,Start,Data}).

@@ -29,6 +29,9 @@
     size = 0 :: non_neg_integer(),
     error = undefined :: term(),
     worker :: pid() | undefined,
+    offer = undefined,
+    checksum = undefined,
+    seed = true,
     limits = #{down => 0} :: #{down => non_neg_integer()},
     down_limiter = unlimited :: term(),
     last_status = undefined :: atom() | undefined
@@ -38,11 +41,15 @@ start_link(#{id := _Id, url := _Url, dir := _Dir, config := _Config, opts := _Op
     gen_server:start_link(?MODULE, [Spec], []).
 
 init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
+    process_flag(trap_exit, true),
     case download_name(Url, Opts) of
         {ok, Name} ->
             File = filename:join(Dir, Name),
             Down = maps:get(max_download_rate, Config, 0),
             S = #state{id = Id, url = Url, dir = Dir, file = File,
+                       checksum = maps:get(checksum,Opts,undefined),
+                       seed = maps:get(seed_to_fleet,Opts,true),
+                       offer = maps:get(offer,Opts,undefined),
                        limits = #{down => Down},
                        down_limiter = edl_rate_limit:new(Down * 1024)},
             self() ! start,
@@ -110,21 +117,30 @@ handle_info(start, #state{status = downloading} = S) ->
     {noreply, start_worker(S)};
 handle_info(start, S) ->
     {noreply, S};
-handle_info({ftp_size, Size}, #state{status = downloading} = S) ->
+handle_info({ftp_size, Pid, Size}, #state{worker = Pid,status = downloading} = S) ->
     %% announced before the first byte so total_size/progress are right
     %% from the start; a new worker's SIZE wins (the file may have changed)
     {noreply, publish(S#state{size = Size})};
-handle_info({ftp_size, _Size}, S) ->
-    {noreply, S};
-handle_info({ftp_progress, Bytes}, S) ->
+handle_info({ftp_progress, Pid, Bytes}, #state{worker = Pid} = S) ->
     {noreply, publish(S#state{downloaded = Bytes})};
-handle_info({ftp_done, Bytes}, #state{size = Size} = S) ->
+handle_info({ftp_done, Pid, Bytes}, #state{worker = Pid,size = Size} = S) ->
     %% a transfer shorter than the announced SIZE is not a completion: the
     %% server may have closed the data connection early and still said 226
     case Size =< 0 orelse Bytes >= Size of
         true ->
             S1 = S#state{downloaded = Bytes, size = case Size of N when N =< 0 -> Bytes; _ -> Size end},
-            {noreply, publish(S1#state{status = completed, worker = undefined})};
+            case S#state.offer of
+                undefined -> {noreply,publish(S1#state{status = completed,worker = undefined})};
+                {Provider,Owner} ->
+                    Id = S#state.id,
+                    File = S#state.file,
+                    Parent = self(),
+                    {Worker,_} = spawn_opt(fun() ->
+                        ok = Provider:offer(Id,File,Owner,read_file),
+                        Parent ! {offered,self()}
+                    end,[link,monitor]),
+                    {noreply,publish(S1#state{worker = Worker})}
+            end;
         false ->
             Reason = {short_transfer, {Bytes, Size}},
             logger:warning("edl[~s] FTP transfer ended early: ~0p", [S#state.id, Reason]),
@@ -133,7 +149,9 @@ handle_info({ftp_done, Bytes}, #state{size = Size} = S) ->
             {noreply, publish(S#state{downloaded = Bytes, status = error, error = Reason,
                                       worker = undefined})}
     end;
-handle_info({ftp_error, Reason}, #state{id = Id} = S) ->
+handle_info({offered,Worker},#state{worker = Worker,status = downloading} = S) ->
+    {noreply,publish(S#state{status = completed,worker = undefined})};
+handle_info({ftp_error, Pid, Reason}, #state{worker = Pid,id = Id} = S) ->
     logger:warning("edl[~s] FTP error: ~0p", [Id, Reason]),
     {noreply, publish(S#state{status = error, error = Reason, worker = undefined})};
 handle_info({'DOWN', _Ref, process, Pid, Reason}, #state{worker = Pid, status = Status} = S) ->
@@ -150,9 +168,9 @@ handle_info({'DOWN', _Ref, process, Pid, Reason}, #state{worker = Pid, status = 
 handle_info(_Other, S) ->
     {noreply, S}.
 
-start_worker(#state{url = Url, file = File, worker = undefined} = S) ->
+start_worker(#state{worker = undefined} = S) ->
     Parent = self(),
-    {Worker, _Ref} = erlang:spawn_monitor(fun() -> ftp_transfer(Url, File, Parent) end),
+    {Worker, _Ref} = spawn_opt(fun() -> ftp_transfer(S, Parent) end, [link, monitor]),
     S#state{worker = Worker, status = downloading}.
 
 stop_worker(#state{worker = undefined} = S) ->
@@ -165,28 +183,36 @@ stop_worker(#state{worker = Pid} = S) ->
 %% FTP client (worker side)
 %%-----------------------------------------------------------------------------
 
-ftp_transfer(Url, File, Parent) ->
+ftp_transfer(#state{url = Url} = State, Parent) ->
     case parse_url(Url) of
         {ok, Host, Port, User, Pass, Path} ->
             Result = try
-                ftp_download(Host, Port, User, Pass, Path, File, Parent)
+                ftp_download(Host, Port, User, Pass, Path, State, Parent, tls_mode(Url))
             catch
                 Class:Err -> {error, {ftp, Class, Err}}
             end,
             case Result of
-                {ok, Bytes} -> Parent ! {ftp_done, Bytes};
-                {error, Reason} -> Parent ! {ftp_error, Reason}
+                {ok, Bytes} -> Parent ! {ftp_done,self(),Bytes};
+                {error, Reason} -> Parent ! {ftp_error,self(),Reason}
             end;
         {error, Reason} ->
-            Parent ! {ftp_error, Reason}
+            Parent ! {ftp_error,self(),Reason}
     end.
 
-ftp_download(Host, Port, User, Pass, Path, File, Parent) ->
-    {ok, Control} = gen_tcp:connect(binary_to_list(Host), Port,
-                                    [binary, {packet, line}, {active, false}],
-                                    10000),
+tls_mode(Url) ->
+    case edl_url:scheme(Url) of
+        {ok, <<"ftps">>} -> required;
+        _ -> case application:get_env(edl_ftp, starttls, false) of
+                 true -> optional;
+                 _ -> plain
+             end
+    end.
+
+ftp_download(Host, Port, User, Pass, Path, #state{file = File} = State, Parent, Mode) ->
+    {ok, Tcp} = connect_control(binary_to_list(Host), Port),
+    ok = expect(Tcp, 220),
+    Control = protect_control(Tcp, Host, Mode),
     try
-        ok = expect(Control, 220),
         ok = cmd(Control, "USER " ++ binary_to_list(User)),
         ok = case read_reply(Control) of
             {ok, 331, _} -> ok = cmd(Control, "PASS " ++ binary_to_list(Pass)),
@@ -194,6 +220,7 @@ ftp_download(Host, Port, User, Pass, Path, File, Parent) ->
             {ok, 230, _} -> ok;
             {ok, Code, _} -> {error, {ftp_login, Code}}
         end,
+        ok = protect_transfer(Control),
         ok = cmd(Control, "TYPE I"),
         ok = expect(Control, 200),
         Dirs = filename:split(filename:dirname(Path)),
@@ -203,36 +230,176 @@ ftp_download(Host, Port, User, Pass, Path, File, Parent) ->
                       end, Dirs),
         Remote = filename:basename(Path),
         Size = case cmd_size(Control, Remote) of
-            {ok, S} -> Parent ! {ftp_size, S}, S;
+            {ok, S} -> Parent ! {ftp_size,self(),S}, S;
             error -> 0
         end,
         Offset = case file:read_file_info(File) of
             {ok, #file_info{size = Off}} when Off > 0, Size =:= 0 orelse Off < Size -> Off;
             _ -> 0
         end,
-        case Offset > 0 of
-            true ->
-                ok = cmd(Control, "REST " ++ integer_to_list(Offset)),
-                ok = expect(Control, 350);
-            false ->
-                ok
+        {Provider,Sources,Share} = fleet_sources(State,Size),
+        Next = peer_prefix(Provider,Sources,File,Offset,Size,Parent),
+        Bytes = case Next=:=Size andalso Size>0 of
+            true -> Size;
+            false -> retrieve(Control,Remote,Host,File,Next,Parent)
         end,
-        DataPort = passive(Control),
-        ok = cmd(Control, "RETR " ++ binary_to_list(Remote)),
-        ok = expect(Control, 150),
-        {ok, {PeerAddr, _}} = inet:peername(Control),
-        {ok, Data} = gen_tcp:connect(PeerAddr, DataPort,
-                                     [binary, {packet, raw}, {active, false}], 10000),
-        Bytes = stream_data(Data, File, Offset, Parent),
-        gen_tcp:close(Data),
-        ok = expect(Control, 226),
-        {ok, Offset + Bytes}
+        case Size>0 andalso Bytes<Size of
+            true -> {ok,Bytes};
+            false -> verify(State,Provider,Share,Bytes)
+        end
     after
-        gen_tcp:close(Control)
+        close(Control)
     end.
 
-cmd(Sock, Line) ->
-    gen_tcp:send(Sock, [Line, "\r\n"]).
+retrieve(Control,Remote,Host,File,Offset,Parent) ->
+    case Offset > 0 of
+        true ->
+            ok = cmd(Control, "REST " ++ integer_to_list(Offset)),
+            ok = expect(Control, 350);
+        false ->
+            ok
+    end,
+    DataPort = passive(Control),
+    {ok, {PeerAddr, _}} = peername(Control),
+    {ok, Raw} = gen_tcp:connect(PeerAddr, DataPort,
+                                 [family(PeerAddr), binary, {packet, raw}, {active, false}], 10000),
+    ok = cmd(Control, "RETR " ++ binary_to_list(Remote)),
+    ok = expect(Control, 150),
+    Data = protect_data(Control, Raw, Host),
+    Bytes = try stream_data(Data, File, Offset, Parent)
+            after close(Data) end,
+    ok = expect(Control, 226),
+    Offset + Bytes.
+
+%% SIZE alone cannot establish identity. A caller-supplied checksum
+%% supplies the validator for both static and managed fleet requests.
+fleet_sources(#state{id = Id,checksum = <<_:256>> = Check,url = Url,
+                     offer = undefined,seed = Seed},Size) when Size>0,Size=<2199023255552 ->
+    try
+        Provider = ets:lookup_element(edl_fleet_share,provider,2),
+        {ok,Canonical} = edl_url:canonical(Url),
+        Tag = <<34,"sha256:",(edl_hex:encode(Check))/binary,34>>,
+        {_,Peers,Share} = Provider:prepare(Id,Canonical,Size,Tag,Seed),
+        {Provider,Peers,Share}
+    catch _:_ -> {undefined,[],undefined} end;
+fleet_sources(_,_) -> {undefined,[],undefined}.
+
+%% FTP REST can continue a contiguous prefix. Never leave sparse holes
+%% that a later resume could mistake for received data.
+peer_prefix(_,[],_,Offset,_,_) -> Offset;
+peer_prefix(Provider,Peers,File,Offset,Size,Parent) ->
+    ok = filelib:ensure_dir(File),
+    Mode = case Offset of 0 -> write; _ -> append end,
+    {ok,Fd} = file:open(File,[Mode,binary,raw]),
+    try peer_chunks(Provider,Peers,Fd,Offset,Size,Parent)
+    after file:close(Fd) end.
+
+peer_chunks(_,_,_,Size,Size,_) -> Size;
+peer_chunks(_,[],_,Offset,_,_) -> Offset;
+peer_chunks(P,[Peer|Rest]=Peers,Fd,Offset,Size,Parent) ->
+    I = Offset div 1048576,
+    Skip = Offset rem 1048576,
+    Len = min(1048576-Skip,Size-Offset),
+    case catch (P:available(Peer,I) andalso P:fetch(active,Peer,I)) of
+        {ok,<<_:Skip/binary,Chunk:Len/binary>>} ->
+            await_grant(Parent,Len),
+            ok = file:write(Fd,Chunk),
+            Parent ! {ftp_progress,self(),Offset+Len},
+            peer_chunks(P,Peers,Fd,Offset+Len,Size,Parent);
+        _ -> peer_chunks(P,Rest,Fd,Offset,Size,Parent)
+    end.
+
+verify(#state{checksum = undefined},_,_,Bytes) -> {ok,Bytes};
+verify(#state{file = File,checksum = Expected,id = Id},Provider,Share,Bytes) ->
+    {ok,Fd} = file:open(File,[read,raw,binary]),
+    {Digest,Hashes} = try edl_digest:sha256(Fd,Share=/=undefined)
+                      after file:close(Fd) end,
+    case Digest of
+        Expected ->
+            case Share of
+                undefined -> ok;
+                _ -> ok = Provider:verify(Id,File,Share,undefined,Hashes)
+            end,
+            {ok,Bytes};
+        _ -> {error,checksum_mismatch}
+    end.
+
+%% RFC 4217 sections 4 and 9. An explicit negative reply may leave an
+%% opportunistic FTP session in cleartext. After a 234 the TCP stream
+%% belongs to TLS and a failed handshake always ends the transfer.
+protect_control(Sock, _, plain) -> Sock;
+protect_control(Sock, Host, Mode) ->
+    ok = cmd(Sock, "AUTH TLS"),
+    case read_reply(Sock) of
+        {ok,234,_} ->
+            secure(Sock, Host, line, [{session_tickets,manual}]);
+        {ok,Code,_} when Mode =:= optional, Code >= 500, Code < 600 -> Sock;
+        {ok,Code,_} -> error({auth_tls_refused,Code});
+        {error,Reason} -> error({auth_tls,Reason})
+    end.
+
+protect_transfer({tls,_} = Control) ->
+    ok = cmd(Control, "PBSZ 0"),
+    ok = expect(Control, 200),
+    ok = cmd(Control, "PROT P"),
+    expect(Control, 200);
+protect_transfer(_) -> ok.
+
+protect_data({tls,Control}, Data, Host) ->
+    %% OTP exposes TLS 1.2 session material for explicit resumption
+    %% across different ports. TLS 1.3 handles tickets separately.
+    Options = case ssl:connection_information(Control,[protocol,session_id,session_data]) of
+        {ok,Info} ->
+            case maps:from_list(Info) of
+                #{protocol := 'tlsv1.3'} ->
+                    %% OTP delivers tickets to the controlling process.
+                    %% Each FTP worker owns exactly one control socket.
+                    %% Never share tickets across downloads or origins.
+                    SNI = binary_to_list(Host),
+                    receive
+                        {ssl,session_ticket,#{sni := SNI}=Ticket} ->
+                            [{session_tickets,manual},{use_ticket,[Ticket]}];
+                        {ssl,session_ticket,{SNI,Ticket}} ->
+                            [{session_tickets,manual},{use_ticket,[Ticket]}]
+                    after 0 -> []
+                    end;
+                #{protocol := 'tlsv1.2', session_id := Id, session_data := Session}
+                  when byte_size(Id) > 0, is_binary(Session) ->
+                    [{reuse_session,{Id,Session}}];
+                _ -> []
+            end;
+        _ -> []
+    end,
+    secure(Data, Host, raw, Options);
+protect_data(_, Data, _) -> Data.
+
+secure(Sock, Host, Packet, Extra) ->
+    {ok,_} = application:ensure_all_started(ssl),
+    {ok,Trust} = edl_tls:opts(),
+    ok = inet:setopts(Sock,[{packet,raw}]),
+    Opts = [binary,{active,false},{packet,Packet},{server_name_indication,binary_to_list(Host)}
+            | Extra ++ Trust],
+    %% TLS option errors can include certificate material. Keep details
+    %% local to the TLS implementation and report only the failure class.
+    Result = try ssl:connect(Sock, Opts, 15000)
+             catch _:_ -> {error,invalid_tls_options} end,
+    case Result of
+        {ok,Tls} -> {tls,Tls};
+        {error,{tls_alert,{Alert,_}}} -> error({ftp_tls,Packet,Alert});
+        {error,_} -> error({ftp_tls,Packet,handshake_failed})
+    end.
+
+cmd({tls,Sock}, Line) -> ssl:send(Sock, [Line,"\r\n"]);
+cmd(Sock, Line) -> gen_tcp:send(Sock, [Line,"\r\n"]).
+
+recv({tls,Sock}, Timeout) -> ssl:recv(Sock,0,Timeout);
+recv(Sock, Timeout) -> gen_tcp:recv(Sock,0,Timeout).
+
+peername({tls,Sock}) -> ssl:peername(Sock);
+peername(Sock) -> inet:peername(Sock).
+
+close({tls,Sock}) -> ssl:close(Sock);
+close(Sock) -> gen_tcp:close(Sock).
 
 expect(Sock, Code) ->
     case read_reply(Sock) of
@@ -242,7 +409,7 @@ expect(Sock, Code) ->
     end.
 
 read_reply(Sock) ->
-    case gen_tcp:recv(Sock, 0, 30000) of
+    case recv(Sock, 30000) of
         {ok, Line} ->
             Code = reply_code(Line),
             case is_multiline(Line, Code) of
@@ -254,7 +421,7 @@ read_reply(Sock) ->
     end.
 
 read_multiline(Sock, Code) ->
-    case gen_tcp:recv(Sock, 0, 30000) of
+    case recv(Sock, 30000) of
         {ok, Line} ->
             case reply_code(Line) =:= Code andalso not is_multiline(Line, Code) of
                 true -> {ok, Code, Line};
@@ -295,6 +462,20 @@ cmd_size(Sock, Remote) ->
             error
     end.
 
+connect_control(Host, Port) ->
+    Opts = [binary, {packet, line}, {active, false}],
+    case inet:parse_address(Host) of
+        {ok, Ip} -> gen_tcp:connect(Ip, Port, [family(Ip) | Opts], 10000);
+        _ ->
+            case gen_tcp:connect(Host, Port, [inet | Opts], 10000) of
+                {error, nxdomain} -> gen_tcp:connect(Host, Port, [inet6 | Opts], 10000);
+                Result -> Result
+            end
+    end.
+
+family(Ip) when tuple_size(Ip) =:= 8 -> inet6;
+family(_) -> inet.
+
 %% Extended passive mode first (works on IPv6), PASV as the fallback. The
 %% data port is only ever opened on the control peer's address: a PASV
 %% reply naming another host is refused instead of followed (FTP bounce).
@@ -307,14 +488,19 @@ passive(Sock) ->
                 error -> erlang:error(bad_epsv_reply)
             end;
         _ ->
-            passive_pasv(Sock)
+            %% RFC 2428 section 3. PASV only encodes an IPv4 address.
+            {ok, {Addr, _}} = peername(Sock),
+            case family(Addr) of
+                inet -> passive_pasv(Sock);
+                inet6 -> erlang:error(epsv_required)
+            end
     end.
 
 passive_pasv(Sock) ->
     ok = cmd(Sock, "PASV"),
     case read_reply(Sock) of
         {ok, 227, Line} ->
-            {ok, {PeerAddr, _}} = inet:peername(Sock),
+            {ok, {PeerAddr, _}} = peername(Sock),
             case parse_pasv(Line) of
                 {ok, PeerAddr, Port} -> Port;
                 {ok, Other, _} ->
@@ -383,7 +569,7 @@ stream_data(Sock, File, Offset, Parent) ->
     end.
 
 stream_loop(Sock, Fd, Bytes, Offset, Parent) ->
-    case gen_tcp:recv(Sock, 0, 60000) of
+    case recv(Sock, 60000) of
         {ok, Data} ->
             %% the coordinator's bucket decides when this chunk may be written
             await_grant(Parent, byte_size(Data)),
@@ -392,7 +578,7 @@ stream_loop(Sock, Fd, Bytes, Offset, Parent) ->
             %% report on every progress boundary crossed (TCP reads have
             %% arbitrary sizes, so an exact-multiple test would never fire)
             case (Bytes div ?PROGRESS_BYTES) =/= (Bytes2 div ?PROGRESS_BYTES) of
-                true -> Parent ! {ftp_progress, Offset + Bytes2};
+                true -> Parent ! {ftp_progress, self(), Offset + Bytes2};
                 false -> ok
             end,
             stream_loop(Sock, Fd, Bytes2, Offset, Parent);

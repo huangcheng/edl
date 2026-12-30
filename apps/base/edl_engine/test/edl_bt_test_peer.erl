@@ -13,11 +13,13 @@ start(InfoHash, Data, PieceLength) ->
     start(InfoHash, Data, PieceLength, #{}).
 
 start(InfoHash, Data, PieceLength, Opts) ->
-    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false},
-                                     {ip, {127, 0, 0, 1}}, {reuseaddr, true}]),
+    Family = maps:get(family,Opts,inet),
+    Ip = case Family of inet6 -> {0,0,0,0,0,0,0,1}; inet -> {127,0,0,1} end,
+    {ok, LSock} = gen_tcp:listen(0, [Family,binary, {packet, raw}, {active, false},
+                                     {ip, Ip}, {reuseaddr, true}]),
     {ok, Port} = inet:port(LSock),
     Pid = spawn(fun() -> accept_loop(LSock, InfoHash, Data, PieceLength, Opts) end),
-    {ok, #{sock => LSock, pid => Pid, addr => {{127, 0, 0, 1}, Port}}}.
+    {ok, #{sock => LSock, pid => Pid, addr => {Ip, Port}}}.
 
 addr(#{addr := A}) -> A.
 
@@ -83,6 +85,12 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
                             ok = gen_tcp:send(Sock,
                                 edl_bt_wire:encode({bitfield, edl_bt_piece:bitfield(all_on(Count), Count)}))
                     end,
+                    case maps:get(gate,Opts,undefined) of
+                        undefined -> ok;
+                        Owner ->
+                            Owner ! {peer_waiting,self()},
+                            receive serve -> ok after 5000 -> exit(gate_timeout) end
+                    end,
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(unchoke)),
                     ok = gen_tcp:send(Sock, edl_bt_wire:encode(interested)),
                     %% the request loop serves what the handshake described
@@ -97,7 +105,7 @@ serve(Sock, InfoHash, Data, PieceLength, Opts) ->
                             %% BEP-11: name peers for edl at the id it advertised (2)
                             Added = << <<A:8, B:8, C:8, D:8, Port:16>> || {{A, B, C, D}, Port} <- Peers >>,
                             ok = gen_tcp:send(Sock, edl_bt_wire:encode(
-                                                     {extended, 2, edl_bt_ext:encode_pex(#{added => Added})})),
+                                                     {extended, 2, edl_bt_ext:encode_pex(#{added => Added, flags => binary:copy(<<(maps:get(pex_flags,Opts,0))>>,length(Peers))})})),
                             %% an idle namer reads nothing unless a test
                             %% wants to see what edl sends it
                             case maps:get(pex_idle, Opts, false) andalso not is_map_key(capture, Opts) of
@@ -170,7 +178,14 @@ serve_loop(Sock, Data, PieceLength, Opts) ->
     case gen_tcp:recv(Sock, 4, 60000) of
         {ok, <<Len:32>>} when Len >= 1 ->
             case gen_tcp:recv(Sock, Len, 60000) of
+                {ok, <<21, Root:32/binary, 0:32, 0:32, 2:32, 0:32>>} ->
+                    capture(Opts, {asked_for_layer, Root}),
+                    [A,B] = edl_bt_v2_hash:leaves(Data),
+                    Reply = <<113:32, 22, Root/binary, 0:32, 0:32, 2:32, 0:32, A/binary, B/binary>>,
+                    ok = gen_tcp:send(Sock, Reply),
+                    serve_loop(Sock, Data, PieceLength, Opts);
                 {ok, <<6:8, Index:32, Begin:32, BlockLen:32>>} ->
+                    capture(Opts,{requested_block,Index,Begin}),
                     PieceSize = edl_bt_piece:size_at(PieceLength, byte_size(Data), Index),
                     Piece = binary:part(Data, Index * PieceLength, PieceSize),
                     Block = binary:part(Piece, Begin, BlockLen),
