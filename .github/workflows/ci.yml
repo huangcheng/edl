@@ -94,20 +94,11 @@ jobs:
           otp-version: "27"
           rebar3-version: "3.24"
 
-      - name: Build and verify the Windows service
+      - name: Build the Windows release
         shell: pwsh
         run: |
           rebar3 release
           if ($LASTEXITCODE -ne 0) { throw "Release failed." }
-          # Keep the disposable service off the public DHT and peer network.
-          $Root = "_build/default/rel/edl/releases"
-          $Version = ((Get-Content "$Root/start_erl.data" -Raw).Trim() -split '\s+')[1]
-          $Config = "$Root/$Version/sys.config"
-          $Settings = Get-Content $Config -Raw
-          $Settings = $Settings -replace '\{edl_engine,', '{edl_dht, [{enabled, false}]}, {edl_engine,'
-          $Settings = $Settings -replace '\{listen_port,\s*6881\}', '{listen_port, 0}'
-          Set-Content $Config $Settings -Encoding utf8NoBOM
-          ./packaging/windows/test-service.ps1
 
       - name: Verify portable Windows worker packaging and installer safeguards
         shell: pwsh
@@ -117,6 +108,19 @@ jobs:
           python packaging/windows/check-worker.py _build/windows-worker.zip
           if ($LASTEXITCODE -ne 0) { throw "Worker package scan failed." }
           python packaging/windows/test-native.py _build/windows-worker.zip
+
+      - name: Verify the Windows service
+        shell: pwsh
+        run: |
+          # Keep the disposable service off the public DHT and peer network.
+          $Root = "_build/default/rel/edl/releases"
+          $Version = ((Get-Content "$Root/start_erl.data" -Raw).Trim() -split '\s+')[1]
+          $Config = "$Root/$Version/sys.config"
+          $Settings = Get-Content $Config -Raw
+          $Settings = $Settings -replace '\{edl_engine,', '{edl_dht, [{enabled, false}]}, {edl_engine,'
+          $Settings = $Settings -replace '\{listen_port,\s*6881\}', '{listen_port, 0}'
+          Set-Content $Config $Settings -Encoding utf8NoBOM
+          ./packaging/windows/test-service.ps1
 
       - name: Verify Windows fleet enrollment and reconnect
         shell: pwsh

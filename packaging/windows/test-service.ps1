@@ -10,6 +10,10 @@ if (Get-Service -DisplayName $DisplayName -ErrorAction SilentlyContinue) {
 }
 try {
     & (Join-Path $PSScriptRoot "install-service.ps1")
+    $Launcher = Join-Path $Release "bin\edl.cmd"
+    if ([IO.File]::ReadAllText($Launcher) -match '(?<!\r)\n') {
+        throw "The service launcher still contains bare line feeds."
+    }
     $Healthy = $false
     for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {
         try {

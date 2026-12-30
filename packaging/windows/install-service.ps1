@@ -16,6 +16,15 @@ $DisplayName = "edl_$Version"
 if (Get-Service -DisplayName $DisplayName -ErrorAction SilentlyContinue) {
     throw "This release is already installed."
 }
+# relx can generate LF-only batch files. cmd.exe can skip a CALL
+# label at a read boundary, leaving the ERTS and service paths unset.
+# Map bytes one-to-one so conversion never adds a BOM or changes text.
+$Encoding = [Text.Encoding]::GetEncoding(28591)
+$Batch = $Encoding.GetString([IO.File]::ReadAllBytes($Command))
+if ($Batch -match '(?<!\r)\n') {
+    $Batch = $Batch -replace '(?<!\r)\n', "`r`n"
+    [IO.File]::WriteAllBytes($Command, $Encoding.GetBytes($Batch))
+}
 & $Command install
 if ($LASTEXITCODE -ne 0) { throw "Service registration failed." }
 $Service = Get-Service -DisplayName $DisplayName
