@@ -133,16 +133,55 @@ Environment variables override `sys.config` at startup.
 | `EDL_LOG_DIR` | log directory (default `./log`) |
 | `EDL_LOG_LEVEL` | log level (for example `info`, `debug`) |
 
+## Worker installation
+
+In **Fleet → Connect worker**, choose the operating system of the machine
+that stores the downloads. Choose **Native** or **Docker**. Approval
+always requires a code from the worker and a signed-in operator.
+
+| Worker | Native | Docker |
+|---|---|---|
+| Linux | Python 3.9+, curl, Erlang/OTP 27+ with escript, systemd user manager | Python 3.9+, curl and Docker |
+| macOS | Python 3.9+, curl, Erlang/OTP 27+ with escript, launchd | Python 3.9+, curl and Docker Desktop |
+| Windows x64 | PowerShell 5.1 or 7, portable Erlang included | PowerShell 5.1 or 7 and Docker Desktop with Linux containers |
+
+**Host downloads folder** is a path on the worker. Use a dedicated writable
+directory, separate from the application and its private state. This setting
+is used to construct the local command. It is not sent with the pairing
+request. Fleet lists only the configured root and its subdirectories.
+New native installations default to the worker's own downloads folder.
+Changing setup options does not move data from an existing worker.
+
+## Native Linux and macOS workers
+
+Run the command as the user who owns the downloads. The installer checks
+for a user service manager and creates the key locally. The dashboard
+returns a checksum-verified portable OTP package after approval. Linux
+uses the local share directory and macOS uses Application Support. Both
+store the application in an `edl-worker` subdirectory.
+
+Linux installs `edl-worker.service`. Use `systemctl --user status edl-worker`
+and `systemctl --user restart edl-worker`. The service starts when the user
+manager starts. Check the host's user lingering policy for headless use.
+macOS loads `org.edl.worker` as a LaunchAgent in the signed-in GUI session.
+Use `launchctl print "gui/$(id -u)/org.edl.worker"` to check it.
+
+For an external supervisor, add `--foreground` to the Python installer
+invocation. Use `--install-dir` to change the application folder and
+`--downloads` for a separate download root. Keep the original state and
+fleet directories when restarting. A configured external root must remain
+available. The worker fails startup if that root is missing.
+
 ## Native Windows worker
 
-Open **Fleet → Connect worker → Windows native** and run the copied
+Open **Fleet → Connect worker → Windows → Native** and run the copied
 command in Windows PowerShell 5.1 or PowerShell 7 on Windows x64. Use the
 account that should own the downloads. Keep the terminal open and enter
 its code and a new name in Fleet within five minutes. Once setup confirms
 that the worker is running in the background, close the terminal.
 
 **Already paired with a visible console?** Pause or finish active transfers,
-refresh Fleet and run the current **Windows native** command under the same
+refresh Fleet and run the current **Windows → Native** command under the same
 Windows account. Use the original `-InstallDir` and `-ErlPath` if customized.
 Setup replaces the matching task's direct console launch and restarts the
 worker once. It skips enrollment, preserves the existing identity and
@@ -186,7 +225,7 @@ To retire the worker, drain it, let active jobs finish, stop and unregister
 the task, and revoke the member in Fleet. Preserve any needed downloads.
 The [Windows service](#windows-service) is a separate deployment option.
 
-### Prepare the dashboard
+## Prepare the dashboard for native workers
 
 On an OTP 27 build host run the following from the daemon repository.
 
@@ -197,6 +236,7 @@ python3 packaging/windows/check-worker.py _build/windows-worker.zip
 python3 packaging/windows/test-native.py _build/windows-worker.zip
 ```
 
+The archive contains portable Erlang bytecode for all three platforms.
 Stage the verified zip as `native/worker.zip` and
 `packaging/windows/install-native.ps1` as `native/install-native.ps1`
 in the separate dashboard build context. Keep generated files out of Git.
@@ -221,19 +261,25 @@ when the CA must stay offline.
    `DASHBOARD_WORKER_NETWORK` can specify the shared network. A remote
    worker needs both HTTPS access to the dashboard and access to the
    fleet listener. No inbound worker port is required.
-3. Open **Connect worker** and select the worker's platform. Review the
+3. Open **Connect worker**, choose the platform and **Docker**. Review the
    installer and copy the command to the worker. If the configured image
    is available only as a local tag, first load the trusted archive with
    `docker load --input worker.tar` and check that its tag matches.
-   - **Windows Docker** uses Windows PowerShell 5.1 or PowerShell 7
+   - **Windows → Docker** uses Windows PowerShell 5.1 or PowerShell 7
      with Docker Desktop running Linux containers. The command verifies
      the script's SHA-256 digest before execution. It respects the local
      script execution policy. No Python or curl installation is needed.
-   - **Linux / macOS** uses Docker, Python 3 and curl.
-4. Enter the code displayed on the worker and a worker name in Fleet.
-   Approve within five minutes. The installer starts a Linux container
-   with automatic restart and a persistent volume. Downloads are confined
-   to its downloads directory.
+   - **Linux** and **macOS** use Docker, Python 3.9+ and curl.
+4. **Folder on the worker** defaults to the `edl` subfolder of the account's
+   Downloads folder. The installer tests write access before pairing and
+   mounts only this directory at `/downloads` in the running container.
+   The worker identity stays in a separate Docker volume. Docker Desktop
+   must allow access to the selected directory. Alternatively choose
+   **Docker volume** to store both identity and downloads in the volume.
+5. Enter the code displayed on the worker and a worker name in Fleet.
+   Approve within five minutes. Reuse the same container, state volume
+   and host mount to reconnect. Direct installer calls without
+   `--downloads` or `-Downloads` retain the volume-only behavior.
 
 The authenticated control API reports availability with `GET /api/fleet/pair`.
 The dashboard submits an approved name and a base64 PKCS#1 DER RSA-2048

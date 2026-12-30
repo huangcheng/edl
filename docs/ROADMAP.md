@@ -974,7 +974,12 @@ fleet path uses M8.
       with a locally generated worker key, dashboard approval, explicit
       online issuance and a certificate-bound grant. The dashboard supports
       Python and PowerShell installers for Linux containers. The Docker test
-      verifies worker identity across restart with either installer.
+      verifies worker identity, bind-mount writes and the folder browser
+      after restart with either installer.
+- [x] [Native Linux and macOS setup](operations.md#native-linux-and-macos-workers)
+      with a shared OTP package, a user service, and a configurable download
+      root. Foreground enrollment and restart passed on a portable OTP host.
+      Live user-service startup on each platform remains to be verified.
 - [x] Dedicated `control_only` role with worker-only placement, no transfer
       services or relay on the controller, and no local fallback when
       workers are unavailable. The combined `control` role remains available.

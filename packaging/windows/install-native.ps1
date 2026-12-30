@@ -13,6 +13,7 @@ param(
     [Parameter(Mandatory)][string] $Server,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}\z')][string] $WorkerHash,
     [string] $InstallDir,
+    [string] $Downloads,
     [string] $ErlPath,
     [switch] $Foreground
 )
@@ -153,6 +154,7 @@ if (-not $Foreground) {
             if (-not [IO.File]::Exists((Join-Path $root $path))) { throw 'Incomplete installation. No changes made.' }
         }
         if (-not [IO.File]::Exists($ErlPath)) { throw 'Worker runtime missing. No changes made.' }
+        if ($Downloads) { throw 'Folder selection is for new workers. Clear it to repair this installation.' }
         Set-EdlBackgroundTask $existing
         return
     }
@@ -162,6 +164,38 @@ if ($installed) { throw 'Install folder already exists. Resume the installed wor
 
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Set-EdlDownloadFolder {
+    if (-not $Downloads) { return }
+    if ([string]::IsNullOrWhiteSpace($Downloads) -or -not [IO.Path]::IsPathRooted($Downloads) -or
+        ($windowsHost -and $Downloads -notmatch '^[a-zA-Z]:[\\/]')) {
+        throw 'Choose an absolute downloads folder.'
+    }
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $folder = [IO.Path]::GetFullPath($Downloads).TrimEnd($sep)
+    $app = $root.TrimEnd($sep) + $sep
+    $data = $folder + $sep
+    if (-not $folder -or $folder -eq $HOME -or $data -eq [IO.Path]::GetPathRoot($data) -or
+        $data.StartsWith($app, [StringComparison]::OrdinalIgnoreCase) -or
+        $app.StartsWith($data, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Choose a dedicated downloads folder separate from the worker installation.'
+    }
+    $null = [IO.Directory]::CreateDirectory($folder)
+    if ($windowsHost) {
+        $dir = [IO.DirectoryInfo]::new($folder)
+        while ($dir) {
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Use a direct folder path without junctions or symbolic links.'
+            }
+            $dir = $dir.Parent
+        }
+    }
+    $probe = Join-Path $folder ('.edl-check-' + [guid]::NewGuid())
+    $handle = [IO.File]::Open($probe, 'CreateNew', 'Write', 'None')
+    $handle.Dispose()
+    [IO.File]::Delete($probe)
+    [IO.File]::WriteAllText((Join-Path $root 'state/download-root'), $folder)
+}
+
 function Install-EdlArchive([string] $Uri, [string] $Digest, [string] $Destination, [int] $Redirects) {
     $zip = Join-Path $root 'package.zip'
     # Keep only the published runtime in the cache. Failed enrollment
@@ -292,6 +326,7 @@ try {
     foreach ($dir in 'fleet','state','downloads','log') {
         $null = [IO.Directory]::CreateDirectory((Join-Path $root $dir))
     }
+    Set-EdlDownloadFolder
     # Only OTP is needed before approval. Keep the private key on this machine.
     $keyScript = @'
 #!/usr/bin/env escript

@@ -619,9 +619,9 @@ clients (e.g. transmission-daemon) are planned for CI.
 - **Bandwidth limits apply to new downloads** when changed globally; use the
   per-download endpoint for running ones. Upload limits apply to BitTorrent and ed2k.
 - **API without TLS**: terminate TLS at a reverse proxy for remote use.
-- **[Native Windows worker](docs/operations.md#native-windows-worker)** —
-  choose **Windows native** in Fleet for PowerShell setup, a portable
-  runtime and a per-user task that starts at sign-in.
+- **[Worker setup](docs/operations.md#worker-installation)** — Fleet supports
+  native and Docker workers on Linux, macOS and Windows. Choose a host
+  download directory or use Docker-managed storage.
 - **Windows service**: scripts are provided in `packaging/windows/`; verify
   on a real Windows host before deployment.
 

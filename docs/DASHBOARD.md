@@ -95,8 +95,8 @@ uv lockfile.
 | GET/PATCH | `/api/config` | global config |
 | GET | `/api/fleet/nodes` | nodes (fleet enabled only) |
 | GET/PATCH | `/api/fleet/nodes/{id}` | node detail, drain, labels |
-| GET/POST | `/api/fleet/pair` | inspect installer availability and digests (`powershell_sha256`, `native_sha256`, `worker_sha256`) or approve a pending worker code with an operator session |
-| GET | `/worker/install.py` | public Python installer for Docker workers on Linux and macOS |
+| GET/POST | `/api/fleet/pair` | inspect installer availability and digests (`python_sha256`, `powershell_sha256`, `native_sha256`, `worker_sha256`) or approve a pending worker code with an operator session |
+| GET | `/worker/install.py` | public Python installer for native and Docker workers on Linux and macOS |
 | GET | `/worker/install.ps1` | public PowerShell installer for Docker Desktop in Linux container mode |
 | GET | `/worker/install-native.ps1` | optional PowerShell installer for [native Windows workers](operations.md#native-windows-worker) |
 | POST | `/worker/pair` | worker polling with proof, public key and optional `native` flag, 1 KiB request limit. Only a successful native claim includes the application package |
@@ -188,7 +188,7 @@ family (deep-ink frame, cool-gray workspace, single accent).
 | `DASHBOARD_BIND` | `127.0.0.1:8080` | BFF bind |
 | `DASHBOARD_ALLOWED_ORIGINS` | same-origin | extra browser origins |
 | `DASHBOARD_SESSION_TTL` | `86400` | seconds |
-| `DASHBOARD_NATIVE_WORKER` | disabled | set to `1` for native-only pairing with a staged Windows worker package |
+| `DASHBOARD_NATIVE_WORKER` | disabled | set to `1` for native-only pairing with a staged portable worker package |
 | `DASHBOARD_WORKER_IMAGE` | disabled | trusted worker image available on the target Docker host |
 | `DASHBOARD_WORKER_NETWORK` | Docker default | optional shared network for local tests |
 | `DASHBOARD_TRUSTED_PROXY_AUTH` | `false` | accept reverse-proxy identity |

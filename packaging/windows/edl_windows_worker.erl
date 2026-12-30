@@ -1,4 +1,5 @@
-%% Portable entry point for a per-user worker. All actions run from the
+%% Portable entry point for all native workers. Retain the original module
+%% name because enrolled Windows tasks use it. All actions run from the
 %% installation directory. Never inherit a controller's role or credentials.
 -module(edl_windows_worker).
 -export([join/0, start/0]).
@@ -14,7 +15,7 @@ join() ->
 start() ->
     true = filelib:is_regular("fleet/member.json"),
     [os:unsetenv(K) || {K,_} <- os:env(), lists:prefix("EDL_",string:uppercase(K))],
-    Downloads = filename:absname(<<"downloads">>),
+    Downloads = download_root(),
     ok = application:set_env([
         {edl_engine,[{download_dir,Downloads},{allowed_dirs,[Downloads]},
                      {state_dir,<<"state">>},{listen_port,0}]},
@@ -26,3 +27,14 @@ start() ->
     {ok,_} = application:ensure_all_started(edl_daemon,permanent),
     node = edl_config:fleet_role(),
     ok.
+
+%% A missing external drive must not silently redirect jobs to another disk.
+download_root() ->
+    case file:read_file("state/download-root") of
+        {error,enoent} -> filename:absname(<<"downloads">>);
+        {ok,Path} when byte_size(Path) > 0, byte_size(Path) =< 4096 ->
+            absolute = filename:pathtype(Path),
+            Dir = filename:absname(Path),
+            true = filelib:is_dir(Dir),
+            Dir
+    end.
