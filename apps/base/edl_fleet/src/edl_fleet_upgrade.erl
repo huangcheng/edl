@@ -102,7 +102,14 @@ init(Dir) ->
     Next = filename:join(Root,"next"),
     Trial = filename:join(Root,"trial"),
     Active = filename:join(Root,"active"),
-    S = #{root => Root,phase => ready},
+    %% A local service migration creates the probe before starting the VM.
+    %% Ordinary workers never write diagnostic files on connection attempts.
+    Marker = filename:join(Root,"installing"),
+    Probe = filelib:is_regular(Marker),
+    Report = Probe andalso filelib:file_size(Marker) =:= 6 andalso
+             file:read_file(Marker) =:= {ok,<<"status">>},
+    S = #{root => Root,phase => ready,probe => Probe,report => Report},
+    progress_file(S,<<"booted">>),
     case file:rename(Next,Trial) of
         ok ->
             case load_slot(Root,Trial) of
@@ -144,12 +151,46 @@ format_status(Status) -> maps:without([state,message,log,reason],Status).
 handle_cast({admitted,Pid},#{phase := trial} = S) ->
     erlang:send_after(2000,self(),{confirm,Pid}),
     {noreply,S};
-handle_cast({admitted,_},#{phase := ready,root := Root} = S) ->
-    %% Only a one-time local migration creates this probe.
-    _ = file:rename(filename:join(Root,"installing"),filename:join(Root,"confirmed")),
+handle_cast({admitted,Pid},#{phase := ready,probe := true} = S) ->
+    %% A Windows scanner may hold the probe open. Never rely on a single
+    %% rename for the local service to learn about successful admission.
+    {noreply,acknowledge(Pid,20,S)};
+handle_cast({progress,Stage},#{probe := true} = S) ->
+    progress_file(S,Stage),
     {noreply,S};
 handle_cast(_,S) -> {noreply,S}.
 
+progress_file(#{probe := true,report := true,root := Root},Stage) ->
+    case lists:member(Stage,[<<"booted">>,<<"connecting">>,<<"unreachable">>,
+                             <<"tls_failed">>,<<"rejected">>,<<"handshake_failed">>]) of
+        true ->
+            _ = file:write_file(filename:join(Root,"connection"),Stage,[sync]),
+            ok;
+        false -> ok
+    end;
+progress_file(_,_) -> ok.
+
+acknowledge(Pid,Retries,#{root := Root} = S) ->
+    Probe = filename:join(Root,"installing"),
+    Ready = filename:join(Root,"confirmed"),
+    case file:rename(Probe,Ready) of
+        ok -> S#{probe := false};
+        _ ->
+            case filelib:is_regular(Probe) andalso file:write_file(Ready,<<>>,[exclusive,sync]) of
+                ok -> S#{probe := false};
+                false -> S#{probe := false};
+                _ when Retries > 0 ->
+                    erlang:send_after(500,self(),{retry_ack,Pid,Retries-1}),
+                    S;
+                _ -> S
+            end
+    end.
+
+handle_info({retry_ack,Pid,Retries},#{probe := true} = S) ->
+    case is_process_alive(Pid) of
+        true -> {noreply,acknowledge(Pid,Retries,S)};
+        false -> {noreply,S}
+    end;
 handle_info({confirm,Pid},#{phase := trial,root := Root,target := V} = S) ->
     case is_process_alive(Pid) andalso application:get_key(edl_fleet,vsn) =:= {ok,binary_to_list(V)} andalso
          file:rename(filename:join(Root,"trial"),filename:join(Root,"active")) of

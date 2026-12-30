@@ -333,3 +333,40 @@ worker_release_test() ->
     ?assertException(error,_,edl_fleet_upgrade:verify(<<B/binary,0>>,V,H)),
     ?assertEqual({error,invalid_request},edl_fleet_upgrade:push(<<"x">>,#{<<"version">> => V,<<"path">> => <<>>})),
     ?assertEqual({error,update_unavailable},edl_fleet_upgrade:part(#{})).
+
+migration_confirmation_test() ->
+    Dir = "worker-probe-" ++ integer_to_list(erlang:unique_integer([positive])),
+    Root = filename:join(Dir,"worker-updates"),
+    Marker = filename:join(Root,"installing"),
+    Ready = filename:join(Root,"confirmed"),
+    Progress = filename:join(Root,"connection"),
+    ok = file:make_dir(Dir),
+    try
+        ok = file:make_dir(Root),
+        ok = file:write_file(Marker,<<"status">>),
+        ready = edl_fleet_upgrade:boot(Dir),
+        try
+            ?assertEqual({ok,<<"booted">>},file:read_file(Progress)),
+            gen_server:cast(edl_fleet_upgrade,{progress,<<"rejected">>}),
+            gen_server:cast(edl_fleet_upgrade,{progress,<<"other">>}),
+            ready = gen_server:call(edl_fleet_upgrade,phase),
+            ?assertEqual({ok,<<"rejected">>},file:read_file(Progress)),
+            ?assertNot(filelib:is_regular(Ready)),
+            %% Block both acknowledgement methods until the first retry.
+            ok = file:make_dir(Ready),
+            edl_fleet_upgrade:admitted(),
+            ready = gen_server:call(edl_fleet_upgrade,phase),
+            ok = file:del_dir(Ready),
+            wait(fun() -> filelib:is_regular(Ready) end),
+            ?assertNot(filelib:is_regular(Marker))
+        after gen_server:stop(edl_fleet_upgrade) end,
+        ok = file:delete(Progress),
+        ok = file:delete(Ready),
+        ready = edl_fleet_upgrade:boot(Dir),
+        try
+            gen_server:cast(edl_fleet_upgrade,{progress,<<"connecting">>}),
+            edl_fleet_upgrade:admitted(),
+            ready = gen_server:call(edl_fleet_upgrade,phase),
+            ?assertEqual({ok,[]},file:list_dir(Root))
+        after gen_server:stop(edl_fleet_upgrade) end
+    after file:del_dir_r(Dir) end.

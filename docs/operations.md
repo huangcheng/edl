@@ -208,8 +208,18 @@ Limit the management API to authorized operators.
 Back up the existing configuration, identity and state. For a native user
 service, download the one-time updater from the worker notice and run it
 under the installing account. The updater checks the local worker identity,
-replaces the application files and checks for a Fleet reconnect. For a
-foreground installation, stop the worker, verify the archive and replace
+replaces the application files and checks for a Fleet reconnect.
+
+On Windows, pause transfers and seeding and close any foreground copy.
+Leave the scheduled task registered. Once the task stops, the updater also
+checks for a worker left running under the same account in the installation's
+private runtime. It waits for that process to exit and can stop it after
+verifying its identity. Shared runtimes require manual shutdown. The
+updater allows two minutes for authenticated admission. On timeout it
+reports the last connection stage and attempts to restore the old files.
+Download a fresh updater from Fleet before retrying.
+
+For a foreground installation, stop the worker, verify the archive and replace
 the `ebin` folder. For Docker, use the guide in Fleet to recreate the worker
 with the supplied launcher, original state volume, mounts and settings.
 Keep the existing enrollment.

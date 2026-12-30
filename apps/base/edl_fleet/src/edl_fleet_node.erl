@@ -28,17 +28,27 @@ identity(StateDir,Name) ->
     end.
 
 connect(#{address := {Host,Port},tls := Tls} = Opts,Id,Backoff) ->
+    progress(<<"connecting">>),
     Result = case ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer},
                                         {send_timeout,5000}|Tls],10000) of
         {ok,S} ->
             try handshake(S,Opts,Id)
-            catch _:_ -> failed
+            catch _:_ -> connection_failed(<<"handshake_failed">>)
             after ssl:close(S) end;
-        _ -> failed
+        {error,{tls_alert,_}} -> connection_failed(<<"tls_failed">>);
+        _ -> connection_failed(<<"unreachable">>)
     end,
     Next = case Result of connected -> 1; _ -> min(60,Backoff*2) end,
     timer:sleep(min(60000,Backoff*1000+rand:uniform(250))),
     connect(Opts,Id,Next).
+
+%% An in-place update retains the boot manager from the base release.
+%% Older managers ignore this optional message.
+progress(Stage) -> gen_server:cast(edl_fleet_upgrade,{progress,Stage}).
+
+connection_failed(Stage) ->
+    progress(Stage),
+    failed.
 
 join(#{address := {Host,Port},tls := TLS} = Opts,Id) ->
     {ok,S} = ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer}|TLS],10000),
@@ -98,7 +108,8 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
                 _ = edl_engine:unsubscribe(),
                 flush_session()
             end;
-        _ -> failed
+        {ok,rejected,_} -> connection_failed(<<"rejected">>);
+        _ -> connection_failed(<<"handshake_failed">>)
     end.
 
 now_ms() -> erlang:monotonic_time(millisecond).
