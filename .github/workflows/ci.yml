@@ -101,7 +101,12 @@ jobs:
           rebar3 release
           if ($LASTEXITCODE -ne 0) { throw "Release failed." }
 
+      - name: Verify background worker startup and migration
+        shell: pwsh
+        run: ./packaging/windows/test-background.ps1
+
       - name: Verify portable Windows worker packaging and installer safeguards
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
         shell: pwsh
         run: |
           escript packaging/windows/build-worker.escript

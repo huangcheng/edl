@@ -4,7 +4,8 @@
 Install a native edl worker for the current Windows user.
 .DESCRIPTION
 Use the command from Fleet. The default installation includes portable
-Erlang and starts at sign-in. Use -Foreground to skip task registration
+Erlang and starts in the background at sign-in. Rerun under the same
+account to upgrade a paired worker's sign-in task. Use -Foreground to skip task registration
 or -ErlPath to select an existing OTP 27 runtime.
 #>
 [CmdletBinding()]
@@ -30,19 +31,134 @@ if (-not $windowsHost -and (-not $Foreground -or -not $ErlPath)) {
 }
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA 'edl-worker' }
 $root = [IO.Path]::GetFullPath($InstallDir)
-if (Test-Path -LiteralPath $root) { throw 'Install folder already exists. Resume the installed worker or use a new folder.' }
 if ($ErlPath) {
     $ErlPath = (Get-Item -LiteralPath $ErlPath -ErrorAction Stop).FullName
 } elseif (-not [Environment]::Is64BitOperatingSystem) {
     throw 'The portable runtime requires 64-bit Windows.'
 }
 $task = 'edl-worker'
-if (-not $Foreground) {
-    if (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue) {
-        throw 'The edl-worker scheduled task is already installed.'
-    }
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$arguments = '-noshell -noinput -pa ebin -config worker -s edl_windows_worker start'
+
+function Get-EdlTask {
+    Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue
 }
+
+function Start-EdlTask {
+    Start-ScheduledTask -TaskPath '\' -TaskName $task
+    Start-Sleep -Seconds 5
+    if ((Get-EdlTask).State -ne 'Running') { throw 'Worker stopped.' }
+}
+
+function Stop-EdlTask {
+    Stop-ScheduledTask -TaskPath '\' -TaskName $task
+    for ($n = 0; $n -lt 40; $n++) {
+        if ((Get-EdlTask).State -eq 'Ready') { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'Wait for the previous worker to stop, then run setup again.'
+}
+
+function Set-EdlBackgroundTask($Existing) {
+    # The scheduler must track the lifetime and exit code of the worker.
+    # Launching erl.exe directly opens a console in an interactive session.
+    $launcher = @'
+param([Parameter(Mandatory)][string] $Runtime)
+$ErrorActionPreference = 'Stop'
+$start = New-Object Diagnostics.ProcessStartInfo
+$start.FileName = $Runtime
+$start.WorkingDirectory = $PSScriptRoot
+$start.Arguments = '-noshell -noinput -pa ebin -config worker -s edl_windows_worker start'
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$worker = [Diagnostics.Process]::Start($start)
+try {
+    $worker.WaitForExit()
+    $result = $worker.ExitCode
+} finally {
+    $worker.Dispose()
+}
+exit $result
+'@
+    $file = Join-Path $root 'edl-background.ps1'
+    $hostExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+    $shell = Join-Path $PSHOME $hostExe
+    $opts = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File ".\edl-background.ps1" -Runtime "' + $ErlPath + '"'
+    $action = New-ScheduledTaskAction -Execute $shell -Argument $opts -WorkingDirectory $root
+    $running = $false
+    $upgraded = $false
+    if ($Existing) {
+        $old = $Existing.Actions[0]
+        $owner = $Existing.Principal.UserId
+        if ($owner -ne $user.Value) {
+            $owner = [Security.Principal.NTAccount]::new($owner).Translate([Security.Principal.SecurityIdentifier]).Value
+        }
+        $direct = $old.Execute -eq $ErlPath -and $old.Arguments -ceq $arguments
+        $background = $old.Execute -eq $shell -and $old.Arguments -eq $opts
+        if ($owner -ne $user.Value -or $Existing.Principal.RunLevel -ne 'Limited' -or
+            $Existing.Actions.Count -ne 1 -or $old.WorkingDirectory -ne $root -or
+            (-not $direct -and -not $background) -or $Existing.State -notin 'Ready','Running') {
+            throw 'The existing task does not match this worker. No changes made.'
+        }
+        $running = $Existing.State -eq 'Running'
+    }
+
+    if ([IO.File]::Exists($file)) {
+        if ([IO.File]::ReadAllText($file) -cne $launcher) {
+            throw 'Unexpected background launcher. No changes made.'
+        }
+    } else {
+        $stream = [IO.File]::Open($file, 'CreateNew', 'Write', 'None')
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($launcher)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+    }
+
+    if ($Existing -and $background -and $running) {
+        Write-Output 'The worker is already running in the background.'
+        return
+    }
+    try {
+        if ($Existing) {
+            if ($direct) {
+                $null = Set-ScheduledTask -TaskPath '\' -TaskName $task -Action $action
+                $upgraded = $true
+                if ($running) { Stop-EdlTask }
+            }
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Value
+            $principal = New-ScheduledTaskPrincipal -UserId $user.Value -LogonType Interactive -RunLevel Limited
+            $options = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1))
+            $null = Register-ScheduledTask -TaskPath '\' -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $options
+        }
+        Start-EdlTask
+    } catch {
+        if ($upgraded) {
+            $null = Set-ScheduledTask -TaskPath '\' -TaskName $task -Action $old
+            if ($running -and (Get-EdlTask).State -eq 'Ready') { Start-EdlTask }
+        }
+        throw 'Enrollment saved. Check the edl-worker task in Task Scheduler and the worker logs.'
+    }
+    Write-Output 'Worker running in the background. You can close this terminal. It will start again at sign-in.'
+}
+
+$installed = Test-Path -LiteralPath $root
+if (-not $Foreground) {
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $existing = Get-EdlTask
+    if ($existing -and $installed) {
+        if (-not $ErlPath) { $ErlPath = Join-Path $root 'runtime\bin\erl.exe' }
+        foreach ($path in 'fleet/member.json','fleet/node-key.pem','fleet/ca.pem','fleet/node.pem',
+                          'state/fleet.json','ebin/edl_windows_worker.beam','worker.config') {
+            if (-not [IO.File]::Exists((Join-Path $root $path))) { throw 'Incomplete installation. No changes made.' }
+        }
+        if (-not [IO.File]::Exists($ErlPath)) { throw 'Worker runtime missing. No changes made.' }
+        Set-EdlBackgroundTask $existing
+        return
+    }
+    if ($existing) { throw 'The edl-worker scheduled task is already installed.' }
+}
+if ($installed) { throw 'Install folder already exists. Resume the installed worker or use a new folder.' }
 
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -234,7 +350,6 @@ main(_) ->
     if ($created -and -not $joined) { Remove-Item -LiteralPath $root -Force -Recurse }
 }
 
-$arguments = '-noshell -noinput -pa ebin -config worker -s edl_windows_worker start'
 if ($Foreground) {
     Push-Location -LiteralPath $root
     try {
@@ -243,17 +358,5 @@ if ($Foreground) {
         if ($LASTEXITCODE -ne 0) { throw 'Worker stopped unexpectedly.' }
     } finally { Pop-Location }
 } else {
-    try {
-        $action = New-ScheduledTaskAction -Execute $ErlPath -Argument $arguments -WorkingDirectory $root
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Value
-        $principal = New-ScheduledTaskPrincipal -UserId $user.Value -LogonType Interactive -RunLevel Limited
-        $options = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1))
-        $null = Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $options
-        Start-ScheduledTask -TaskName $task
-        Start-Sleep -Seconds 5
-        if ((Get-ScheduledTask -TaskName $task).State -ne 'Running') { throw 'Worker stopped.' }
-        Write-Output 'Native worker started. It will start at sign-in. Check Fleet for its connection status.'
-    } catch {
-        throw 'Enrollment saved. Check the edl-worker task in Task Scheduler or start the installed worker manually.'
-    }
+    Set-EdlBackgroundTask $null
 }

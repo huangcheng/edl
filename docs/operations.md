@@ -138,7 +138,16 @@ Environment variables override `sys.config` at startup.
 Open **Fleet → Connect worker → Windows native** and run the copied
 command in Windows PowerShell 5.1 or PowerShell 7 on Windows x64. Use the
 account that should own the downloads. Keep the terminal open and enter
-its code and a new name in Fleet within five minutes.
+its code and a new name in Fleet within five minutes. Once setup confirms
+that the worker is running in the background, close the terminal.
+
+**Already paired with a visible console?** Pause or finish active transfers,
+refresh Fleet and run the current **Windows native** command under the same
+Windows account. Use the original `-InstallDir` and `-ErlPath` if customized.
+Setup replaces the matching task's direct console launch and restarts the
+worker once. It skips enrollment, preserves the existing identity and
+downloads, and leaves unrelated tasks alone. Rerunning it starts a stopped
+background task and leaves a running one alone.
 
 The command checks the installer digest. The installer downloads the
 [portable Erlang runtime](https://github.com/erlang/otp/releases/tag/OTP-27.3.4.21)
@@ -157,13 +166,15 @@ the full path to its `erl.exe`. Keep the matching `escript.exe` beside it.
 
 The default install directory is the `edl-worker` folder under the current
 account's local application data. Add `-InstallDir` to the installer call
-to choose a new folder. Existing folders are refused. The worker stores
+to choose a new folder. Only a matching, paired installation can reuse one. The worker stores
 downloads in `downloads`, logs in `log` and identity in `state` and `fleet`.
 Keep the latter two private and together across restarts.
 
 The `edl-worker` scheduled task starts immediately, then at sign-in with
-limited privileges. It stops at sign-out. Use Task Scheduler to stop or
-start it. If task registration is unavailable, add `-Foreground` before
+limited privileges. Its background launcher runs Erlang without a console
+and returns the worker exit code to Task Scheduler for restart handling.
+The task stops at sign-out. Use Task Scheduler to stop or start it.
+If task registration is unavailable, add `-Foreground` before
 installing. If already enrolled, run the following from the installation
 directory to resume with the included runtime.
 
