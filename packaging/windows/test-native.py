@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -55,7 +56,20 @@ def check(shell, package):
                     hashlib.sha256(package.read_bytes()).hexdigest(),
                     "-ErlPath", erl, "-InstallDir", str(root), "-Foreground"]
             failed = subprocess.run(args, capture_output=True, timeout=75)
-            assert Fixture.served and failed.returncode and b"checksum mismatch" in failed.stderr
+            # Never publish raw PowerShell errors. They can contain user paths,
+            # the pairing code and other details of the test environment.
+            message = b" ".join(failed.stderr.lower().split())
+            if not Fixture.served or b"checksum mismatch" not in message:
+                line = re.search(rb"install-native\.ps1:(\d+)", message)
+                labels = (b"execution policy", b"running scripts", b"cannot run the native",
+                          b"could not pair", b"access is denied", b"parameter", b"invalid",
+                          b"cannot find", b"method invocation", b"not recognized", b"parsererror",
+                          b"checksum", b"not digitally signed", b"unauthorizedaccess")
+                reason = next((x.decode() for x in labels if x in message), "unknown")
+                location = int(line[1]) if line else 0
+                stage = "response" if Fixture.served else "poll" if Fixture.pending else "setup"
+                raise RuntimeError(f"Native test failed during {stage} at line {location} ({reason})")
+            assert failed.returncode != 0, "Corrupted package accepted"
             assert not root.exists()
             root.mkdir()
             (root / "keep").touch()

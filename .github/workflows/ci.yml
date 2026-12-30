@@ -95,6 +95,7 @@ jobs:
           rebar3-version: "3.24"
 
       - name: Build the Windows release
+        id: release
         shell: pwsh
         run: |
           rebar3 release
@@ -110,6 +111,8 @@ jobs:
           python packaging/windows/test-native.py _build/windows-worker.zip
 
       - name: Verify the Windows service
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        id: service
         shell: pwsh
         run: |
           # Keep the disposable service off the public DHT and peer network.
@@ -123,5 +126,6 @@ jobs:
           ./packaging/windows/test-service.ps1
 
       - name: Verify Windows fleet enrollment and reconnect
+        if: ${{ !cancelled() && steps.service.outcome == 'success' }}
         shell: pwsh
         run: python packaging/test-release.py --enrollment-only
