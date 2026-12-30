@@ -260,6 +260,7 @@ which handler owns it.
 | GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
 | POST | `/api/downloads` | add a download (JSON below, raw `.torrent` body, or a magnet link); 409 when it already exists |
 | GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` applies to BitTorrent and ed2k) |
+| POST | `/api/downloads/:id/remove_files` | Remove the task and files created by it on the owning worker. Supply `?node=` for a particular owner. Returns 409 for unsupported workers or unsafe deletion. |
 | DELETE | `/api/downloads/:id` | remove download (files are kept; URL resume state is dropped) |
 | GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
 | POST | `/api/downloads/:id/pause` | pause |
@@ -622,8 +623,8 @@ clients (e.g. transmission-daemon) are planned for CI.
 - **[Worker setup](docs/operations.md#worker-installation)** — Fleet supports
   native and Docker workers on Linux, macOS and Windows. Choose a host
   download directory or use Docker-managed storage. For a paired native
-  worker, use [Add location](docs/operations.md#additional-download-locations)
-  in the folder picker to share another directory. Fleet displays each
+  worker, use the [installer](docs/operations.md#additional-download-locations)
+  in Fleet to share another directory. Fleet displays each
   worker's version and [release notices](docs/operations.md#worker-updates).
 - **Windows service**: scripts are provided in `packaging/windows/`; verify
   on a real Windows host before deployment.

@@ -1,7 +1,7 @@
 %% Public engine API (thin facade over edl_engine_session).
 -module(edl_engine).
 
--export([add/2, add_magnet/2, add_url/2, list/0, status/1, pause/1, resume/1, remove/1,
+-export([add/2, add_magnet/2, add_url/2, list/0, status/1, pause/1, resume/1, remove/1, remove_files/1,
          get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1,
          subscribe/0, unsubscribe/0]).
 
@@ -44,6 +44,9 @@ resume(Id) ->
 -spec remove(binary()) -> ok | {error, term()}.
 remove(Id) ->
     call({remove, Id}).
+
+remove_files(Id) ->
+    call({remove_files,Id}).
 
 get_files(Id) ->
     call({get_files, Id}).

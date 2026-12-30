@@ -47,6 +47,8 @@ valid(rejected,#{<<"reason">> := Reason}) -> text(Reason,64);
 valid(error,#{<<"code">> := Code,<<"message">> := Msg}) -> text(Code,64) andalso text(Msg,256);
 valid(task_start,#{<<"ref">> := R, <<"args">> := M}) ->
     hex(R,32) andalso is_map(M);
+valid(op,#{<<"ref">> := R,<<"action">> := <<"remove_files">>,<<"args">> := #{<<"id">> := Id} = A}) ->
+    map_size(A) =:= 1 andalso hex(R,32) andalso task_id(Id);
 valid(op,#{<<"ref">> := R, <<"action">> := Action, <<"args">> := M}) ->
     hex(R,32) andalso is_map(M) andalso
     lists:member(Action,[<<"fs_list">>,<<"pause">>,<<"resume">>,<<"remove">>,
@@ -159,14 +161,15 @@ field(K,N) ->
 
 hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := Name,
         <<"labels">> := Labels,<<"protocols">> := Protocols,<<"capacity">> := Capacity,
-        <<"version">> := V}) ->
+        <<"version">> := V} = Hello) ->
     Known = [<<"bittorrent">>,<<"ed2k">>,<<"http">>,<<"https">>,<<"ftp">>],
     case hex(Id,32) andalso hex(Token,64) andalso text(Name,64) andalso labels(Labels)
         andalso is_integer(Capacity) andalso Capacity >= 1 andalso Capacity =< 64
         andalso text(V,32) andalso is_list(Protocols) andalso Protocols =/= []
         andalso length(Protocols) =< length(Known) andalso Protocols -- Known =:= [] of
         true -> {ok,#{id => Id,name => Name,labels => Labels,capacity => Capacity,
-                      version => V,protocols => Protocols}};
+                      version => V,protocols => Protocols,
+                      remove_files => maps:get(<<"remove_files">>,Hello,false) =:= true}};
         false -> {error,invalid_hello}
     end;
 hello(_) -> {error,invalid_hello}.

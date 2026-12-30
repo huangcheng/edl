@@ -51,11 +51,13 @@ init(Opts) ->
     ets:new(edl_fleet_nodes,[named_table,protected,{read_concurrency,true}]),
     File = filename:join(maps:get(state_dir,Opts),<<"fleet-nodes.json">>),
     case load(File) of
-        {ok,Nodes} when length(Nodes) =< map_get(max_nodes,Opts) ->
+        {ok,Nodes} when length(Nodes) =< map_get(max_nodes,Opts) + 512 ->
+            Active = maps:from_keys([I || #{id := I,revoked := false} <- Nodes],true),
+            true = map_size(Active) =< maps:get(max_nodes,Opts),
             Dir = maps:get(state_dir,Opts),
             {ok,Tasks} = edl_fleet_records:load(Dir,Nodes),
             ets:insert(edl_fleet_nodes,[{maps:get(id,N),N} || N <- Nodes]),
-            ets:insert(edl_fleet_tasks,Tasks),
+            ets:insert(edl_fleet_tasks,[T || {{I,_},_} = T <- Tasks,is_map_key(I,Active)]),
             edl_fleet_records:start(Dir,control,Control),
             {ok,Opts#{file => File,replay_key => ReplayKey,requests => #{},tokens => initial(Opts),pending => undefined}};
         _ -> {stop,invalid_registry}
@@ -96,6 +98,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
         [{_,#{connected := false}}] -> {reply,{error,node_unavailable},S};
+        [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
+                     map_get(remove_files,N) =/= true ->
+            {reply,{error,delete_failed},S};
         [{_,#{drained := true}}] when Type =:= task_start -> {reply,{error,node_drained},S};
         [{_,#{pid := Pid}}] ->
             Busy = [ok || {P,_,_,_} <- maps:values(Requests),P =:= Pid],
@@ -161,6 +166,7 @@ admit(#{id := Id} = N,Token,Cert,From,#{tokens := Tokens,max_nodes := Max} = S) 
     Control = local_id(),
     Existing = ets:lookup(edl_fleet_nodes,Id),
     All = ets:tab2list(edl_fleet_nodes),
+    Active = length([ok || {_,#{revoked := false}} <- All]),
     Used = lists:any(fun({_,E}) -> maps:get(cert,E) =:= Cert end,All),
     case Existing of
         _ when Id =:= Control -> {reply,{error,invalid_hello},S};
@@ -176,7 +182,7 @@ admit(#{id := Id} = N,Token,Cert,From,#{tokens := Tokens,max_nodes := Max} = S) 
                 #{expires_at := E} when E =< Now -> {reply,{error,expired_token},S};
                 #{binding := B} when B =/= unbound, B =/= {Cert,map_get(name,N)} ->
                     {reply,{error,invalid_token},S};
-                _ when length(All) >= Max -> {reply,{error,fleet_full},S};
+                _ when Active >= Max; length(All) >= Max + 512 -> {reply,{error,fleet_full},S};
                 _ ->
                     New = N#{cert => Cert,drained => false,revoked => false,tasks => 0,connected => false},
                     persist(New,{join,Key},From,S)
@@ -201,7 +207,9 @@ persist(#{id := Id} = New,Op,From,#{file := File} = S) ->
         Data = [maps:with([id,name,protocols,version,capacity,labels,cert,drained,revoked],N) || N <- Nodes],
         ok = filelib:ensure_dir(File),
         Tmp = <<File/binary,".tmp">>,
-        ok = file:write_file(Tmp,json:encode(Data),[sync]),
+        Bytes = json:encode(Data),
+        true = iolist_size(Bytes) =< 4194304,
+        ok = file:write_file(Tmp,Bytes,[sync]),
         ok = file:rename(Tmp,File)
     end),
     {noreply,S#{pending := {Ref,From,Op,New}}}.
@@ -270,6 +278,10 @@ commit(patch,#{id := Id} = N,From,S) ->
     store(Final),
     case Action of
         revoke ->
+            %% Keep the certificate denial across restarts, but release the
+            %% active slot and forget task listings without touching the host.
+            ets:match_delete(edl_fleet_tasks,{{Id,'_'},'_'}),
+            ets:match_delete(edl_fleet_meta,{{grant,'_'},Id,'_','_'}),
             executor_lost(Id),
             edl_fleet_directory:forget(Id),
             [Other ! {request,event,#{<<"type">> => <<"node_revoked">>,<<"node">> => Id}}
@@ -390,6 +402,7 @@ request(Id,Action,Args) ->
     {Type,Msg,Timeout} = case Action of
         task_start -> {task_start,Base,2000};
         delegated_start -> {task_start,Base#{delegated => true},2000};
+        remove_files -> {op,Base#{<<"action">> => <<"remove_files">>},30000};
         fs_list -> {op,Base#{<<"action">> => <<"fs_list">>},5000};
         _ -> {op,Base#{<<"action">> => atom_to_binary(Action)},2000}
     end,

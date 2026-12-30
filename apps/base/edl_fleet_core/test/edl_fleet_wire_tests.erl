@@ -30,6 +30,12 @@ rpc_test() ->
     Ref = binary:copy(<<"a">>,32),
     Request = #{<<"ref">> => Ref,<<"action">> => <<"fs_list">>,<<"args">> => #{}},
     {ok,<<8:16,0:16,N:32,Payload:N/binary>> = Frame} = edl_fleet_wire:encode(op,Request),
+    Delete = Request#{<<"action">> := <<"remove_files">>,<<"args">> := #{<<"id">> => Ref}},
+    {ok,<<8:16,0:16,L:32,Data:L/binary>> = Removal} = edl_fleet_wire:encode(op,Delete),
+    ?assertEqual(Delete,json:decode(Data)),
+    ?assertEqual({ok,op,Delete,<<>>},edl_fleet_wire:decode(Removal)),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,Delete#{<<"args">> :=
+                      #{<<"id">> => Ref,<<"path">> => <<"other">>}})),
     ?assertEqual(Request,json:decode(Payload)),
     ?assertEqual({ok,op,Request,<<>>},edl_fleet_wire:decode(Frame)),
     ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,Request#{<<"action">> := <<"invalid">>})),

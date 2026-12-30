@@ -57,6 +57,7 @@ api_test_() ->
            {timeout, 60, fun() -> review_followups(Port) end}},
           {"download folder choice and remembered default",
            {timeout, 30, fun() -> folder_behavior(Port) end}},
+          {"explicit file removal and protected existing files", {timeout,40,fun() -> delete_files(Port,Dir) end}},
           {"HTTP segmented download", {timeout, 60, fun() -> http_download(Port) end}},
           {"FTP download", {timeout, 60, fun() -> ftp_download(Port) end}}]
      end}.
@@ -181,6 +182,41 @@ ftp_loop(Sock, Data, DataListen, DataPort) ->
             ftp_loop(Sock, Data, DataListen, DataPort);
         {error, _} ->
             ok
+    end.
+
+delete_files(Port,Dir) ->
+    Data = crypto:strong_rand_bytes(16384),
+    {ServerPort,Listen,Server} = start_http_server(Data),
+    Folder = filename:join(Dir,<<"remove">>),
+    File = filename:join(Folder,<<"file.bin">>),
+    Other = filename:join(Folder,<<"keep.bin">>),
+    ok = filelib:ensure_dir(Other),
+    ok = file:write_file(Other,<<"keep">>),
+    try
+        Url = iolist_to_binary(["http://localhost:",integer_to_binary(ServerPort),"/file.bin"]),
+        Start = fun() ->
+            {201,#{<<"id">> := Id}} = post(Port,"/api/downloads","application/json",
+                                           json:encode(#{url => Url,dir => Folder}),[]),
+            ok = wait_http_complete(Port,Id,200),
+            {ok,Data} = file:read_file(File),
+            "/api/downloads/" ++ binary_to_list(Id)
+        end,
+        Path = Start(),
+        {200,_} = post(Port,Path ++ "/remove_files","application/json",<<"{}">>,[]),
+        ?assertNot(filelib:is_regular(File)),
+        {404,_} = get(Port,Path),
+        Path = Start(),
+        {204,_} = delete(Port,Path),
+        {ok,Data} = file:read_file(File),
+        Path = Start(),
+        {409,_} = post(Port,Path ++ "/remove_files","application/json",<<"{}">>,[]),
+        {ok,Data} = file:read_file(File),
+        {200,_} = get(Port,Path),
+        {204,_} = delete(Port,Path),
+        {ok,<<"keep">>} = file:read_file(Other)
+    after
+        gen_tcp:close(Listen),
+        exit(Server,kill)
     end.
 
 http_download(Port) ->

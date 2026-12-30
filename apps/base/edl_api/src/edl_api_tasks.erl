@@ -66,6 +66,12 @@ resolve_control(Id,Filter) ->
         _ -> {error,ambiguous_id}
     end.
 
+run({delegated,Owner,Exec},Id,remove_files) ->
+    %% Delete only the copy on the selected owner. The executor keeps its data.
+    case run(Owner,Id,remove_files) of
+        ok -> run(Exec,Id,remove), ok;
+        Error -> Error
+    end;
 run({delegated,Owner,Exec},Id,Action) when Action =:= remove; Action =:= pause; Action =:= resume ->
     case run(Exec,Id,Action) of
         ok -> run(Owner,Id,Action);
@@ -81,6 +87,7 @@ run(local,Id,Action) ->
         pause -> edl_engine:pause(Id);
         resume -> edl_engine:resume(Id);
         remove -> edl_engine:remove(Id);
+        remove_files -> edl_engine:remove_files(Id);
         files -> edl_engine:get_files(Id);
         {set_files,Changes} -> edl_engine:set_files(Id,Changes);
         {limits,Limits} ->

@@ -18,6 +18,7 @@
 
 -record(state, {
     fd = undefined :: file:io_device() | undefined,
+    output_owner,
     part_path :: binary(),
     final_path :: binary(),
     size :: non_neg_integer(),
@@ -29,7 +30,7 @@
 %% Opts: #{dir => binary(), name => binary(), size => non_neg_integer()}
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
 start_link(Opts) ->
-    gen_server:start_link(?MODULE, Opts, []).
+    gen_server:start_link(?MODULE, Opts#{output_owner => self()}, []).
 
 %% Upload peers read through the existing storage descriptor so that
 %% a rename or path replacement cannot redirect a partial upload.
@@ -92,7 +93,7 @@ init(Opts) ->
                 true ->
                     PartPath = filename:join(Dir, PartName),
                     FinalPath = filename:join(Dir, Name),
-                    {ok, #state{part_path = PartPath, final_path = FinalPath, size = Size,
+                    {ok, #state{output_owner = maps:get(output_owner,Opts),part_path = PartPath, final_path = FinalPath, size = Size,
                                 aich = maps:get(aich, Opts, undefined)}};
                 false ->
                     {stop, invalid_name}
@@ -188,7 +189,7 @@ ensure_open(#state{finalized = true}) ->
     {error, finalized};
 ensure_open(S = #state{fd = undefined}) ->
     _ = filelib:ensure_dir(S#state.part_path),
-    try file:open(S#state.part_path, [raw, binary, read, write]) of
+    try edl_output:open(S#state.output_owner,S#state.part_path, [raw, binary, read, write]) of
         {ok, Fd} -> {ok, Fd};
         {error, Reason} -> {error, Reason}
     catch
@@ -281,10 +282,10 @@ valid_root(#state{size = Size, aich = Expected, roots = Roots}) ->
 %% A fleet manifest authenticates bytes relative to the executor. The
 %% owner must independently check the original link before renaming.
 %% Called in the monitored fetch verifier, never the session process.
-finalize_fetch(Path,#{size := Size,hash := Hash,name := Name,aich := Aich}) ->
+finalize_fetch(Path,#{size := Size,hash := Hash,name := Name,aich := Aich} = Spec) ->
     try
         Size = filelib:file_size(Path),
-        S = #state{size=Size,aich=Aich,part_path=Path,
+        S = #state{size=Size,aich=Aich,part_path=Path,output_owner=maps:get(output_owner,Spec,self()),
                    final_path=filename:join(filename:dirname(Path),Name)},
         {ok,Fd} = file:open(Path,[read,binary,raw]),
         {Chunks,Checked} = try hash_existing_loop(Fd,S,0,[]) after file:close(Fd) end,
@@ -306,5 +307,10 @@ finalize_file(S) ->
         true ->
             {reply, {error, already_exists}, S2};
         false ->
-            {reply, file:rename(S#state.part_path, S#state.final_path), S2}
+            Result = file:rename(S#state.part_path, S#state.final_path),
+            case Result of
+                ok -> edl_output:renamed(S#state.output_owner,S#state.part_path,S#state.final_path);
+                _ -> ok
+            end,
+            {reply,Result,S2}
     end.

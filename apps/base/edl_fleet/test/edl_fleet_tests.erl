@@ -61,7 +61,7 @@ mesh() ->
                 stop(PA2),
                 stop(PB),
                 gen_server:stop(Sup),
-                Sup2 = start(Opts#{ttl := 1}),
+                Sup2 = start(Opts#{ttl := 1,max_nodes := 2}),
                 try
                     ?assertMatch({ok,#{revoked := true,version := Version}},edl_fleet_registry:call({get,Id})),
                     NewPort = ranch:get_port(edl_fleet_ctl),
@@ -69,7 +69,15 @@ mesh() ->
                     {ok,#{token := Expiring}} = edl_fleet_registry:call(mint),
                     timer:sleep(1100),
                     rejected(C#{address := {"localhost",NewPort},token := Expiring},<<"expired_token">>),
-                    silent_member(B#{address := {"localhost",NewPort}})
+                    silent_member(B#{address := {"localhost",NewPort}}),
+                    %% Revocation persists but frees one configured enrollment slot.
+                    {ok,#{token := Fresh}} = edl_fleet_registry:call(mint),
+                    {ok,PC} = edl_fleet_node:start_link(C#{address := {"localhost",NewPort},token := Fresh}),
+                    try
+                        wait(fun() -> lists:any(fun
+                            (#{name := <<"c">>,connected := true,remove_files := true}) -> true;
+                            (_) -> false end,edl_fleet_registry:nodes()) end)
+                    after stop(PC) end
                 after gen_server:stop(Sup2) end
             after stop(PA2) end
         after stop(PA),stop(PB) end

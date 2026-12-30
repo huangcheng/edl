@@ -80,6 +80,10 @@
       },
       "delete": {"summary": "Remove download (files are kept)", "responses": {"204": {"description": "Removed"}, "404": {"$ref": "#/components/responses/NotFound"}}}
     },
+    "/api/downloads/{id}/remove_files": {
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
+      "post": {"summary": "Remove the task and its exclusively created files on the owner", "responses": {"200": {"description": "Removed"}, "404": {"$ref": "#/components/responses/NotFound"}, "409":{"description":"Deletion refused or failed"}, "503":{"description":"Worker unavailable"}}}
+    },
     "/api/downloads/{id}/files": {
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "get": {"summary": "BitTorrent file selection", "responses": {"200": {"description": "Files", "content": {"application/json": {"schema": {"type": "object", "properties": {"files": {"type": "array", "items": {"$ref": "#/components/schemas/File"}}}}}}}, "404": {"$ref": "#/components/responses/NotFound"}}},

@@ -267,8 +267,12 @@ if (-not $Foreground) {
     }
     if ($existing) { throw 'The edl-worker scheduled task is already installed.' }
 }
-if ($ChooseFolder) { throw 'Run this command under the account with the paired edl worker task.' }
 if ($installed) { throw 'Install folder already exists. Resume the installed worker or use a new folder.' }
+
+if ($ChooseFolder) {
+    $Downloads = Select-EdlFolder
+    if (-not $Downloads) { Write-Output 'Installation cancelled.'; return }
+}
 
 Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName System.IO.Compression.FileSystem

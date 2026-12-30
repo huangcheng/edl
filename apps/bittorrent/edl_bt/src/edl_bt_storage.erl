@@ -183,17 +183,18 @@ slices_from(Entries, I, Start, End, Acc) ->
             end
     end.
 
-create_layout(#{files := Entries, metainfo := MI}) ->
+create_layout(#{files := Entries, metainfo := MI, owner := Owner}) ->
     Pads = maps:get(padding, MI, #{}),
-    create_layout([E || {I,_,_,_} = E <- tuple_to_list(Entries), not maps:is_key(I, Pads)]);
-create_layout([]) ->
+    create_layout(Owner,[E || {I,_,_,_} = E <- tuple_to_list(Entries), not maps:is_key(I, Pads)]).
+
+create_layout(_,[]) ->
     ok;
-create_layout([{_Idx, Path, _Len, _Off} | Rest]) ->
+create_layout(Owner,[{_Idx, Path, _Len, _Off} | Rest]) ->
     case filelib:ensure_dir(Path) of
         ok ->
             %% [append] creates missing files and never truncates existing ones
-            case file:open(Path, [append, raw, binary]) of
-                {ok, Fd} -> _ = file:close(Fd), create_layout(Rest);
+            case edl_output:open(Owner,Path, [append, raw, binary]) of
+                {ok, Fd} -> _ = file:close(Fd), create_layout(Owner,Rest);
                 {error, _Reason} = Err -> Err
             end;
         {error, _Reason} = Err ->
@@ -300,7 +301,7 @@ fd_rw(#{files := Entries, fds := Fds, fd_order := Order, owner := Owner} = State
             {Idx, Path, _Len, _Off} = element(Idx + 1, Entries),
             case filelib:ensure_dir(Path) of
                 ok ->
-                    case file:open(Path, [read, write, raw, binary]) of
+                    case edl_output:open(Owner,Path, [read, write, raw, binary]) of
                         {ok, Fd} ->
                             State1 = State#{fds := maps:put(Idx, Fd, Fds),
                                             fd_order := [Idx | Order]},
@@ -317,7 +318,7 @@ fd_rw(#{files := Entries, fds := Fds, fd_order := Order, owner := Owner} = State
             {Idx, Path, _Len, _Off} = element(Idx + 1, Entries),
             case filelib:ensure_dir(Path) of
                 ok ->
-                    case file:open(Path, [read, write, raw, binary]) of
+                    case edl_output:open(Owner,Path, [read, write, raw, binary]) of
                         {ok, Fd} -> {ok, Fd, true, State};
                         {error, _Reason} = Err -> Err
                     end;

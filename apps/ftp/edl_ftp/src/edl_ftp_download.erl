@@ -290,7 +290,7 @@ peer_prefix(_,[],_,Offset,_,_) -> Offset;
 peer_prefix(Provider,Peers,File,Offset,Size,Parent) ->
     ok = filelib:ensure_dir(File),
     Mode = case Offset of 0 -> write; _ -> append end,
-    {ok,Fd} = file:open(File,[Mode,binary,raw]),
+    {ok,Fd} = edl_output:open(Parent,File,[Mode,binary,raw]),
     try peer_chunks(Provider,Peers,Fd,Offset,Size,Parent)
     after file:close(Fd) end.
 
@@ -561,7 +561,7 @@ parse_pasv(Line) ->
 stream_data(Sock, File, Offset, Parent) ->
     Mode = case Offset of 0 -> [write, binary]; _ -> [append, binary] end,
     ok = filelib:ensure_dir(File),
-    {ok, Fd} = file:open(File, Mode),
+    {ok, Fd} = edl_output:open(Parent,File, Mode),
     try
         stream_loop(Sock, Fd, 0, Offset, Parent)
     after

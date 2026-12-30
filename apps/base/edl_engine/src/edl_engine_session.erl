@@ -31,9 +31,27 @@ init([]) ->
         allowed_dirs => allowed_dirs(application:get_env(edl_engine, allowed_dirs, []))
     },
     ok = ensure_table(),
+    edl_output:init(),
     Torrents = rebuild_registry(),
     {ok, #{torrents => Torrents, peer_id => PeerId, config => Config}}.
 
+%% Keep the session responsive during filesystem checks. Serialize destructive
+%% operations and pin the download process so a re-add cannot be removed.
+handle_call({remove_files,_},_,#{removing := _} = S) ->
+    {reply,{error,delete_failed},S};
+handle_call({Op,Id},_,#{removing := {Id,_,_,_}} = S) when Op =:= resume; Op =:= remove ->
+    {reply,{error,delete_failed},S};
+handle_call({remove_files,Id},From,S) ->
+    case {ets:lookup(?TABLE,Id),ets:lookup(?TABLE,{status,Id})} of
+        {[{Id,Pid,_,_}],[{_,#{dir := Dir,state := State}}]} when State =/= checking ->
+            {_,Ref} = spawn_monitor(fun() ->
+                ok = gen_server:call(Pid,pause,10000),
+                exit(edl_output:delete(Pid,Dir))
+            end),
+            {noreply,S#{removing => {Id,Pid,Ref,From}}};
+        {[],_} -> {reply,{error,not_found},S};
+        _ -> {reply,{error,delete_failed},S}
+    end;
 handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Config} = S) ->
     case parse_magnet(Magnet) of
         {ok, #{info_hash := InfoHash, trackers := Trackers, peers := Peers} = Topics} ->
@@ -243,6 +261,14 @@ handle_call(_Other, _From, S) ->
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
+handle_info({'DOWN',Ref,process,_,Result},#{removing := {Id,Pid,Ref,From}} = S) ->
+    Ready = maps:remove(removing,S),
+    {reply,Reply,Next} = case {Result,ets:lookup(?TABLE,Id)} of
+        {ok,[{Id,Pid,_,_}]} -> handle_call({remove,Id},From,Ready);
+        _ -> {reply,{error,delete_failed},Ready}
+    end,
+    gen_server:reply(From,Reply),
+    {noreply,Next};
 handle_info({'DOWN', _Ref, process, Pid, Reason}, #{torrents := Torrents} = S) ->
     case [Id || {Id, {P, _}} <- maps:to_list(Torrents), P =:= Pid] of
         [Id] ->
@@ -439,6 +465,7 @@ summaries() ->
 
 delete_registry(Id) ->
     try
+        edl_output:forget(ets:lookup_element(?TABLE,Id,2)),
         ets:delete(?TABLE, Id),
         ets:delete(?TABLE, {status, Id})
     catch

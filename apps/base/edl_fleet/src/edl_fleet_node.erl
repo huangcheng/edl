@@ -50,7 +50,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
     H = #{<<"node_id">> => Id,<<"proto">> => 1,<<"token">> => Token,
           <<"name">> => Name,<<"capacity">> => Cap,<<"labels">> => Labels,
           <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
-          <<"version">> => list_to_binary(V)},
+          <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
     {ok,_} = edl_fleet_wire:hello(H),
     ok = edl_fleet_session:send(S,hello,H),
     case edl_fleet_session:receive_frame(S,10000) of

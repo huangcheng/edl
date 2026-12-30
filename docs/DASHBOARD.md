@@ -28,9 +28,8 @@ process runs the event hub and owns session invalidation. Folder history
 is in memory and scoped to the selected member. The picker navigates by
 server-provided parent and root paths. Up from a root lists the available
 locations. A pasted path must be inside a shared location. The worker
-validates it before selection. **Add location** offers a checksum-verified
-command to run on a paired native worker. The Windows command opens the
-system folder picker on that machine.
+validates it before selection. Use the [Fleet installer](operations.md#additional-download-locations)
+to share additional host folders.
 
 ## 1. Goals
 
@@ -93,11 +92,12 @@ uv lockfile.
 | GET | `/api/downloads` | list (fleet-aware merge from upstream) |
 | POST | `/api/downloads` | add (URL/base64 torrent, dir, peers, placement fields) |
 | GET | `/api/downloads/{id}` | status |
-| POST | `/api/downloads/{id}/{pause,resume,remove}` | actions |
+| POST | `/api/downloads/{id}/{pause,resume,remove,remove_files}` | remove keeps files by default. Only remove_files asks the owner to delete data |
 | GET/PATCH | `/api/downloads/{id}/files` | file priorities |
 | PATCH | `/api/downloads/{id}/limits` | per-download limits |
 | GET/PATCH | `/api/config` | global config |
 | GET | `/api/fleet/nodes` | nodes with last reported `version` and `update_available`, plus nullable `latest_worker_version` (fleet enabled only) |
+| DELETE | `/api/fleet/nodes/{id}` | Permanently revoke access and remove the worker from Fleet. Local data stays intact. |
 | GET/PATCH | `/api/fleet/nodes/{id}` | node detail, drain, labels |
 | GET/POST | `/api/fleet/pair` | inspect installer availability and digests (`python_sha256`, `powershell_sha256`, `native_sha256`, `worker_sha256`) or approve a pending worker code with an operator session |
 | GET | `/worker/install.py` | public Python installer for native and Docker workers on Linux and macOS |

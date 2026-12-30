@@ -43,6 +43,18 @@ function Assert-Worker($Condition) {
 }
 
 try {
+    # A new install must offer the system chooser before creating any state.
+    $ChooseFolder = $true
+    $mock = $setup.Replace('function Select-EdlFolder {', 'function Select-EdlFolder { return $script:chosen;')
+    $script:chosen = $null
+    & ([scriptblock]::Create($mock))
+    Assert-Worker (-not (Test-Path -LiteralPath $root) -and $script:starts -eq 0)
+    $script:chosen = $root + '-chosen'
+    . ([scriptblock]::Create($mock))
+    Assert-Worker ($Downloads -eq $script:chosen)
+    $Downloads = $null
+    $ChooseFolder = $false
+
     # First install and the legacy direct launch use the same working directory.
     . ([scriptblock]::Create($setup))
     $null = [IO.Directory]::CreateDirectory($root)

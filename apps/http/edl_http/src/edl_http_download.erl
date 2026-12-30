@@ -580,7 +580,7 @@ write_fleet(Parent,File,Offset,Data) ->
     receive stop -> {error,stopped}
     after 0 ->
         ok = filelib:ensure_dir(File),
-        {ok,Fd} = file:open(File,[read,write,raw,binary]),
+        {ok,Fd} = edl_output:open(Parent,File,[read,write,raw,binary]),
         try
             ok = file:pwrite(Fd,Offset,Data),
             {ok,byte_size(Data)}
@@ -639,7 +639,7 @@ stream_get(Url, Headers, File, Offset, Expected, NoRange, Parent, Profile, Extra
             Err;
         {ok, Opts} ->
             ok = filelib:ensure_dir(File),
-            case file:open(File, [read, write, raw, binary]) of
+            case edl_output:open(Parent,File, [read, write, raw, binary]) of
                 {ok, Fd} ->
                     Res = case httpc:request(get, {binary_to_list(Url), Headers}, Extra ++ Opts,
                                              [{sync, false}, {stream, {self, once}}, {body_format, binary}],Profile) of
@@ -866,8 +866,9 @@ complete(#state{rate_timer = Timer} = S) when Timer =/= undefined ->
     complete(stop_sampling(S));
 complete(#state{offer = undefined,checksum = undefined,share = undefined,fleet_key = undefined,chunks = 0} = S) -> finish(S);
 complete(#state{offer = undefined,checksum = undefined,share = undefined,fleet_key = undefined,file = File,downloaded = N} = S) ->
+    Parent = self(),
     Job = spawn_opt(fun() ->
-        {ok,Fd} = file:open(File,[read,write,raw,binary]),
+        {ok,Fd} = edl_output:open(Parent,File,[read,write,raw,binary]),
         try trim_file(Fd,N,ok) after file:close(Fd) end,
         exit(verified)
     end,[link,monitor]),
@@ -876,8 +877,9 @@ complete(#state{file = File,id = Id,checksum = Expected,provider = Provider,offe
                 share = Share,fleet_key = Key} = S) ->
     Finalizer = maps:get(finalizer,S#state.verification,undefined),
     Length = S#state.downloaded,
+    Parent = self(),
     Job = spawn_opt(fun() ->
-        {ok,Fd} = file:open(File,[read,write,raw,binary]),
+        {ok,Fd} = edl_output:open(Parent,File,[read,write,raw,binary]),
         _ = trim_file(Fd,Length,ok),
         {ok,0} = file:position(Fd,0),
         WantHashes = Share =/= undefined orelse Key =/= undefined orelse Offer =/= undefined,
@@ -894,7 +896,7 @@ complete(#state{file = File,id = Id,checksum = Expected,provider = Provider,offe
                     ok when Finalizer =:= undefined -> exit(verified);
                     ok ->
                         {Verifier,Spec} = Finalizer,
-                        case Verifier:finalize_fetch(File,Spec) of
+                        case Verifier:finalize_fetch(File,Spec#{output_owner => Parent}) of
                             ok -> exit(verified);
                             {error,Why} -> exit({finalize_failed,Why})
                         end;

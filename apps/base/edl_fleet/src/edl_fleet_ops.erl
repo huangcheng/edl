@@ -54,7 +54,7 @@ execute(#{<<"ref">> := Ref, <<"args">> := Args} = Request,Capacity) ->
         _ -> fail(Ref,too_large)
     end.
 
-errors() -> [invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
+errors() -> [delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
              already_exists,unsupported,invalid_limits,invalid_url,node_drained,
              node_unavailable,no_node_match,invalid_torrent,invalid_magnet].
 
@@ -120,6 +120,11 @@ run(Action,#{<<"id">> := Id} = M,_) ->
     case Action of
         <<"pause">> -> changed(edl_engine:pause(Id),Id);
         <<"resume">> -> changed(edl_engine:resume(Id),Id);
+        <<"remove_files">> when map_size(M) =:= 1 ->
+            case edl_engine:remove_files(Id) of
+                ok -> {ok,#{<<"files_removed">> => Id}};
+                Error -> Error
+            end;
         <<"remove">> ->
             case edl_engine:remove(Id) of
                 ok -> {ok,#{<<"removed">> => Id}};
@@ -218,6 +223,8 @@ unpack(#{<<"action">> := A},#{<<"result">> := #{<<"files">> := Files}})
         true -> {ok,Files};
         false -> {error,node_unavailable}
     end;
+unpack(#{<<"action">> := <<"remove_files">>, <<"args">> := #{<<"id">> := Id}},
+       #{<<"result">> := #{<<"files_removed">> := Id}}) -> ok;
 unpack(#{<<"action">> := <<"remove">>, <<"args">> := #{<<"id">> := Id}},
        #{<<"result">> := #{<<"removed">> := Id}}) -> ok;
 unpack(#{<<"args">> := Args} = M,#{<<"result">> := #{<<"id">> := Id} = D}) ->

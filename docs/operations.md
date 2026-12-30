@@ -149,8 +149,28 @@ always requires a code from the worker and a signed-in operator.
 directory, separate from the application and its private state. This setting
 is used to construct the local command. It is not sent with the pairing
 request. Fleet lists only configured roots and their subdirectories.
-New native installations default to the worker's own downloads folder.
+The Windows installer opens a folder chooser unless a path or the default
+folder option is selected. Unix installers use the worker's own downloads
+folder when no path is given.
 Changing setup options does not move data from an existing worker.
+
+## Removing downloads and workers
+
+Removing a download keeps files by default. For one download or a batch,
+select **Delete files on the worker** to also remove the data. This requires
+a worker with the `remove_files` capability (v0.3.0 or later). The worker
+pauses the job and checks the files it created during the current session.
+It refuses pre-existing files, shared files, links and unverified paths.
+Folders and unrelated files stay in place. If a filesystem operation fails,
+some files may already be gone. The task remains for inspection or retry.
+For delegated transfers the option affects the owner's copy only.
+
+Use the trash button on a Fleet worker and confirm **Delete worker** to
+revoke access permanently. The controller retains a denial record and frees
+the active slot. The dashboard drops the worker and its queue entries.
+Worker removal leaves files and installed software on the device. Finish
+transfers first and stop the worker locally. Reconnecting requires a fresh
+enrollment.
 
 ## Worker updates
 
@@ -177,14 +197,16 @@ when publishing the image. This setting overrides archive detection.
 
 ## Additional download locations
 
-1. Pause transfers. Select the paired native worker under **Add download**,
-   then open **Save to → Browse → Add location**.
+1. Pause transfers. Open **Fleet → Connect worker**, choose the worker's
+   platform and select **Native**. On Linux or macOS, select **Add a folder
+   to a paired worker**. On Windows leave **Choose in Windows during setup**
+   selected.
 2. Copy the command and run it on that worker as the installing user.
    On Windows, choose a dedicated folder on a local drive in the system
    picker. On Linux or macOS, enter an absolute path when prompted.
    For a custom installation, include the original installation directory
    and runtime options in the installer invocation.
-3. After the worker restarts, select **Refresh locations**. Choose a
+3. After the worker restarts, reopen the download folder browser. Choose a
    shared folder or paste a path under it and press Enter. Up from a
    shared root shows every available location.
 
