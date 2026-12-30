@@ -250,7 +250,7 @@ which handler owns it.
 | GET | `/api/health` | liveness probe |
 | GET | `/api/fs` | Folder picker roots, or a capped listing with `?path=` inside a configured root |
 | GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
-| GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported worker `version`, capacity, protocols and labels |
+| GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported `version`, `install_method` and `platform`, capacity, protocols and labels |
 | GET | `/api/fleet/nodes/:id/fs` | Browse the member's configured roots or supply `?path=` |
 | GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |
 | GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |

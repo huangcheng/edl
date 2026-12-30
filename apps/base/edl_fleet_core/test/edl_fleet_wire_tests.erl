@@ -103,3 +103,18 @@ relay_wire_test() ->
     ?assertEqual({ok,relay_ready,Ready,<<>>},edl_fleet_wire:decode(Frame)),
     Hello = #{<<"proto">> => 1,<<"node_id">> => A,<<"key">> => Key},
     ?assertMatch({ok,<<18:16,0:16,_/binary>>},edl_fleet_data_wire:encode(data_hello,Hello)).
+
+installation_hints_test() ->
+    H = #{<<"proto">> => 1,<<"node_id">> => binary:copy(<<"a">>,32),
+          <<"token">> => binary:copy(<<"b">>,64),<<"name">> => <<"test">>,
+          <<"labels">> => #{},<<"protocols">> => [<<"http">>],
+          <<"capacity">> => 1,<<"version">> => <<"1">>},
+    ?assertMatch({ok,#{install_method := null,platform := null}},edl_fleet_wire:hello(H)),
+    lists:foreach(fun({Method,Platform}) ->
+        Report = H#{<<"install_method">> => Method,<<"platform">> => Platform},
+        ?assertMatch({ok,#{install_method := Method,platform := Platform}},
+                     edl_fleet_wire:hello(Report))
+    end,[{M,P} || M <- [<<"native">>,<<"docker">>],
+                  P <- [<<"linux">>,<<"macos">>,<<"windows">>,null]]),
+    ?assertMatch({ok,#{install_method := null,platform := null}},
+                 edl_fleet_wire:hello(H#{<<"install_method">> => [1],<<"platform">> => <<"other">>})).

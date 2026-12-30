@@ -30,6 +30,7 @@ COPY packaging/docker/live-test.escript /opt/edl-live/live-test.escript
 # form of edl_api.allowed_hosts) is refused. Override EDL_API_HOST_CHECK=
 # auto or off to restore the old behaviour.
 # The DHT node is off: a container here is a daemon, not a peer.
+ENV EDL_WORKER_INSTALL_METHOD=docker
 ENV EDL_DOWNLOAD_DIR=/var/lib/edl/downloads \
     EDL_LOG_DIR=/var/lib/edl/log \
     EDL_STATE_DIR=/var/lib/edl/state \

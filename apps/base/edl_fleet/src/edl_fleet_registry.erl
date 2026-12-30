@@ -204,7 +204,8 @@ patch(_,_,_,S) -> {reply,{error,invalid_patch},S}.
 persist(#{id := Id} = New,Op,From,#{file := File} = S) ->
     Nodes = [New|[Node || {I,Node} <- ets:tab2list(edl_fleet_nodes), I =/= Id]],
     {_,Ref} = spawn_monitor(fun() ->
-        Data = [maps:with([id,name,protocols,version,capacity,labels,cert,drained,revoked],N) || N <- Nodes],
+        Data = [maps:with([id,name,protocols,version,install_method,platform,
+                           capacity,labels,cert,drained,revoked],N) || N <- Nodes],
         ok = filelib:ensure_dir(File),
         Tmp = <<File/binary,".tmp">>,
         Bytes = json:encode(Data),

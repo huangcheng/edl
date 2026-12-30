@@ -169,10 +169,17 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
         andalso length(Protocols) =< length(Known) andalso Protocols -- Known =:= [] of
         true -> {ok,#{id => Id,name => Name,labels => Labels,capacity => Capacity,
                       version => V,protocols => Protocols,
+                      install_method => reported(Hello,<<"install_method">>,[<<"native">>,<<"docker">>]),
+                      platform => reported(Hello,<<"platform">>,[<<"windows">>,<<"macos">>,<<"linux">>]),
                       remove_files => maps:get(<<"remove_files">>,Hello,false) =:= true}};
         false -> {error,invalid_hello}
     end;
 hello(_) -> {error,invalid_hello}.
+
+%% Treat absent or unfamiliar hints as unknown, including older snapshots.
+reported(Hello,Key,Allowed) ->
+    Value = maps:get(Key,Hello,null),
+    case lists:member(Value,Allowed) of true -> Value; false -> null end.
 
 hex(B,N) when byte_size(B) =:= N ->
     lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,binary_to_list(B));

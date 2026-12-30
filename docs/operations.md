@@ -175,9 +175,17 @@ enrollment.
 ## Worker updates
 
 Workers report the `edl_fleet` application version at each connection.
-The controller keeps the last reported version for offline devices.
-The dashboard displays an update count beside Fleet. Select **Update
-available** on a worker for instructions. The notice clears when the
+Starting with v0.4.0, the worker also reports `install_method` (`native` or
+`docker`) and `platform` (`windows`, `macos` or `linux`). Missing or unfamiliar
+values are returned as null. Fleet retains the last report while offline.
+The supplied Docker images set `EDL_WORKER_INSTALL_METHOD=docker`. The
+installers set `EDL_WORKER_PLATFORM` to the host family. Set it explicitly
+with a manual Docker deployment. Without it the host family is unknown.
+
+Select **Update available** on a worker in Fleet. Choose any missing details
+for older workers. A signed-in operator can download the matching portable
+archive and verify its SHA-256, or save Docker instructions for the configured
+image. The download does not change the worker. The notice clears when the
 updated worker reconnects and Fleet refreshes.
 
 Pause assignments and let current downloads finish. Stop the worker and

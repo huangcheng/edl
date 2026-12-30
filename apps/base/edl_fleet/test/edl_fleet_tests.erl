@@ -36,7 +36,10 @@ mesh() ->
             Version = list_to_binary(Vsn),
             ?assertMatch({match,_},re:run(Version,<<"^[0-9]+[.][0-9]+[.][0-9]+$">>)),
             ?assertEqual([Version,Version],[maps:get(version,N) || N <- edl_fleet_registry:nodes()]),
-            [Id] = [I || #{id := I,name := <<"a">>} <- edl_fleet_registry:nodes()],
+            [#{id := Id,install_method := Method,platform := Platform}] =
+                [N || #{name := <<"a">>} = N <- edl_fleet_registry:nodes()],
+            ?assertEqual(<<"native">>,Method),
+            ?assert(lists:member(Platform,[<<"windows">>,<<"macos">>,<<"linux">>,null])),
             ?assertEqual({ok,[]},edl_fleet_registry:call(tokens)),
             {ok,#{token := Bound}} = edl_fleet_registry:call({mint,{<<"other">>,<<"c">>}}),
             rejected(C#{token := Bound},<<"invalid_token">>),
@@ -63,7 +66,8 @@ mesh() ->
                 gen_server:stop(Sup),
                 Sup2 = start(Opts#{ttl := 1,max_nodes := 2}),
                 try
-                    ?assertMatch({ok,#{revoked := true,version := Version}},edl_fleet_registry:call({get,Id})),
+                    ?assertMatch({ok,#{revoked := true,version := Version,
+                                        install_method := Method,platform := Platform}},edl_fleet_registry:call({get,Id})),
                     NewPort = ranch:get_port(edl_fleet_ctl),
                     rejected(A#{address := {"localhost",NewPort}},<<"invalid_token">>),
                     {ok,#{token := Expiring}} = edl_fleet_registry:call(mint),

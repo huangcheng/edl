@@ -45,9 +45,33 @@ join(#{address := {Host,Port},tls := TLS} = Opts,Id) ->
     try handshake(S,Opts#{join_only => true},Id)
     after ssl:close(S) end.
 
+%% A container can only see its guest OS. The installer supplies the host
+%% family when known. Never send host names, kernel details or raw env values.
+installation() ->
+    case os:getenv("EDL_WORKER_INSTALL_METHOD") of
+        "docker" ->
+            Host = case os:getenv("EDL_WORKER_PLATFORM") of
+                "windows" -> <<"windows">>;
+                "macos" -> <<"macos">>;
+                "linux" -> <<"linux">>;
+                _ -> null
+            end,
+            {<<"docker">>,Host};
+        _ ->
+            Platform = case os:type() of
+                {win32,_} -> <<"windows">>;
+                {unix,darwin} -> <<"macos">>;
+                {unix,linux} -> <<"linux">>;
+                _ -> null
+            end,
+            {<<"native">>,Platform}
+    end.
+
 handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Opts,Id) ->
     {ok,V} = application:get_key(edl_fleet,vsn),
-    H = #{<<"node_id">> => Id,<<"proto">> => 1,<<"token">> => Token,
+    {Method,Platform} = installation(),
+    H = #{<<"install_method">> => Method,<<"platform">> => Platform,
+          <<"node_id">> => Id,<<"proto">> => 1,<<"token">> => Token,
           <<"name">> => Name,<<"capacity">> => Cap,<<"labels">> => Labels,
           <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
           <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
