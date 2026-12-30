@@ -104,7 +104,8 @@ def check(shell, package):
                           b"cannot find", b"method invocation", b"not recognized", b"parsererror",
                           b"checksum", b"not digitally signed", b"unauthorizedaccess",
                           b"does not exist", b"task", b"out-file", b"not supported", b"unauthorized",
-                          b"positional", b"escript", b"get-acl", b"set-acl", b"new-item",
+                          b"positional", b"escript", b"getaccesscontrol", b"setaccesscontrol",
+                          b"new-item", b"get-filehash", b"convertto-json", b"add-type",
                           b"commandnotfound", b"categoryinfo", b"powershell")
                 reason = next((x.decode() for x in labels if x.replace(b" ", b"") in compact), "unknown")
                 location = int(line[1]) if line else 0

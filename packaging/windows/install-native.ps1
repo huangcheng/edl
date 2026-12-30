@@ -384,12 +384,18 @@ try {
     $null = New-Item -ItemType Directory -Path $root -ErrorAction Stop
     $created = $true
     if ($windowsHost) {
-        $acl = Get-Acl -LiteralPath $root
+        # PowerShell 5.1 launched from a newer shell can inherit incompatible
+        # security modules. Use the runtime's directory ACL API directly.
+        $dirInfo = [IO.DirectoryInfo]::new($root)
+        $core = $PSVersionTable.PSEdition -eq 'Core'
+        $acl = if ($core) { [IO.FileSystemAclExtensions]::GetAccessControl($dirInfo) }
+               else { $dirInfo.GetAccessControl() }
         $acl.SetAccessRuleProtection($true, $false)
         $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
         $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
             $owner, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
-        Set-Acl -LiteralPath $root -AclObject $acl
+        if ($core) { [IO.FileSystemAclExtensions]::SetAccessControl($dirInfo, $acl) }
+        else { $dirInfo.SetAccessControl($acl) }
     } else {
         & chmod 700 $root
         if ($LASTEXITCODE -ne 0) { throw 'Cannot protect worker files.' }
