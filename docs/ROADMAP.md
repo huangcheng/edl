@@ -146,6 +146,12 @@ asynchronously, and fixes the concurrency debts above.
 - If a piece fails hash verification on disk, clear `have` for it, log,
   and let it be re-requested.
 
+For BEP-3 public downloads, retain up to 50 unused addresses from the
+latest successful tracker reply. Refill vacant slots after transport
+fallback, honoring the peer cap and retry cooldown. Clear the list on
+pause, completion or hybrid fallback. Private and unclassified swarms do
+not retain spare addresses (BEP-27).
+
 **5. Concurrency debts (must land in M3)** (✅ landed: async hash check, ETS status snapshots, session re-adoption, announce monitoring, batched peer messages)
 
 - `edl_bt_torrent:init/1` returns immediately; the storage worker runs the

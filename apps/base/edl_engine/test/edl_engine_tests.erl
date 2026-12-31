@@ -222,6 +222,8 @@ behaviour_test_() ->
            {timeout, 20, fun() -> peers6_download(Dir) end}},
           {"IPv6 UDP tracker to IPv6 seeder",
            {timeout, 30, fun() -> ipv6_download(Dir) end}},
+          {"a spare tracker peer fills a failed slot without another announce",
+           {timeout, 20, fun() -> tracker_refill(Dir) end}},
           {"inbound peers beyond max_peers_per_torrent are refused",
            {timeout, 60, fun() -> inbound_peer_cap(Dir) end}}]
      end}.
@@ -840,6 +842,49 @@ recv_piece(Sock, Index, Tries) ->
                 <<7:8, Index:32, 0:32, Data/binary>> -> Data;
                 _ -> recv_piece(Sock, Index, Tries - 1)
             end
+    end.
+
+tracker_refill(Dir) ->
+    Listen = fun(Opts) ->
+        {ok,L} = gen_tcp:listen(0,[binary,{active,false},{ip,loopback}|Opts]),
+        L
+    end,
+    Tracker = Listen([{packet,http_bin}]),
+    {ok,TrackerPort} = inet:port(Tracker),
+    Url = iolist_to_binary(["http://localhost:",integer_to_list(TrackerPort),"/announce"]),
+    Data = <<"spare peer">>,
+    Bin = edl_bt_test_lib:make_torrent(1024,Data,#{<<"name">> => <<"spare.bin">>}),
+    {ok,Top,<<>>} = edl_bt_bencode:decode(Bin),
+    Torrent = edl_bt_bencode:encode_bin(Top#{<<"announce">> => Url}),
+    {ok,#{info_hash := Hash}} = edl_bt_metainfo:parse(Torrent),
+    {ok,Seed} = edl_bt_test_peer:start(Hash,Data,1024),
+    {{A,B,C,D},Port} = edl_bt_test_peer:addr(Seed),
+    Stalled = [Listen([]),Listen([])],
+    Addrs = [Addr || L <- Stalled, {ok,Addr} <- [inet:sockname(L)]],
+    {ok,Id} = edl_engine:add(Torrent,#{dir => Dir,seed_peers => Addrs}),
+    try
+        [{ok,First},{ok,Second}] = [gen_tcp:accept(L,4000) || L <- Stalled],
+        {ok,Sock} = gen_tcp:accept(Tracker,4000),
+        {ok,{http_request,'GET',_,_}} = gen_tcp:recv(Sock,0,3000),
+        ok = tracker_headers(Sock),
+        Body = edl_bt_bencode:encode_bin(#{<<"interval">> => 1800,
+                                          <<"peers">> => <<A,B,C,D,Port:16>>}),
+        ok = gen_tcp:send(Sock,["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
+                                integer_to_list(byte_size(Body)),"\r\n\r\n",Body]),
+        gen_tcp:close(Sock),
+        gen_tcp:close(Tracker),
+        ok = wait_until(fun() ->
+            {ok,Net} = edl_engine:peer_network(Id),
+            maps:get(tracker,Net) =:= ok andalso maps:get(connecting,Net) =:= 2
+        end,50),
+        gen_tcp:close(First),
+        ok = wait_for_state(Id,seeding,80),
+        ?assertEqual({ok,Data},file:read_file(filename:join(Dir,<<"spare.bin">>))),
+        gen_tcp:close(Second)
+    after
+        [gen_tcp:close(L) || L <- [Tracker|Stalled]],
+        edl_engine:remove(Id),
+        edl_bt_test_peer:stop(Seed)
     end.
 
 inbound_peer_cap(Dir) ->

@@ -226,6 +226,9 @@ remote-console usage.
 ### Peer networks
 
 Open **Download details → Peer network** for BitTorrent or ed2k.
+On public torrents, worker 0.8.2 keeps up to 50 unused peers from the
+latest tracker response. It tries them when connections drop, within the
+existing peer limit. No additional trackers or announces are involved.
 The read-only endpoint is `GET /api/downloads/{id}/peers`.
 Use `?node=<owner-id>` when the same task exists on several workers.
 During delegated fetch-back the controller asks the executor for its peers.

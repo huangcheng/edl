@@ -28,6 +28,7 @@
 -define(MAX_SERVE_INFLIGHT, 64).
 -define(READERS, 4).                        %% long-lived block readers, each with its own fd cache
 -define(PEER_TRIED_TTL, 300000).
+-define(TRACKER_PEERS, 50).
 -define(DHT_INTERVAL, 15 * 60 * 1000).   %% BEP-5: announce about every 15 minutes
 -define(UT_PEX, 2).                       %% our extension id for ut_pex (BEP-11)
 -define(PEX_INTERVAL, 60000).            %% BEP-11: at most one PEX message per minute
@@ -120,6 +121,7 @@
     limits = #{down => 0, up => 0} :: #{down => non_neg_integer(), up => non_neg_integer()},
     down_limiter :: term(),
     up_limiter :: term(),
+    tracker_spares = [] :: [{inet:ip_address(), inet:port_number()}],
     tried = #{} :: #{term() => integer()},
     status = checking :: metadata | checking | downloading | seeding | paused | error,
     seed_peers = [] :: [{term(), inet:port_number()}],
@@ -783,6 +785,10 @@ handle_info({timeout, Ref, web_tick}, #state{web_timer = Ref} = S) ->
     {noreply, web_pump(S#state{web_timer = undefined})};
 handle_info({fleet_retry,H},#state{info_hash = H,status = downloading,fleet_role = {owner,_}} = S) ->
     {noreply,fleet_sync(S#state{fleet_next = undefined})};
+handle_info(refill_peers, #state{tracker_spares = []} = S) ->
+    {noreply, S};
+handle_info(refill_peers, #state{tracker_spares = Spares} = S) ->
+    {noreply, publish_status(connect_tracker(Spares, S))};
 handle_info(connect_seeds, S) ->
     %% seeds are wanted both while fetching metadata and while downloading
     {noreply, case S#state.status of
@@ -990,7 +996,7 @@ maybe_fallback(#state{status = Status, peers = Peers, writing = Writes,
             _ = dht_serving(S),
             self() ! connect_seeds,
             S1 = S#state{info_hash = edl_bt_v2_hash:truncate(V2), fallback_from = Old,
-                         tried = #{}, active = #{}, contributors = #{}, blocks_left = undefined,
+                         tried = #{}, tracker_spares = [], active = #{}, contributors = #{}, blocks_left = undefined,
                          announce_timer = undefined, announce_idx = 0},
             publish_status(schedule_dht(0, schedule_initial_announce(S1)));
         _ -> S
@@ -1338,8 +1344,8 @@ handle_announce_result({ok, Resp}, S) ->
     IntervalMs = clamp_interval(maps:get(interval, Resp, 1800),
                                 maps:get(min_interval, Resp, undefined)),
     S1 = schedule_announce(IntervalMs, none, S),
-    S2 = maybe_connect(maps:get(peers, Resp, []),
-                       S1#state{announce_error = undefined, interval = IntervalMs}),
+    S2 = connect_tracker(maps:get(peers, Resp, []),
+                         S1#state{announce_error = undefined, interval = IntervalMs}),
     publish_status(S2);
 handle_announce_result({error, Reason}, #state{status = paused} = S) ->
     logger:info("edl[~s] announce failed: ~0p", [S#state.id, Reason]),
@@ -1398,7 +1404,7 @@ announce_params(#state{info_hash = IH, peer_id = PeerId,
         left => Left,
         event => Event,
         key => Key,
-        numwant => 50,
+        numwant => ?TRACKER_PEERS,
         compact => true
     }.
 
@@ -1555,6 +1561,22 @@ handle_pex(_Pid, _Payload, S) ->
 %% Peer management
 %%-----------------------------------------------------------------------------
 
+%% Keep surplus addresses from one BEP-3 response only. Never pool
+%% peers across private trackers or while a magnet's privacy is unknown.
+connect_tracker(Addrs, #state{status = downloading, metainfo = #{private := false},
+                              config = Config} = S) ->
+    Max = maps:get(max_peers, Config, 30),
+    Connected = maps:from_list([{maps:get(addr,P),true} || P <- maps:values(S#state.peers)]),
+    fill_slots(lists:usort(Addrs), S#state{tracker_spares = []}, Connected, Max, now_ms());
+connect_tracker(Addrs, S) ->
+    maybe_connect(Addrs, S#state{tracker_spares = []}).
+
+fill_slots([], S, _, _, _) -> S;
+fill_slots(Rest, #state{peers = Peers} = S, _, Max, _) when map_size(Peers) >= Max ->
+    S#state{tracker_spares = lists:sublist(Rest, ?TRACKER_PEERS)};
+fill_slots([Addr|Rest], S, Connected, Max, Now) ->
+    fill_slots(Rest, maybe_connect_one(Addr, S, Connected, Now), Connected, Max, Now).
+
 maybe_connect(Addrs, #state{status = Status} = S) when Status =:= paused; Status =:= checking ->
     _ = Addrs,
     S;
@@ -1635,6 +1657,11 @@ drop_peer(Pid, #state{peers = Peers} = S) ->
             Jobs = maps:filter(fun(_,{_,P,_,_,_}) -> P =/= Pid end,S#state.uploads),
             Queue = [T || T <- S#state.upload_queue,is_map_key(T,Jobs)],
             S1 = S#state{peers = Peers2,uploads = Jobs,upload_queue = Queue},
+            %% Defer refill until transport_down has tried any TCP fallback.
+            case S1#state.tracker_spares of
+                [] -> ok;
+                _ -> self() ! refill_peers
+            end,
             publish_status(run_choke_algorithm(release_peer_requests(Pid,S1)));
         error ->
             S
@@ -1644,7 +1671,7 @@ stop_peers(#state{peers = Peers} = S) ->
     lists:foreach(fun edl_bt_peer:stop/1, maps:keys(Peers)),
     cancel_timer(S#state.down_timer),
     cancel_timer(S#state.up_timer),
-    S#state{peers = #{},active = #{},contributors = #{},blocks_left = undefined,
+    S#state{peers = #{},tracker_spares = [],active = #{},contributors = #{},blocks_left = undefined,
             down_timer = undefined,up_timer = undefined,upload_queue = [],uploads = #{}}.
 
 release_peer_requests(Pid, #state{active = Active} = S) ->
@@ -2064,7 +2091,7 @@ complete(#state{peers = _Peers, status = Status} = S) ->
                        <<"id">> => S1#state.id,
                        <<"protocol">> => <<"bittorrent">>,
                        <<"info_hash">> => edl_hex:encode(S1#state.info_hash)}),
-    S2 = notify_state(S1),
+    S2 = notify_state(S1#state{tracker_spares = []}),
     case Status of
         paused -> S2;
         _ -> run_choke_algorithm(update_interests(S2))
@@ -2791,6 +2818,17 @@ stop_web(#state{web_jobs = Jobs, writing = Writing, web_timer = Timer} = S) ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+tracker_spares_test() ->
+    S = #state{status = downloading,config = #{max_peers => 1},
+               peers = #{pid => #{addr => occupied}},metainfo = #{private => false}},
+    All = [{{127,0,0,1},P} || P <- lists:seq(1,100)],
+    Full = connect_tracker(All ++ All,S),
+    ?assertEqual(lists:sublist(All,?TRACKER_PEERS),Full#state.tracker_spares),
+    ?assertEqual([], (connect_tracker([],Full))#state.tracker_spares),
+    [?assertEqual([], (connect_tracker(All,Full#state{metainfo = MI}))#state.tracker_spares)
+     || MI <- [undefined,#{private => true}]],
+    ?assertEqual([], (stop_peers(Full#state{peers = #{}}))#state.tracker_spares).
 
 peer_network_test() ->
     P = (new_peer(undefined,undefined))#{ready => true,transport => utp,
