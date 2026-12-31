@@ -17,3 +17,9 @@ encode_shape_test() ->
                               orelse (C >= $0 andalso C =< $9) end,
                      binary_to_list(Random))),
     ok.
+
+client_test() ->
+    ?assertEqual(<<"qBittorrent">>,edl_bt_peer_id:client(<<"-qB4510-",0:96>>)),
+    ?assertEqual(<<"Transmission">>,edl_bt_peer_id:client(<<"-TR4000-",0:96>>)),
+    ?assertEqual(null,edl_bt_peer_id:client(<<"-qB4510-">>)),
+    ?assertEqual(null,edl_bt_peer_id:client(<<"-ZZ1000-",0:96>>)).

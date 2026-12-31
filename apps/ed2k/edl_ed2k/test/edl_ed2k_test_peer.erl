@@ -186,7 +186,7 @@ send(Sock, Msg) ->
 respond(Sock, {hello, Hash, Id, Port, Tags, {_,_}}, S) ->
     respond(Sock,{hello,Hash,Id,Port,Tags},S);
 respond(Sock, {hello, _Hash, _Id, _Port, _Tags}, S) ->
-    Tags = [{?CT_NAME, {str, <<"testpeer">>}}] ++
+    Tags = [{?CT_NAME, {str, <<"testpeer">>}},{?CT_EMULE_VERSION,{u32,16#03040D80}}] ++
         [{?CT_EMULE_MISCOPTIONS1,{u32,3 bsl 12}} || maps:is_key(sx1,S#state.mode)] ++
         [{?CT_EMULE_MISCOPTIONS1,{u32,2}} || maps:is_key(multi,S#state.mode)] ++
         [{?CT_EMULE_MISCOPTIONS2, {u32, ?SUPPORTS_SX2}} ||

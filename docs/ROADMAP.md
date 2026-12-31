@@ -851,6 +851,16 @@ Working design, message shapes and delivery order:
 [docs/FLEET.md](FLEET.md). Depends on M4 and M6 (both done); the ed2k
 fleet path uses M8.
 
+Worker 0.8.5 adds optional address, software and availability fields to
+the on-demand peer view. BitTorrent uses BEP 3 piece advertisements,
+BEP 6 HAVE_ALL and HAVE_NONE, BEP 10 client strings and BEP 20 product
+prefixes. ed2k follows aMule BaseClient.cpp, ClientSoftware.h and
+DownloadClient.cpp for CT_EMULE_VERSION and OP_FILESTATUS. No peer
+wire formats or discovery behavior change. The dashboard build pins
+the CC0 data-only package `@ip-location-db/geo-whois-asn-country`
+to resolve country flags without sending addresses to external services.
+The worker and controller need no new runtime dependencies.
+
 Worker 0.8.0 adds on-demand, anonymous peer diagnostics for BitTorrent
 and ed2k. The release test exercises the read-only operation across Fleet
 using both protocols. Peer wire behavior is unchanged.

@@ -32,7 +32,11 @@ content_types_accepted(Req, State) ->
 
 to_json(Req, #{view := peers,owner := Owner} = State) ->
     Id = cowboy_req:binding(id,Req),
-    case edl_api_tasks:run(Owner,Id,peer_network) of
+    Op = case [V || {<<"details">>,V} <- cowboy_req:parse_qs(Req)] of
+        [<<"true">>] -> peer_details;
+        _ -> peer_network
+    end,
+    case edl_api_tasks:run(Owner,Id,Op) of
         {ok,View} -> {json:encode(View),cowboy_req:set_resp_header(<<"cache-control">>,<<"no-store">>,Req),State};
         {error,Reason} -> edl_api_json:reply_error(Req,State,Reason)
     end;

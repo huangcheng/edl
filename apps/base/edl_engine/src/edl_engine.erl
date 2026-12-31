@@ -2,7 +2,7 @@
 -module(edl_engine).
 
 -export([add/2, add_magnet/2, add_url/2, list/0, status/1, pause/1, resume/1, remove/1, remove_files/1,
-         history_file/5,peer_network/1, get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1, allow_folders/1,
+         history_file/5,peer_network/1,peer_details/1, get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1, allow_folders/1,
          subscribe/0, unsubscribe/0]).
 
 %% Add a torrent from raw .torrent bytes.
@@ -54,6 +54,13 @@ history_file(Id,Dir,Name,Size,Proof) ->
 %% The API or Fleet job waits for the owner directly. A busy transfer
 %% cannot stall the shared engine session or queue status calls.
 peer_network(Id) ->
+    case peer_details(Id) of
+        {ok,#{rows := Rows} = View} ->
+            {ok,View#{rows := [maps:without([ip,client,available,units],Row) || Row <- Rows]}};
+        Error -> Error
+    end.
+
+peer_details(Id) ->
     try ets:lookup(edl_downloads,Id) of
         [{_,Pid,Protocol,_}] when Protocol =:= bittorrent; Protocol =:= ed2k ->
             try gen_server:call(Pid,peer_network,1500) of

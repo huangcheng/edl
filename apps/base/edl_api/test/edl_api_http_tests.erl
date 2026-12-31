@@ -975,6 +975,11 @@ ed2k_transfer(Port, Dir) ->
                 ok = wait_state(Port, Id, <<"seeding">>, 100),
                 {200,#{<<"protocol">> := <<"ed2k">>,<<"rows">> := Rows}} = get(Port,Path ++ "/peers"),
                 ?assert(lists:any(fun(R) -> maps:get(<<"received">>,R) =:= 3 end,Rows)),
+                ?assert(lists:all(fun(R) -> not maps:is_key(<<"ip">>,R) end,Rows)),
+                {200,#{<<"rows">> := Details}} = get(Port,Path ++ "/peers?details=true"),
+                ?assert(lists:any(fun(R) ->
+                    is_binary(maps:get(<<"ip">>,R)) andalso maps:get(<<"units">>,R) =:= 1
+                end,Details)),
                 {200, #{<<"parts_have">> := 1, <<"left">> := 0,
                         <<"downloaded">> := 3}} = get(Port, Path),
                 ?assertEqual({ok, <<"abc">>}, file:read_file(filename:join(Dir, <<"received.bin">>)))

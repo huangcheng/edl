@@ -558,6 +558,10 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                     view = request(control, item + "/peers?node=" + owner)
                     if view["protocol"] != "ed2k" or not any(row["received"] == 3 for row in view["rows"]):
                         raise RuntimeError("release ed2k peer view failed")
+                    details = request(control, item + "/peers?details=true&node=" + owner)
+                    if not any(row["units"] == 1 and "client" in row and "ip" in row
+                               for row in details["rows"]):
+                        raise RuntimeError("release ed2k source details failed")
                     if Path(work, dest, name).read_bytes() != b"abc":
                         raise RuntimeError("release ed2k exchange content failed")
                     request(dst, item, method="DELETE")
@@ -607,6 +611,12 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                                 view["rows"][0]["transport"] != "fleet" or
                                 view["rows"][0]["sent"] < len(payload)):
                             raise RuntimeError("release torrent peer view failed")
+                        if "ip" in view["rows"][0] or "client" in view["rows"][0]:
+                            raise RuntimeError("release anonymous peer view failed")
+                        details = request(control, bt + "/peers?details=true&node=" + node_id)
+                        row = details["rows"][0]
+                        if row["ip"] is not None or not row["client"] or not row["units"]:
+                            raise RuntimeError("release Fleet peer details failed")
                         print("release torrent and ed2k peer views passed", flush=True)
                 # The reader advertises its IPv4 control address, while
                 # its data listener is IPv6-only. Reverse the direction

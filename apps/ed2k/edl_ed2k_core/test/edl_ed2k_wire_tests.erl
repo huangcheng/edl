@@ -689,3 +689,12 @@ buddy_callback_test() ->
          ?assertEqual(<<16#c5,1:32/little,Op>>,edl_ed2k_wire:encode(Kind)),
          ?assertEqual({ok,Kind},edl_ed2k_wire:decode_client(emule,Op,<<>>))
      end || {Kind,Op} <- [{buddy_ping,16#9f},{buddy_pong,16#a0}]].
+
+client_software_test() ->
+    %% CT_EMULE_VERSION, numeric tag in a little-endian hello tag list.
+    V = {?CT_EMULE_VERSION,{u32,16#03040D80}},
+    ?assertEqual(<<"aMule 2.3.3">>,edl_ed2k_wire:client([V])),
+    ?assertEqual(<<"eMule 0.50a">>,edl_ed2k_wire:client([{?CT_EMULE_VERSION,{u32,16#C800}}])),
+    [?assertEqual(null,edl_ed2k_wire:client(T)) || T <-
+        [[],[{?CT_NAME,{str,<<"private">>}}],[{?CT_EMULE_VERSION,{str,<<"unknown">>}}],
+         [{?CT_EMULE_VERSION,{u32,16#FF000000}}]]].

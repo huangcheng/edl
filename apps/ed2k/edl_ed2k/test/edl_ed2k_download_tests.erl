@@ -589,6 +589,8 @@ pause_resume_downloading_check() ->
         {ok,#{connected := 1,queued := 1,rows := [#{number := Number,rank := 100,
             state := queued,transport := tcp,retry_in := Retry} = Row]}} = gen_server:call(D,peer_network),
         ?assert(is_integer(Retry)),
+        ?assertMatch(#{client := <<"aMule 2.3.3">>,available := 1,units := 1},Row),
+        ?assertEqual(edl_peer_info:ip({{127,0,0,1},Port}),maps:get(ip,Row)),
         ?assertNot(maps:is_key(user_hash,Row)),
         ?assertEqual(ok, edl_ed2k_download:pause(D)),
         {ok,#{connected := 0,queued := 0,rows := [#{number := Number,rank := null}]}} =

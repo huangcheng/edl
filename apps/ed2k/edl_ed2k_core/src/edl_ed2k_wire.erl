@@ -39,7 +39,7 @@
 
 -export([encode/1, encode_packed/1, decode_frame/1, frame_size/1,
          decode_server/2, decode_server_full/2, decode_client/3,
-         encode_tags/1, decode_tags/2, tag/2,
+         encode_tags/1, decode_tags/2, tag/2, client/1,
          inflate/2]).
 
 -export_type([frame/0, tag/0, tag_value/0]).
@@ -830,3 +830,31 @@ sx_decode(V, <<Id:32/little, Port:16/little, Server:32/little, SP:16/little, Tai
                         _ -> {Tail, 0}
                     end,
     {Id, Port, Server, SP, User, Flags}.
+
+%% aMule BaseClient.cpp and protocol/ed2k/ClientSoftware.h. The high byte
+%% identifies the compatible client. CT_NAME is a nickname, never software.
+client(Tags) when is_list(Tags) ->
+    case tag(?CT_EMULE_VERSION,Tags) of
+        {ok,{Type,V}} when (Type =:= u32 orelse Type =:= u16 orelse Type =:= u8),
+                            is_integer(V),V>=0,V=<16#ffffffff ->
+            <<Code,Major:7,Minor:7,Patch:3,_Build:7>> = <<V:32>>,
+            software(Code,Major,Minor,Patch);
+        _ -> null
+    end;
+client(_) -> null.
+
+software(0,Major,Minor,Patch) when Patch =< 5 ->
+    iolist_to_binary([<<"eMule ">>,integer_to_binary(Major),$.,integer_to_binary(Minor),$a+Patch]);
+software(Code,Major,Minor,Patch) ->
+    Name = case Code of
+        2 -> <<"xMule">>;
+        3 -> <<"aMule">>;
+        6 -> <<"Hydranode">>;
+        N when N=:=16#0a; N=:=16#34; N=:=16#98 -> <<"MLDonkey">>;
+        _ -> null
+    end,
+    case Name of
+        null -> null;
+        _ -> iolist_to_binary([Name,$\s,integer_to_binary(Major),$.,
+                               integer_to_binary(Minor),$.,integer_to_binary(Patch)])
+    end.

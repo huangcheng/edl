@@ -1274,6 +1274,10 @@ info_options(Tags,Initial) ->
     end.
 
 negotiate_sx(Tags, S0) ->
+    case {S0#state.mode,edl_ed2k_wire:client(Tags)} of
+        {download,Client} when is_binary(Client) -> notify(S0,{client,Client});
+        _ -> ok
+    end,
     S = case edl_ed2k_wire:tag(?CT_EMULE_MISCOPTIONS1,Tags) of
         {ok,{_,Flags}} when is_integer(Flags) ->
             legacy_sx((Flags bsr 12) band 15,S0#state{compression = (Flags bsr 20) band 15 =:= 1,

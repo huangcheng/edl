@@ -71,7 +71,8 @@ valid(op,#{<<"ref">> := R,<<"action">> := <<"mkdir">>,
         andalso text(P,4096) andalso text(N,255);
 valid(op,#{<<"ref">> := R,<<"action">> := <<"choose_folder">>,<<"args">> := A} = M) ->
     map_size(M) =:= 3 andalso is_map(A) andalso map_size(A) =:= 0 andalso hex(R,32);
-valid(op,#{<<"ref">> := R,<<"action">> := <<"peer_network">>,<<"args">> := #{<<"id">> := Id} = A} = M) ->
+valid(op,#{<<"ref">> := R,<<"action">> := Action,<<"args">> := #{<<"id">> := Id} = A} = M)
+  when Action =:= <<"peer_network">>; Action =:= <<"peer_details">> ->
     map_size(M) =:= 3 andalso map_size(A) =:= 1 andalso hex(R,32) andalso task_id(Id);
 valid(op,#{<<"ref">> := R,<<"action">> := Action,
            <<"args">> := #{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,
@@ -219,6 +220,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
                       host_filesystem => maps:get(<<"host_filesystem">>,Hello,false) =:= true,
                       choose_folder => maps:get(<<"choose_folder">>,Hello,false) =:= true,
+                      peer_details => maps:get(<<"peer_details">>,Hello,false) =:= true,
                       peer_network => maps:get(<<"peer_network">>,Hello,false) =:= true,
                       torrent_parts => maps:get(<<"torrent_parts">>,Hello,false) =:= true,
                       http_headers => maps:get(<<"http_headers">>,Hello,false) =:= true,

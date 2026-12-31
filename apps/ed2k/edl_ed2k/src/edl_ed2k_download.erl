@@ -693,6 +693,8 @@ peer_event(Peer, Event, S) ->
             S
     end.
 
+handle_peer_event(SrcKey, _Peer, {client, Client}, S) ->
+    update_source(SrcKey,fun(Src) -> Src#{client => Client} end,S);
 handle_peer_event(SrcKey, _Peer, {user_hash, User}, S) when byte_size(User)=:=16; byte_size(User)=:=32 ->
     update_source(SrcKey,fun(Src) -> Src#{user_hash => User} end,S);
 handle_peer_event(_SrcKey, _Peer, {sources, Sources}, S) ->
@@ -717,7 +719,15 @@ handle_peer_event(SrcKey, Peer, {hashset, Hashes}, S) ->
     end;
 handle_peer_event(SrcKey, _Peer, {status, Count, Bits}, S) ->
     Availability = case Count of 0 -> all; _ -> Bits end,
-    update_source(SrcKey, fun(Src) -> Src#{state => upload,availability => Availability} end, S);
+    %% An exact part-size multiple has a trailing status bit with no data.
+    Parts = S#state.part_count,
+    Have = case Availability of
+        all -> Parts;
+        _ -> available_parts(Bits,Parts,0)
+    end,
+    update_source(SrcKey, fun(Src) ->
+        Src#{state => upload,availability => Availability,available => Have}
+    end, S);
 handle_peer_event(SrcKey, _Peer, accepted, S) ->
     update_source(SrcKey, fun(Src) -> Src#{state => accepted, rank => undefined,
                                             retry_at => undefined, fails => 0} end, S);
@@ -1287,13 +1297,18 @@ publish(S = #state{id = Id, state = State, published = Previous}) ->
             end
     end.
 
-%% Expose only source activity, never addresses, user hashes or callback data.
+available_parts(_,0,Count) -> Count;
+available_parts(Bits,N,Count) ->
+    Add = case edl_ed2k_hash:has_part(Bits,N-1) of true -> 1; false -> 0 end,
+    available_parts(Bits,N-1,Count+Add).
+
+%% User hashes, nicknames and callback data remain private.
 peer_network(S) ->
     Now = now_ms(),
     Pending = maps:fold(fun(_,#{source := K},Acc) ->
         maps:update_with(K,fun(N) -> N+1 end,1,Acc)
     end,#{},S#state.pending),
-    Rows = [source_row(K,Src,maps:get(K,Pending,0),Now) || {K,Src} <- maps:to_list(S#state.sources)],
+    Rows = [source_row(K,Src,maps:get(K,Pending,0),Now,S#state.part_count) || {K,Src} <- maps:to_list(S#state.sources)],
     Connecting = count_in_state(connecting,S),
     #{protocol => ed2k,total => length(Rows),connecting => Connecting,
       connected => count_in_state(upload,S)+count_in_state(queued,S)+count_in_state(accepted,S),
@@ -1301,8 +1316,11 @@ peer_network(S) ->
       dropped => count_in_state(dropped,S),kad => S#state.kad,
       server => is_pid(S#state.server),rows => Rows}.
 
-source_row(Key,#{state := State} = Src,Pending,Now) ->
+source_row(Key,#{state := State} = Src,Pending,Now,Parts) ->
+    Client = case Key of {fleet,_} -> <<"edl">>; _ -> maps:get(client,Src,null) end,
     #{number => maps:get(number,Src),state => State,
+      ip => edl_peer_info:ip(Key),client => Client,
+      available => maps:get(available,Src,null),units => Parts,
       transport => case Key of {fleet,_} -> fleet; _ -> tcp end,
       incoming => maps:get(callback,Src,false),pending => Pending,
       received => maps:get(received,Src,0),fails => maps:get(fails,Src,0),

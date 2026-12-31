@@ -717,6 +717,15 @@ Assigned exchange frames include `peers` 15, `authorize` 16,
 `manifest` 22, `data_error` 23, `relay_open`/`relay_ready` 24–25,
 `chunk_request` 26 and `manifest_request` 27 (M11.3b).
 
+Workers from 0.8.5 advertise `peer_details`. This read-only action takes
+`{id}` and returns the same bounded snapshot as `peer_network` with
+`ip`, `client`, `available` and `units` in each row. The controller
+accepts numeric addresses only, limits client labels to 64 UTF-8 bytes
+and checks counts. Managed Fleet transports always omit their address.
+A controller requesting details from an older member falls back to
+`peer_network`. A current worker still serves anonymous responses to
+older controllers. No geolocation traffic passes over the mesh.
+
 Workers from 0.8.0 optionally advertise `peer_network` in hello. The
 controller issues a read-only `op` with action `peer_network` and `{id}`
 only to a supporting member. The reply is a typed snapshot of anonymous

@@ -154,6 +154,7 @@ run(Action,#{<<"id">> := Id} = M,_) ->
                 Error -> Error
             end;
         <<"peer_network">> when map_size(M) =:= 1 -> edl_engine:peer_network(Id);
+        <<"peer_details">> when map_size(M) =:= 1 -> edl_engine:peer_details(Id);
         <<"files">> -> files(edl_engine:get_files(Id));
         <<"set_files">> ->
             Changes = lists:map(fun([I,P]) when is_integer(I),I >= 0 ->
@@ -237,8 +238,9 @@ unpack(_,#{<<"error">> := E}) ->
         [A] -> {error,A};
         [] -> {error,node_unavailable}
     end;
-unpack(#{<<"action">> := <<"peer_network">>},#{<<"result">> := View}) ->
-    case valid_network(View) of true -> {ok,View}; false -> {error,node_unavailable} end;
+unpack(#{<<"action">> := Action},#{<<"result">> := View})
+  when Action =:= <<"peer_network">>; Action =:= <<"peer_details">> ->
+    case valid_network(View,Action) of true -> {ok,View}; false -> {error,node_unavailable} end;
 unpack(#{<<"action">> := <<"update">>},#{<<"result">> := #{<<"status">> := Status} = Reply})
   when map_size(Reply) =:= 1, (Status =:= <<"receiving">> orelse Status =:= <<"restarting">>) ->
     {ok,Reply};
@@ -290,10 +292,10 @@ unpack(#{<<"args">> := Args} = M,#{<<"result">> := #{<<"id">> := Id} = D}) ->
     end;
 unpack(_,_) -> {error,node_unavailable}.
 
-%% Peer data is ephemeral. Accept only the documented numeric counters,
-%% booleans and enums so a member cannot forward addresses or wire data.
+%% Only an explicit details request may carry an address and display name.
+%% An anonymous reply must keep its original, narrower schema.
 valid_network(#{<<"protocol">> := Proto,<<"rows">> := Rows,<<"total">> := Total,
-                <<"connected">> := Connected,<<"connecting">> := Connecting} = View)
+                <<"connected">> := Connected,<<"connecting">> := Connecting} = View,Action)
   when is_list(Rows),length(Rows)=<100 ->
     Counts = [<<"total">>,<<"connected">>,<<"connecting">>],
     Fields = case Proto of
@@ -304,11 +306,21 @@ valid_network(#{<<"protocol">> := Proto,<<"rows">> := Rows,<<"total">> := Total,
     end,
     valid_metrics(maps:remove(<<"rows">>,maps:remove(<<"protocol">>,View)),Fields)
         andalso Connected+Connecting =< Total andalso length(Rows) =:= min(100,Total)
-        andalso lists:all(fun(Row) -> valid_peer(Proto,Row) end,Rows)
+        andalso lists:all(fun(Row) -> valid_peer(Proto,Row,Action) end,Rows)
         andalso length(lists:usort([maps:get(<<"number">>,R) || R <- Rows])) =:= length(Rows);
-valid_network(_) -> false.
+valid_network(_,_) -> false.
 
-valid_peer(Proto,#{<<"state">> := State,<<"transport">> := Transport} = Row) ->
+valid_peer(Proto,#{<<"ip">> := IP,<<"client">> := Client,
+                   <<"available">> := Have,<<"units">> := Total,<<"transport">> := Transport} = Row,
+           <<"peer_details">>) ->
+    edl_peer_info:valid_ip(IP) andalso (Transport =/= <<"fleet">> orelse IP =:= null)
+        andalso (Client =:= null orelse (is_binary(Client) andalso Client =:= edl_peer_info:client(Client)))
+        andalso (Total =:= null orelse (is_integer(Total) andalso Total>0 andalso Total<(1 bsl 53)))
+        andalso (Have =:= null orelse (is_integer(Have) andalso is_integer(Total)
+                                        andalso Have>=0 andalso Have=<Total))
+        andalso valid_peer(Proto,maps:without([<<"ip">>,<<"client">>,<<"available">>,<<"units">>],Row),
+                           <<"peer_network">>);
+valid_peer(Proto,#{<<"state">> := State,<<"transport">> := Transport} = Row,<<"peer_network">>) ->
     Common = [<<"number">>,<<"received">>,<<"pending">>,<<"incoming">>],
     {States,Transports,Extra} = case Proto of
         <<"bittorrent">> ->
@@ -320,7 +332,7 @@ valid_peer(Proto,#{<<"state">> := State,<<"transport">> := Transport} = Row) ->
     end,
     lists:member(State,States) andalso lists:member(Transport,Transports) andalso
         valid_metrics(maps:without([<<"state">>,<<"transport">>],Row),Common++Extra);
-valid_peer(_,_) -> false.
+valid_peer(_,_,_) -> false.
 
 valid_metrics(M,Fields) ->
     map_size(M) =:= length(Fields) andalso

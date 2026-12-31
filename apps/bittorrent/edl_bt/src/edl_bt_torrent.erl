@@ -212,7 +212,7 @@ apply_pending_bitfields(#state{piece_count = Count} = S) ->
                      Have2 = lists:foldl(fun(I, Acc) when I < Count -> edl_bt_piece:set(Acc, I);
                                             (_, Acc) -> Acc
                                         end, Have, Haves),
-                     maps:remove(pending_haves, maps:remove(pending_bitfield, Peer#{bitfield := Have2}))
+                     maps:remove(pending_haves, maps:remove(pending_bitfield, Peer#{bitfield := Have2,available => available_count(Have2)}))
              end, S#state.peers).
 
 %% A known metainfo: lay out storage and verify what is on disk.
@@ -1114,15 +1114,16 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
             edl_bt_peer:stop(Pid),
             S;
         true ->
+            Client = edl_bt_peer_id:client(maps:get(peer_id,Handshake,undefined)),
             Connected = case maps:find(Pid, Peers) of
                 {ok, Peer} ->
                     %% an outbound peer keeps the listen address we dialled:
                     %% Addr is its socket's ephemeral source port, useless to
                     %% anyone we might name it to (PEX, DHT)
-                    S#state{peers = maps:put(Pid, Peer#{ready => true,transport => maps:get(transport,Handshake,tcp)}, Peers)};
+                    S#state{peers = maps:put(Pid, Peer#{ready => true,transport => Transport,client => Client}, Peers)};
                 error ->
                     Ref = erlang:monitor(process, Pid),
-                    Incoming = (new_peer(Addr, Ref))#{ready => true, incoming => true,transport => Transport},
+                    Incoming = (new_peer(Addr, Ref))#{ready => true,incoming => true,transport => Transport,client => Client},
                     S#state{peers = maps:put(Pid, Incoming, Peers)}
             end,
             S1 = case edl_bt_wire:fast(maps:get(reserved, Handshake, <<>>)) of
@@ -1782,7 +1783,7 @@ do_peer_msg(_Pid, {have, _Index}, #state{metainfo = undefined} = S) ->
 do_peer_msg(Pid, {bitfield, Bits}, #state{piece_count = Count} = S) ->
     case edl_bt_piece:from_bitfield(Bits, Count) of
         {ok, PeerHave} ->
-            S1 = update_peer(Pid, #{bitfield => PeerHave}, S),
+            S1 = update_peer(Pid, #{bitfield => PeerHave,available => available_count(PeerHave)}, S),
             S2 = run_choke_algorithm(update_interest(Pid, S1)),
             need_work(Pid, S2);
         {error, Reason} ->
@@ -1792,7 +1793,12 @@ do_peer_msg(Pid, {bitfield, Bits}, #state{piece_count = Count} = S) ->
 do_peer_msg(Pid, {have, Index}, #state{piece_count = Count} = S) when Index < Count ->
     S1 = update_peer(Pid,
                      fun(Peer) ->
-                         Peer#{bitfield := edl_bt_piece:set(maps:get(bitfield, Peer), Index)}
+                         Bits = maps:get(bitfield,Peer),
+                         case edl_bt_piece:get(Bits,Index) of
+                             true -> Peer;
+                             false -> Peer#{bitfield := edl_bt_piece:set(Bits,Index),
+                                            available => maps:get(available,Peer,0)+1}
+                         end
                      end,
                      S),
     need_work(Pid, update_interest(Pid, S1));
@@ -1800,10 +1806,10 @@ do_peer_msg(Pid, have_all, #state{metainfo = undefined} = S) ->
     update_peer(Pid, fun(P) -> P#{pending_bitfield => all} end, S);
 do_peer_msg(Pid, have_all, #state{piece_count = Count} = S) ->
     All = (1 bsl Count) - 1,
-    S1 = update_peer(Pid, #{bitfield => All}, S),
+    S1 = update_peer(Pid, #{bitfield => All,available => Count}, S),
     need_work(Pid, update_interest(Pid, S1));
 do_peer_msg(Pid, have_none, S) ->
-    S1 = update_peer(Pid, #{bitfield => 0}, S),
+    S1 = update_peer(Pid, #{bitfield => 0,available => 0}, S),
     need_work(Pid, update_interest(Pid, S1));
 do_peer_msg(Pid, {suggest, I}, #state{piece_count = Count} = S) when I < Count ->
     update_peer(Pid, #{suggested => I}, S);
@@ -1838,7 +1844,11 @@ do_peer_msg(Pid, {extended, 0, Payload}, #state{id = Id} = S) ->
                        R when is_integer(R), R > 0 -> erlang:min(?MAX_OUTSTANDING, R);
                        _ -> ?MAX_OUTSTANDING
                    end,
-            S1 = update_peer(Pid, fun(P) -> P#{ext => M, reqq => Reqq} end, S),
+            Client = edl_peer_info:client(maps:get(v,Hs,undefined)),
+            S1 = update_peer(Pid, fun(P) ->
+                Ext = P#{ext => M,reqq => Reqq},
+                case Client of null -> Ext; _ -> Ext#{client => Client} end
+            end, S),
             %% the handshake tells how large the metadata is (BEP-9); the
             %% first peer to do so fixes the piece count we ask for
             S1a = case {S1#state.status, S1#state.metadata, maps:get(metadata_size, Hs, undefined)} of
@@ -2473,8 +2483,7 @@ peer_network(#state{peers = Peers,piece_count = Count,active = Active} = S) ->
                         Acc,Requests)
         end,Counts,Blocks)
     end,#{},Active),
-    Full = case Count of N when is_integer(N),N>0 -> (1 bsl N)-1; _ -> undefined end,
-    Rows = [peer_row(P,maps:get(Pid,Pending,0),Full) || {Pid,P} <- maps:to_list(Peers)],
+    Rows = [peer_row(P,maps:get(Pid,Pending,0),Count) || {Pid,P} <- maps:to_list(Peers)],
     Ready = length([ok || #{state := connected} <- Rows]),
     Tracker = case S of
         #state{announce_enabled = false} -> off;
@@ -2496,12 +2505,32 @@ peer_network(#state{peers = Peers,piece_count = Count,active = Active} = S) ->
       private => case S#state.metainfo of undefined -> null; M -> maps:get(private,M,false) end,
       rows => Rows}.
 
-peer_row(P,Pending,Full) ->
+%% Count once on bitfield receipt. Subsequent HAVE messages only increment
+%% for previously unseen pieces, so polling never walks the bitmap.
+available_count(Bits) -> count_bytes(binary:encode_unsigned(Bits),0).
+
+count_bytes(<<>>,N) -> N;
+count_bytes(<<B,Rest/binary>>,N) ->
+    Pairs = B - ((B bsr 1) band 16#55),
+    Nibbles = (Pairs band 16#33) + ((Pairs bsr 2) band 16#33),
+    count_bytes(Rest,N+(Nibbles band 15)+(Nibbles bsr 4)).
+
+peer_row(P,Pending,Count) ->
     Ready = maps:get(ready,P,false),
+    Total = case Count of N when is_integer(N),N>0 -> N; _ -> null end,
+    Have = case Ready andalso Total =/= null of
+        true -> maps:get(available,P,null);
+        false -> null
+    end,
+    IP = case maps:get(transport,P,unknown) of
+        fleet -> null;
+        _ -> edl_peer_info:ip(maps:get(addr,P,undefined))
+    end,
     #{number => maps:get(number,P),state => case Ready of true -> connected; false -> connecting end,
       transport => maps:get(transport,P,unknown),incoming => maps:get(incoming,P,false),
       pending => Pending,received => maps:get(down,P),sent => maps:get(up,P),
-      seed => Ready andalso Full =/= undefined andalso maps:get(bitfield,P) =:= Full,
+      ip => IP,client => maps:get(client,P,null),available => Have,units => Total,
+      seed => Have =/= null andalso Have =:= Total,
       choking => maps:get(choking,P),interested => maps:get(interested,P),
       am_choking => maps:get(am_choking,P),am_interested => maps:get(am_interested,P)}.
 
@@ -2830,9 +2859,17 @@ tracker_spares_test() ->
      || MI <- [undefined,#{private => true}]],
     ?assertEqual([], (stop_peers(Full#state{peers = #{}}))#state.tracker_spares).
 
+peer_availability_test() ->
+    ?assertEqual(0,available_count(0)),
+    ?assertEqual(9,available_count(16#1ff)),
+    ?assertEqual(3,available_count((1 bsl 1000) bor 5)),
+    P = (new_peer(undefined,undefined))#{ready => true},
+    ?assertMatch(#{available := null,ip := null,units := 3},peer_row(P,0,3)),
+    ?assertMatch(#{available := null,units := null},peer_row(P,0,undefined)).
+
 peer_network_test() ->
     P = (new_peer(undefined,undefined))#{ready => true,transport => utp,
-           bitfield => 7,down => 12,up => 4,choking => false,am_interested => true},
+           bitfield => 7,available => 3,down => 12,up => 4,choking => false,am_interested => true},
     S = #state{peers = #{pid => P},piece_count = 3,metainfo = #{private => true},
                active = #{0 => {#{},#{0 => [{pid,0}]}}},announce_enabled = false},
     #{total := 1,connected := 1,seeds := 1,private := true,tracker := off,

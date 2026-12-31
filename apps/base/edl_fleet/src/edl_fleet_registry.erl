@@ -154,6 +154,10 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
                      map_get(remove_files,N) =/= true ->
             {reply,{error,delete_failed},S};
+        [{_,N}] when map_get(<<"action">>,Msg) =:= <<"peer_details">>,
+                     not is_map_key(peer_details,N) orelse map_get(peer_details,N) =/= true ->
+            %% A pre-0.8.5 worker rejects unknown actions at the frame boundary.
+            handle_call({request,Id,Type,Msg#{<<"action">> := <<"peer_network">>},Timeout},From,S);
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"peer_network">>,
                      not is_map_key(peer_network,N) orelse map_get(peer_network,N) =/= true ->
             {reply,{error,peer_network_unavailable},S};

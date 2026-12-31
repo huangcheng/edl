@@ -399,6 +399,17 @@ peer_network_reply_test() ->
              dropped => 0,kad => true,server => false,rows => [Row]},
     Unpack = fun(V) -> edl_fleet_ops:unpack(Op,json:decode(iolist_to_binary(json:encode(#{result => V})))) end,
     ?assertMatch({ok,#{<<"rows">> := [#{<<"rank">> := 9}]}},Unpack(View)),
+    Detail = Row#{ip => edl_peer_info:ip({{0,0,0,0,0,0,0,1},0}),client => <<"aMule 2.3.3">>,
+                  available => 2,units => 3},
+    Read = fun(R) -> edl_fleet_ops:unpack(#{<<"action">> => <<"peer_details">>},
+        json:decode(iolist_to_binary(json:encode(#{result => View#{rows => [R]}})))) end,
+    ?assertMatch({ok,#{<<"rows">> := [#{<<"available">> := 2}]}},Read(Detail)),
+    ?assertEqual({error,node_unavailable},Unpack(View#{rows => [Detail]})),
+    ?assertEqual(null,edl_peer_info:client(<<255>>)),
+    [?assertEqual({error,node_unavailable},Read(Bad)) ||
+        Bad <- [Detail#{ip := <<"hostname">>},Detail#{client := <<"bad",10>>},
+                Detail#{client := binary:copy(<<"a">>,65)},Detail#{available := 4},
+                Detail#{transport := fleet},Detail#{user_hash => <<"hidden">>}]],
     [?assertEqual({error,node_unavailable},Unpack(Invalid))
      || Invalid <- [View#{rows => [Row#{addr => <<"hidden">>}]},View#{total => 0},
                     View#{rows => [Row#{rank => -1}]},View#{rows => [Row#{state => invalid}]},
@@ -413,12 +424,18 @@ legacy_peer_network_test() ->
     ?assertMatch(<<8:16,0:16,_:32,_/binary>>,Frame),
     ?assertEqual({ok,op,Op,<<>>},edl_fleet_wire:decode(Frame)),
     ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,Op#{<<"args">> := #{}})),
+    Details = Op#{<<"action">> := <<"peer_details">>},
+    {ok,<<8:16,0:16,_:32,_/binary>> = Extended} = edl_fleet_wire:encode(op,Details),
+    ?assertEqual({ok,op,Details,<<>>},edl_fleet_wire:decode(Extended)),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,Details#{<<"args">> := #{}})),
     ets:new(edl_fleet_nodes,[named_table]),
     try
         ets:insert(edl_fleet_nodes,{Id,#{connected => true,pid => self()}}),
         State = #{requests => #{}},
         ?assertEqual({reply,{error,peer_network_unavailable},State},
             edl_fleet_registry:handle_call({request,Id,op,Op,2000},self(),State)),
+        ?assertEqual({reply,{error,peer_network_unavailable},State},
+            edl_fleet_registry:handle_call({request,Id,op,Details,2000},self(),State)),
         receive {request,op,Op} -> error(sent_to_old_worker) after 0 -> ok end
     after ets:delete(edl_fleet_nodes) end.
 

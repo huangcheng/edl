@@ -251,8 +251,23 @@ by verification. Peer numbers are temporary labels.
 
 A missing or unsupported task returns 404. A connected worker without
 the `peer_network` capability returns 409. An unavailable worker returns
-503. Addresses, client identifiers, tracker URLs and raw errors are
-excluded. Checkpoints and the event stream omit peer lists.
+503. Add `details=true` to this GET to request the following fields on
+worker v0.8.5 or later. Without that option the endpoint stays anonymous.
+Older workers return their existing summary.
+
+| Field | Meaning |
+| --- | --- |
+| `ip` | Numeric peer address, or `null` for a managed Fleet connection or unavailable address. |
+| `client` | Reported software and version when known. A BitTorrent peer ID prefix may identify only the product. |
+| `available`, `units` | Advertised pieces or data parts held and total. Unknown counts are `null`. Equal positive counts indicate a complete source. |
+
+The dashboard requests details when you open the peer panel. Its local
+country index adds a two-letter `country` code for the flag when available.
+Country estimates describe the network address. Software labels and
+availability are peer claims. A full copy does not imply a free upload slot.
+Restrict access to trusted operators. Peer IDs, nicknames, user hashes,
+tracker URLs and raw errors are excluded. Checkpoints and the event stream
+omit peer lists.
 
 ### Private HTTPS downloads
 

@@ -899,7 +899,8 @@ inbound_peer_cap(Dir) ->
     Handshake = fun(Tag) ->
         {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port,
                                      [binary, {packet, raw}, {active, false}], 5000),
-        ok = gen_tcp:send(Sock, edl_bt_wire:encode_handshake(<<0:64>>, InfoHash, binary:copy(<<Tag>>, 20))),
+        ok = gen_tcp:send(Sock, edl_bt_wire:encode_handshake(<<0:40,16#10,0:16>>, InfoHash,
+                                                            <<"-TR4000-",(binary:copy(<<Tag>>,12))/binary>>)),
         {ok, _} = gen_tcp:recv(Sock, 68, 5000),
         Sock
     end,
@@ -909,6 +910,20 @@ inbound_peer_cap(Dir) ->
         S1 = Handshake($C),
         S2 = Handshake($D),
         ok = wait_for_peers(Id, 2, 100),
+        Ext = edl_bt_ext:encode_handshake(#{m => #{},v => <<"Example 1.0">>}),
+        ok = gen_tcp:send(S1,[edl_bt_wire:encode({bitfield,<<16#80>>}),
+                              edl_bt_wire:encode({extended,0,Ext}),
+                              edl_bt_wire:encode({have,1}),edl_bt_wire:encode({have,1})]),
+        {ok,{Local,_}} = inet:sockname(S1),
+        IP = list_to_binary(inet:ntoa(Local)),
+        ok = wait_until(fun() ->
+            {ok,#{rows := Rows}} = edl_engine:peer_details(Id),
+            lists:any(fun(#{ip := Addr,available := 2,units := 3,client := <<"Example 1.0">>}) -> Addr =:= IP;
+                         (_) -> false end,Rows) andalso
+                lists:any(fun(R) -> maps:get(client,R) =:= <<"Transmission">> end,Rows)
+        end,80),
+        {ok,#{rows := Anonymous}} = edl_engine:peer_network(Id),
+        ?assert(lists:all(fun(R) -> not maps:is_key(ip,R) andalso not maps:is_key(client,R) end,Anonymous)),
         S3 = Handshake($E),
         timer:sleep(300),
         ?assertEqual(2, maps:get(peers, edl_engine:status(Id))),
