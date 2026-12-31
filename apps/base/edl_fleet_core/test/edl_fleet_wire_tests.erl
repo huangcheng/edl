@@ -169,3 +169,20 @@ torrent_parts_test() ->
     ?assertEqual({ok,Msg},edl_fleet_wire:assemble(task_start,Start,Complete)),
     [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(torrent_part,maps:merge(First,Bad)))
      || Bad <- [#{<<"size">> => 20000001},#{<<"offset">> => 1},#{<<"data">> => <<>>}]].
+
+history_rpc_test() ->
+    A = #{<<"id">> => binary:copy(<<"a">>,40),<<"name">> => <<"file">>,
+          <<"dir">> => <<"folder">>,<<"size">> => 10},
+    M = #{<<"action">> => <<"check_history">>,<<"ref">> => binary:copy(<<"b">>,32),<<"args">> => A},
+    {ok,<<8:16,0:16,N:32,Data:N/binary>> = Check} = edl_fleet_wire:encode(op,M),
+    ?assertEqual(M,json:decode(Data)),
+    ?assertEqual({ok,op,M,<<>>},edl_fleet_wire:decode(Check)),
+    R = M#{<<"action">> := <<"remove_history">>},
+    Args = A#{<<"proof">> => binary:copy(<<"c">>,64)},
+    Remove = R#{<<"args">> := Args},
+    {ok,Frame} = edl_fleet_wire:encode(op,Remove),
+    ?assertEqual({ok,op,Remove,<<>>},edl_fleet_wire:decode(Frame)),
+    [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,Bad)) ||
+        Bad <- [R,M#{<<"args">> := Args},R#{<<"args">> := Args#{<<"size">> := 0}},
+                R#{<<"args">> := Args#{<<"path">> => <<"other">>}},
+                R#{<<"args">> := Args#{<<"proof">> := <<"bad">>}}]].

@@ -122,6 +122,21 @@ run(<<"start">>,#{<<"type">> := Type, <<"data">> := Data, <<"peers">> := Peers,
                 Error -> Error
             end
     end;
+run(Action,#{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,<<"size">> := Size} = M,_)
+  when Action =:= <<"check_history">>; Action =:= <<"remove_history">> ->
+    Proof = case Action of
+        <<"check_history">> when map_size(M) =:= 4 -> inspect;
+        <<"remove_history">> when map_size(M) =:= 5 -> maps:get(<<"proof">>,M)
+    end,
+    case edl_fleet_fs:history_dir(Dir) of
+        false -> {error,delete_failed};
+        true ->
+            case edl_engine:history_file(Id,Dir,Name,Size,Proof) of
+                {ok,Tag} -> {ok,#{<<"proof">> => Tag}};
+                ok -> {ok,#{<<"history_removed">> => Id}};
+                _ -> {error,delete_failed}
+            end
+    end;
 run(Action,#{<<"id">> := Id} = M,_) ->
     true = edl_fleet_wire:task_id(Id),
     case Action of
@@ -252,6 +267,14 @@ unpack(#{<<"action">> := A},#{<<"result">> := #{<<"files">> := Files}})
         true -> {ok,Files};
         false -> {error,node_unavailable}
     end;
+unpack(#{<<"action">> := <<"check_history">>,<<"args">> := A},
+       #{<<"result">> := #{<<"proof">> := Proof} = M}) when map_size(M) =:= 1 ->
+    case edl_fleet_wire:hex(Proof,64) of
+        true -> {ok,maps:merge(M,maps:with([<<"dir">>,<<"name">>,<<"size">>],A))};
+        false -> {error,delete_failed}
+    end;
+unpack(#{<<"action">> := <<"remove_history">>,<<"args">> := #{<<"id">> := Id}},
+       #{<<"result">> := #{<<"history_removed">> := Id} = M}) when map_size(M) =:= 1 -> ok;
 unpack(#{<<"action">> := <<"remove_files">>, <<"args">> := #{<<"id">> := Id}},
        #{<<"result">> := #{<<"files_removed">> := Id}}) -> ok;
 unpack(#{<<"action">> := <<"remove">>, <<"args">> := #{<<"id">> := Id}},

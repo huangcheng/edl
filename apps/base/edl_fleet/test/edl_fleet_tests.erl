@@ -421,3 +421,37 @@ legacy_peer_network_test() ->
             edl_fleet_registry:handle_call({request,Id,op,Op,2000},self(),State)),
         receive {request,op,Op} -> error(sent_to_old_worker) after 0 -> ok end
     after ets:delete(edl_fleet_nodes) end.
+
+history_receipt_test() ->
+    Dir = filename:absname(<<"test-receipt-",(edl_hex:encode(crypto:strong_rand_bytes(8)))/binary>>),
+    Id = binary:copy(<<"a">>,40),
+    Node = binary:copy(<<"b">>,32),
+    Key = {Node,Id},
+    D = #{<<"id">> => Id,<<"protocol">> => <<"http">>,<<"dir">> => Dir,<<"name">> => <<"data.bin">>,
+          <<"downloaded">> => 4,<<"total_size">> => 4,<<"progress">> => 1.0,<<"state">> => <<"error">>,
+          <<"error">> => <<"node_task_lost">>},
+    Row = D#{digest => edl_fleet_wire:spec_digest(D)},
+    Compact = maps:without([<<"dir">>,<<"name">>,<<"total_size">>,<<"progress">>],Row),
+    [Receipt] = edl_fleet_history:collect([{Key,Row}]),
+    [?assertEqual(none,edl_fleet_history:receipt(Bad)) || Bad <-
+        [Row#{<<"downloaded">> := 3},Row#{<<"chunks">> => 2,<<"done">> => 1},
+         Row#{<<"dir">> := <<"other">>},Row#{placement => #{}},Row#{<<"name">> := <<"..">>},
+         Row#{<<"protocol">> := <<"bittorrent">>},Row#{<<"error">> := <<"checksum">>}]],
+    File = filename:join(Dir,<<"fleet-history.bin">>),
+    try
+        ok = file:make_dir(Dir),
+        ok = edl_fleet_history:save(Dir,[Receipt]),
+        {ok,<<B,Rest/binary>> = Box} = file:read_file(File),
+        ?assertEqual(nomatch,binary:match(Box,[Dir,<<"data.bin">>])),
+        ?assertEqual([{Key,Row}],edl_fleet_history:restore(Dir,[{Key,Compact}])),
+        [begin
+            ?assertEqual([Other],edl_fleet_history:restore(Dir,[Other]))
+         end || Other <- [{{<<"other">>,Id},Compact},{Key,Compact#{digest := <<>>}},
+                          {Key,Compact#{<<"downloaded">> := 3}}]],
+        ok = file:write_file(File,<<(B bxor 1),Rest/binary>>),
+        ?assertEqual([{Key,Compact}],edl_fleet_history:restore(Dir,[{Key,Compact}])),
+        ok = edl_fleet_history:save(Dir,[]),
+        ?assertNot(filelib:is_regular(File))
+    after
+        file:del_dir_r(Dir)
+    end.

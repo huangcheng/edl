@@ -94,6 +94,30 @@ handle_call({placement,Node,Task,Plan},_,S) ->
             {reply,ok,S};
         _ -> {reply,{error,node_unavailable},S}
     end;
+%% Take the path only from this worker's saved snapshot. Dispatch inside
+%% the registry so no start or forget can race the inventory check.
+handle_call({history,Node,Task,Op,Proof},From,#{requests := Requests} = S) ->
+    case {ets:lookup(edl_fleet_tasks,{Node,Task}),ets:lookup(edl_fleet_nodes,Node),
+          ets:lookup(edl_fleet_meta,{expected,Node})} of
+        {[{_,#{<<"error">> := <<"node_task_lost">>} = D}],
+         [{_,#{connected := true,history_files := true,pid := Pid}}],
+         [{_,Present}]} when not is_map_key(Task,Present) ->
+            Args = edl_fleet_history:receipt(D),
+            Busy = lists:any(fun({P,_,_,M}) -> P =:= Pid andalso
+                (not is_map_key(<<"action">>,M) orelse maps:get(<<"action">>,M) =:= <<"remove_history">>)
+            end,maps:values(Requests)),
+            case not Busy andalso is_map(Args) andalso not shared_entry(Node,Task,D) of
+                true ->
+                    A = case Op of check_history -> Args; remove_history -> Args#{<<"proof">> => Proof} end,
+                    Msg = #{<<"ref">> => hex(16),<<"action">> => atom_to_binary(Op),<<"args">> => A},
+                    case edl_fleet_wire:encode(op,Msg) of
+                        {ok,_} -> handle_call({request,Node,op,Msg,10000},From,S);
+                        _ -> {reply,{error,delete_failed},S}
+                    end;
+                false -> {reply,{error,delete_failed},S}
+            end;
+        _ -> {reply,{error,task_changed},S}
+    end;
 %% Forget only a confirmed absence in the current session. A stale dialog
 %% must never dispatch a removal to a re-added task or a different destination.
 handle_call({forget_missing,Id,Task},_,#{requests := Requests} = S) ->
@@ -104,7 +128,8 @@ handle_call({forget_missing,Id,Task},_,#{requests := Requests} = S) ->
         {[{_,#{<<"error">> := <<"node_task_lost">>}}],
          [{_,#{connected := true,pid := Pid} = N}],[{_,Present}]} when not is_map_key(Task,Present) ->
             %% A start or replay can be in flight before the next inventory.
-            case lists:any(fun({P,_,_,M}) -> P =:= Pid andalso not is_map_key(<<"action">>,M) end,
+            case lists:any(fun({P,_,_,M}) -> P =:= Pid andalso
+                (not is_map_key(<<"action">>,M) orelse maps:get(<<"action">>,M) =:= <<"remove_history">>) end,
                            maps:values(Requests)) of
                 true -> {error,task_changed};
                 false -> drop_task(N,Task)
@@ -142,7 +167,10 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
             Busy = [ok || {P,_,_,_} <- maps:values(Requests),P =:= Pid],
             Transferring = is_map_key(parts,Msg) andalso
                 lists:any(fun({P,_,_,M}) -> P =:= Pid andalso is_map_key(parts,M) end,maps:values(Requests)),
-            case Transferring orelse length(Busy) >= 8 orelse map_size(Requests) >= 128 of
+            Removing = Type =:= task_start andalso lists:any(fun({P,_,_,M}) ->
+                P =:= Pid andalso maps:get(<<"action">>,M,none) =:= <<"remove_history">>
+            end,maps:values(Requests)),
+            case Removing orelse Transferring orelse length(Busy) >= 8 orelse map_size(Requests) >= 128 of
                 true -> {reply,{error,node_unavailable},S};
                 false ->
                     R = maps:get(<<"ref">>,Msg),
@@ -492,6 +520,9 @@ request(Id,Action,#{<<"dir">> := null} = Args) when Action =:= task_start; Actio
                 Error -> Error
             end
     end;
+request(Id,Action,{Task,Proof}) when Action =:= check_history; Action =:= remove_history ->
+    try gen_server:call(?MODULE,{history,Id,Task,Action,Proof},10500)
+    catch exit:_ -> {error,node_unavailable} end;
 request(Id,fs_list,Args) when not is_map_key(<<"path">>,Args) ->
     case send_request(Id,fs_list,Args) of
         {ok,Roots} ->
@@ -673,6 +704,14 @@ remember(K,D,_,{command,#{<<"args">> := Args} = Msg,Key})
         false -> D
     end;
 remember(_,D,_,_) -> D.
+
+shared_entry(Node,Id,#{<<"dir">> := Dir,<<"name">> := Name}) ->
+    lists:any(fun
+        ({{_,Other},#{<<"dir">> := D,<<"name">> := N}}) ->
+            Other =/= Id andalso string:casefold(D) =:= string:casefold(Dir)
+                andalso string:casefold(N) =:= string:casefold(Name);
+        (_) -> false
+    end,owned(Node)).
 
 owned(Id) -> ets:match_object(edl_fleet_tasks,{{Id,'_'},'_'}).
 

@@ -834,6 +834,12 @@ See [BEP-19](https://www.bittorrent.org/beps/bep_0019.html),
 
 ## M11 — Distributed fleet: control plane + nodes (Windows enrollment deferred)
 
+Workers from v0.8.3 can check and delete one fully received direct HTTP
+file from History after task loss. The release test restarts both roles
+and exercises stale confirmation, changed files, worker deletion and
+list-only cleanup. See [Fleet recovery](FLEET.md).
+
+
 **Goal:** one fleet of devices running the same release: a control plane
 places downloads on nodes, nodes join over an authenticated mTLS control
 mesh, contribute to public BitTorrent/ed2k swarms, exchange pieces with

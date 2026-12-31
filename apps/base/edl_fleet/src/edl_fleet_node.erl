@@ -88,7 +88,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
           <<"peer_network">> => true, <<"torrent_parts">> => true, <<"http_headers">> => true,
-           <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
+           <<"history_files">> => true, <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
     {ok,_} = edl_fleet_wire:hello(H),
     ok = edl_fleet_session:send(S,hello,H),
     case edl_fleet_session:receive_frame(S,10000) of

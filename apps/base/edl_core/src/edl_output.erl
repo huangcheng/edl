@@ -1,8 +1,8 @@
-%% Only files created exclusively by a live download may be unlinked.
-%% Never reconstruct paths from a URL, a display name or a controller request.
+%% Live deletion requires the original exclusive create. Retired HTTP
+%% downloads have a separate, explicitly confirmed single-file operation.
 -module(edl_output).
 -include_lib("kernel/include/file.hrl").
--export([init/0,open/3,renamed/3,forget/1,delete/2]).
+-export([init/0,open/3,renamed/3,forget/1,delete/2,history_file/5]).
 
 init() ->
     ets:new(edl_outputs,[named_table,public,ordered_set,{write_concurrency,true}]).
@@ -101,3 +101,34 @@ walk(Parent,[Name|Rest],Id) ->
         {ok,Info} when Rest =:= [] -> Id = identity(Info), ok;
         {ok,#file_info{type=directory}} -> walk(P,Rest,Id)
     end.
+
+%% A receipt records a location, not a durable inode. Inspect on the worker
+%% and bind confirmation to the actual entry seen when the dialog opens.
+history_file(Id,Dir,Name,Size,Proof) ->
+    try
+        true = edl_path:host_directory(Dir) andalso edl_path:valid_component(Name),
+        true = is_integer(Size) andalso Size > 0,
+        Path = filename:join(Dir,Name),
+        Fingerprint = fingerprint(Id,Dir,Path,Size),
+        case Proof of
+            inspect -> {ok,Fingerprint};
+            Fingerprint ->
+                Fingerprint = fingerprint(Id,Dir,Path,Size),
+                ok = file:delete(Path)
+        end
+    catch _:_ -> {error,delete_failed} end.
+
+fingerprint(Id,Dir,Path,Size) ->
+    [Root|Parts] = filename:split(Dir),
+    _ = lists:foldl(fun(Part,Parent) ->
+        Child = filename:join(Parent,Part),
+        {ok,#file_info{type = directory}} = file:read_link_info(Child,[raw]),
+        Child
+    end,Root,Parts),
+    Target = key(Path),
+    false = ets:foldl(fun({{_,P},_},Busy) -> Busy orelse key(P) =:= Target end,false,edl_outputs),
+    {ok,#file_info{type=regular,links=1,size=Size,major_device=Dev,
+                   inode=Inode,mtime=Modified,ctime=Changed}} =
+        file:read_link_info(Path,[raw,{time,posix}]),
+    %% The file handle and its metadata never leave the worker.
+    edl_hex:encode(crypto:hash(sha256,term_to_binary({Id,Path,Size,Dev,Inode,Modified,Changed}))).

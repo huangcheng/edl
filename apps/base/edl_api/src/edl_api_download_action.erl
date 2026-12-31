@@ -15,7 +15,8 @@ allowed_methods(Req, State) ->
 resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
     Action = cowboy_req:binding(action, Req),
-    Valid = lists:member(Action, [<<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>]),
+    Valid = lists:member(Action, [<<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>,
+                                  <<"check_history">>, <<"remove_history">>]),
     case Valid andalso edl_api_tasks:resolve(Req,Id) of
         {ok,Owner,_} ->
             {true, Req, State#{owner => Owner,id => Id, action => Action}};
@@ -36,12 +37,16 @@ from_json(Req, State) ->
     case State of
         #{id := Id, action := Action} ->
             Result = case Action of
+                <<"check_history">> -> history(Req,State,Id,check_history);
+                <<"remove_history">> -> history(Req,State,Id,remove_history);
                 <<"forget">> -> edl_api_tasks:run(maps:get(owner,State),Id,forget);
                 <<"remove_files">> -> edl_api_tasks:run(maps:get(owner,State),Id,remove_files);
                 <<"pause">> -> edl_api_tasks:run(maps:get(owner,State),Id,pause);
                 <<"resume">> -> edl_api_tasks:run(maps:get(owner,State),Id,resume)
             end,
             case Result of
+                {ok,#{<<"proof">> := _} = Check} ->
+                    edl_api_json:reply(Req,State,200,Check);
                 ok ->
                     edl_api_json:reply(Req, State, 200, #{<<"ok">> => true});
                 {error, Reason} ->
@@ -52,3 +57,12 @@ from_json(Req, State) ->
             %% callback, so an unknown torrent normally gets a 404 there.
             edl_api_json:reply(Req, State, 404, edl_api_json:error(<<"not found">>))
     end.
+
+history(Req,#{owner := {missing,Node} = Owner},Id,Op) ->
+    Proof = cowboy_req:header(<<"x-edl-file-check">>,Req),
+    case [V || {<<"node">>,V} <- cowboy_req:parse_qs(Req)] of
+        [Node] when Op =:= check_history; byte_size(Proof) =:= 64 ->
+            edl_api_tasks:run(Owner,Id,{history,Op,Proof});
+        _ -> {error,task_changed}
+    end;
+history(_,_,_,_) -> {error,task_changed}.

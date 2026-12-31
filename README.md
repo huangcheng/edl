@@ -363,6 +363,8 @@ which handler owns it.
 | POST | `/api/downloads/:id/remove_files` | Remove the task and files created by it on the owning worker. Supply `?node=` for a particular owner. Returns 409 for unsupported workers or unsafe deletion. |
 | DELETE | `/api/downloads/:id` | Remove a live download and its URL resume state, keeping files. For a confirmed missing Fleet task only the queue record is removed. |
 | POST | `/api/downloads/:id/forget` | Clear a missing Fleet entry. Supply `?node=` to identify its owner. Returns 409 if the task is present or its absence cannot be confirmed. No worker or file operations are performed. |
+| POST | `/api/downloads/:id/check_history?node=:owner` | Ask the original worker to check one fully received, missing HTTP download. Returns its recorded dir, name, size and a file proof. |
+| POST | `/api/downloads/:id/remove_history?node=:owner` | Permanently delete the checked worker file and remove the history entry. Pass the proof as the X-EDL-File-Check header. A stale check or unsafe target returns 409. |
 | GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
 | POST | `/api/downloads/:id/pause` | pause |
 | POST | `/api/downloads/:id/resume` | resume |

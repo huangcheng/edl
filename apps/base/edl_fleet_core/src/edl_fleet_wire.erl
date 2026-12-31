@@ -73,6 +73,16 @@ valid(op,#{<<"ref">> := R,<<"action">> := <<"choose_folder">>,<<"args">> := A} =
     map_size(M) =:= 3 andalso is_map(A) andalso map_size(A) =:= 0 andalso hex(R,32);
 valid(op,#{<<"ref">> := R,<<"action">> := <<"peer_network">>,<<"args">> := #{<<"id">> := Id} = A} = M) ->
     map_size(M) =:= 3 andalso map_size(A) =:= 1 andalso hex(R,32) andalso task_id(Id);
+valid(op,#{<<"ref">> := R,<<"action">> := Action,
+           <<"args">> := #{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,
+                           <<"size">> := Size} = A} = M)
+  when Action =:= <<"check_history">>; Action =:= <<"remove_history">> ->
+    map_size(M) =:= 3 andalso hex(R,32) andalso hex(Id,40) andalso text(Dir,4096)
+        andalso text(Name,255) andalso bytes(Size) andalso Size > 0 andalso
+        case Action of
+            <<"check_history">> -> map_size(A) =:= 4;
+            <<"remove_history">> -> map_size(A) =:= 5 andalso hex(maps:get(<<"proof">>,A,null),64)
+        end;
 valid(op,#{<<"ref">> := R,<<"action">> := <<"remove_files">>,<<"args">> := #{<<"id">> := Id} = A}) ->
     map_size(A) =:= 1 andalso hex(R,32) andalso task_id(Id);
 valid(op,#{<<"ref">> := R, <<"action">> := Action, <<"args">> := M}) ->
@@ -211,6 +221,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       peer_network => maps:get(<<"peer_network">>,Hello,false) =:= true,
                       torrent_parts => maps:get(<<"torrent_parts">>,Hello,false) =:= true,
                       http_headers => maps:get(<<"http_headers">>,Hello,false) =:= true,
+                      history_files => maps:get(<<"history_files">>,Hello,false) =:= true,
                       remove_files => maps:get(<<"remove_files">>,Hello,false) =:= true}};
         false -> {error,invalid_hello}
     end;

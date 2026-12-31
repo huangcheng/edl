@@ -37,3 +37,46 @@ ownership_test() ->
         ets:delete(Table),
         file:del_dir_r(Root)
     end.
+
+history_file_test() ->
+    Table = edl_output:init(),
+    Root = filename:absname(<<"test-history-",(integer_to_binary(erlang:unique_integer([positive])))/binary>>),
+    Name = <<"sample.bin">>,
+    File = filename:join(Root,Name),
+    Other = filename:join(Root,<<"other.bin">>),
+    Run = fun(Proof) -> edl_output:history_file(<<"test">>,Root,Name,4,Proof) end,
+    Error = {error,delete_failed},
+    try
+        ok = file:make_dir(Root),
+        ?assertEqual(Error,Run(inspect)),
+        ok = file:write_file(File,<<"data">>),
+        ?assertEqual(Error,edl_output:history_file(<<"test">>,Root,Name,3,inspect)),
+        ?assertEqual(Error,edl_output:history_file(<<"test">>,Root,<<"../sample.bin">>,4,inspect)),
+        {ok,Tag} = Run(inspect),
+        ?assertEqual(Error,Run(<<"invalid">>)),
+        ?assertEqual(Error,edl_output:history_file(<<"other">>,Root,Name,4,Tag)),
+        {ok,F} = edl_output:open(self(),File,[read,raw,binary]),
+        ok = file:close(F),
+        ?assertEqual(Error,Run(Tag)),
+        edl_output:forget(self()),
+        ok = file:rename(File,Other),
+        case file:make_symlink(Other,File) of
+            ok -> ?assertEqual(Error,Run(inspect)), ok = file:delete(File);
+            {error,_} -> ok
+        end,
+        case file:make_link(Other,File) of
+            ok -> ?assertEqual(Error,Run(inspect)), ok = file:delete(File);
+            {error,_} -> ok
+        end,
+        ok = file:write_file(File,<<"next">>),
+        ok = file:change_time(File,{{2020,1,1},{0,0,0}}),
+        ?assertEqual(Error,Run(Tag)),
+        ?assertEqual({ok,<<"next">>},file:read_file(File)),
+        {ok,NewTag} = Run(inspect),
+        ?assertEqual(ok,Run(NewTag)),
+        ?assertEqual({error,enoent},file:read_file(File)),
+        ?assertEqual({ok,<<"data">>},file:read_file(Other))
+    after
+        ets:delete(Table),
+        file:del_dir_r(Root)
+    end.

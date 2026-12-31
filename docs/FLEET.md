@@ -166,6 +166,23 @@ registry requires a connected member, its current inventory without that
 ID and no pending start on that connection. This operation never dispatches
 a command to the member. The next checkpoint omits the forgotten entry.
 
+For a single missing direct HTTP task with all bytes received, a worker
+advertising `history_files` can also delete the file. The operator
+selects the original node and task. The controller supplies the recorded
+folder, filename and size. The worker checks those details and returns a
+file fingerprint. Confirmation requires the same owner and fingerprint,
+a fresh inventory with no such task, and a regular single-link file
+within the worker's download roots. Live claims and conflicting records
+prevent deletion. Only a matching acknowledgement clears the entry.
+Check the displayed location carefully. The initial check cannot detect a
+same-size replacement made before the dialog opens.
+
+The controller stores up to 256 eligible records in `fleet-history.bin`
+with authenticated encryption and a local `fleet-history.key`. Protect
+both files as sensitive state. Restore requires the matching node, task,
+byte count and destination digest in the compact ledger. Missing or
+invalid history metadata leaves only the ordinary ledger entry.
+
 Remove an adopted task through the control API. A deletion made only on
 the member can appear as `node_task_lost` when the controller receives
 the next inventory. The FTPS release check waits for adoption, deletes

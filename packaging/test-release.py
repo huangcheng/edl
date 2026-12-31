@@ -212,10 +212,12 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         processes.append(proc)
         return proc
 
-    def request(port, path, body=None, method=None, expected=None):
+    def request(port, path, body=None, method=None, expected=None, proof=None):
         conn = http.client.HTTPConnection(host, port, timeout=6)
         try:
             headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+            if proof is not None:
+                headers["X-EDL-File-Check"] = proof
             conn.request(method or ("GET" if body is None else "POST"), "/api/" + path,
                          None if body is None else json.dumps(body), headers)
             response = conn.getresponse()
@@ -655,6 +657,13 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                 second.terminate()
                 second.wait(timeout=15)
                 print("release managed peer transfer passed", flush=True)
+                requests.clear()
+                extra = request(control, "downloads", {
+                    "node": node_id, "url": url.replace("sample.bin", "archive.bin"),
+                })
+                archive = "downloads/" + extra["id"]
+                until(lambda: request(control, archive)["state"] == "completed", "archive transfer")
+                request(control, archive + "/check_history?node=" + node_id, {}, expected=409)
             finally:
                 server.shutdown()
                 thread.join()
@@ -674,6 +683,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
             records = json.loads(content)
             if not any(row["id"] == active and row["state"] == "metadata"
                        and ("replay" in row) == (name == "control") for row in records):
+                return False
+            if not any(row["id"] == extra["id"] and row["state"] == "completed" for row in records):
                 return False
             return any(row["id"] == task["id"] and row["state"] == "completed"
                        and len(row["spec_digest"]) == 64 for row in records)
@@ -703,6 +714,28 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         request(control, active_path + "/forget" + owner, {}, expected=409)
         request(control, target + "/remove_files" + owner, {}, expected=409)
         request(control, target + "/resume" + owner, {}, expected=409)
+        check = archive + "/check_history" + owner
+        remove = archive + "/remove_history" + owner
+        archived = Path(work, "node", "archive.bin")
+        request(control, archive + "/check_history", {}, expected=409)
+        preview = request(control, check, {})
+        if preview["name"] != archived.name or preview["size"] != len(data):
+            raise RuntimeError("release history preview failed")
+        request(control, remove, {}, expected=409)
+        request(control, remove, {}, expected=409, proof="0" * 64)
+        if archived.read_bytes() != data:
+            raise RuntimeError("release history refusal failed")
+        archived.write_bytes(data + b"x")
+        request(control, remove, {}, expected=409, proof=preview["proof"])
+        request(control, check, {}, expected=409)
+        if archived.read_bytes() != data + b"x":
+            raise RuntimeError("release history change detection failed")
+        archived.write_bytes(data)
+        request(control, remove, {}, expected=200, proof=request(control, check, {})["proof"])
+        request(control, archive + owner, expected=404)
+        if archived.exists():
+            raise RuntimeError("release history deletion failed")
+        print("release worker history deletion passed", flush=True)
         request(control, target + "/forget" + owner, {}, expected=200)
         request(control, target + owner, expected=404)
         if Path(work, "node", "sample.bin").read_bytes() != data:

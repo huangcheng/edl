@@ -40,6 +40,21 @@ init([]) ->
 
 %% Keep the session responsive during filesystem checks. Serialize destructive
 %% operations and pin the download process so a re-add cannot be removed.
+handle_call(Op,_,#{history_job := _} = S)
+  when element(1,Op) =:= history_file; element(1,Op) =:= remove_files;
+       element(1,Op) =:= add; element(1,Op) =:= add_url; element(1,Op) =:= add_magnet ->
+    {reply,{error,delete_failed},S};
+handle_call({history_file,Id,Dir,Name,Size,Proof},From,#{config := Config} = S) ->
+    case not maps:is_key(removing,S) andalso not ets:member(?TABLE,Id)
+         andalso edl_path:host_directory(Dir) andalso dir_allowed(Dir,Config) of
+        true ->
+            {Pid,Ref} = spawn_monitor(fun() ->
+                exit({history_result,edl_output:history_file(Id,Dir,Name,Size,Proof)})
+            end),
+            Timer = erlang:send_after(8000,self(),{history_timeout,Ref}),
+            {noreply,S#{history_job => {Ref,From,Pid,Timer}}};
+        false -> {reply,{error,delete_failed},S}
+    end;
 handle_call({remove_files,_},_,#{removing := _} = S) ->
     {reply,{error,delete_failed},S};
 handle_call({Op,Id},_,#{removing := {Id,_,_,_}} = S) when Op =:= resume; Op =:= remove ->
@@ -277,6 +292,18 @@ handle_call(_Other, _From, S) ->
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
+handle_info({history_timeout,Ref},#{history_job := {Ref,_,Pid,_}} = S) ->
+    exit(Pid,kill),
+    {noreply,S};
+handle_info({history_timeout,_},S) -> {noreply,S};
+handle_info({'DOWN',Ref,process,_,Reason},#{history_job := {Ref,From,_,Timer}} = S) ->
+    erlang:cancel_timer(Timer),
+    Result = case Reason of
+        {history_result,R} -> R;
+        _ -> {error,delete_failed}
+    end,
+    gen_server:reply(From,Result),
+    {noreply,maps:remove(history_job,S)};
 handle_info({'DOWN',Ref,process,_,Result},#{removing := {Id,Pid,Ref,From}} = S) ->
     Ready = maps:remove(removing,S),
     {reply,Reply,Next} = case {Result,ets:lookup(?TABLE,Id)} of

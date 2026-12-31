@@ -70,6 +70,9 @@ resolve_control(Id,Filter) ->
 
 run({missing,Owner},Id,Action) when Action =:= remove; Action =:= forget ->
     edl_fleet_registry:call({forget_missing,Owner,Id});
+run({missing,Owner},Id,{history,Op,Proof}) ->
+    edl_fleet_registry:request(Owner,Op,{Id,Proof});
+run(_Owner,_,{history,_,_}) -> {error,task_changed};
 run({missing,_},_,_) -> {error,node_task_lost};
 run(_,_,forget) -> {error,task_changed};
 run({delegated,Owner,Exec},Id,remove_files) ->

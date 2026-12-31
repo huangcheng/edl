@@ -26,14 +26,19 @@ watch(Ref,File,Role,Id,Old) ->
         {'DOWN',Ref,process,_,_} -> ok
     after 500 ->
         Next = try
-            Rows = rows(Role,Id),
-            case Rows =:= Old of
+            {Rows,History} = Current = rows(Role,Id),
+            case Current =:= Old of
                 true -> Old;
                 false ->
                     Tmp = <<File/binary,".tmp">>,
                     ok = file:write_file(Tmp,json:encode(Rows),[sync]),
                     ok = file:rename(Tmp,File),
-                    Rows
+                    case {Role,Old} of
+                        {node,_} -> ok;
+                        {control,{_,History}} -> ok;
+                        _ -> ok = edl_fleet_history:save(filename:dirname(File),History)
+                    end,
+                    Current
             end
         catch _:_ ->
             logger:warning("Fleet task checkpoint failed"),
@@ -43,9 +48,10 @@ watch(Ref,File,Role,Id,Old) ->
     end.
 
 rows(control,_) ->
-    lists:sort([record(Node,D) || {{Node,_},D} <- ets:tab2list(edl_fleet_tasks)]);
+    Items = ets:tab2list(edl_fleet_tasks),
+    {lists:sort([record(Node,D) || {{Node,_},D} <- Items]),edl_fleet_history:collect(Items)};
 rows(node,Id) ->
-    lists:sort([record(Id,D) || D <- maps:values(edl_fleet_ops:snapshots())]).
+    {lists:sort([record(Id,D) || D <- maps:values(edl_fleet_ops:snapshots())]),[]}.
 
 record(Node,#{<<"protocol">> := P} = D) ->
     Base = (row(D))#{<<"node">> => Node, <<"protocol">> => P,
@@ -75,7 +81,7 @@ load(Dir,Nodes) ->
                     maps:update_with(Node,fun(X) -> X+1 end,1,A)
                 end,#{},Rows),
                 true = lists:all(fun(C) -> C =< 256 end,maps:values(Counts)),
-                {ok,Rows}
+                {ok,edl_fleet_history:restore(Dir,Rows)}
         end
     catch _:_ -> {error,invalid_records} end.
 

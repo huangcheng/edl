@@ -3,7 +3,7 @@
 %% filesystem work in a bounded worker, never in a session coordinator.
 -module(edl_fleet_fs).
 -include_lib("kernel/include/file.hrl").
--export([browse/1,browse/2,host_enabled/0,create/2,validate_reply/2]).
+-export([browse/1,browse/2,host_enabled/0,history_dir/1,create/2,validate_reply/2]).
 
 host_enabled() ->
     edl_config:native_worker() andalso application:get_env(edl_fleet,fs_roots,[]) =:= [].
@@ -48,6 +48,15 @@ host_path(B) ->
     %% reached through links are omitted from host listings.
     check(resolve(B) =:= B).
 
+history_dir(Dir) ->
+    try
+        true = edl_path:host_directory(Dir),
+        case host_enabled() of
+            true -> true;
+            false -> within(Dir,download_roots())
+        end
+    catch _:_ -> false end.
+
 create(Parent,Name) ->
     case host_enabled() of
         true -> create_folder(Parent,Name);
@@ -69,7 +78,7 @@ create_folder(Parent,Name) ->
         end
     catch throw:Reason -> {error,Reason}; _:_ -> {error,invalid_path} end.
 
-confined_listing(Path) ->
+download_roots() ->
     Default = absolute(application:get_env(edl_engine,download_dir,<<"./downloads">>)),
     Allowed = application:get_env(edl_engine,allowed_dirs,[]),
     Configured = case application:get_env(edl_fleet,fs_roots,[]) of
@@ -77,7 +86,11 @@ confined_listing(Path) ->
         [] -> Allowed;
         Other -> Other
     end,
-    Pairs = [{absolute(R),resolve(absolute(R))} || R <- Configured],
+    [absolute(R) || R <- Configured].
+
+confined_listing(Path) ->
+    Default = absolute(application:get_env(edl_engine,download_dir,<<"./downloads">>)),
+    Pairs = [{R,resolve(R)} || R <- download_roots()],
     Roots = lists:usort([R || {_,R} <- Pairs]),
     case Path of
         undefined ->
