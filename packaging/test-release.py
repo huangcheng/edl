@@ -547,7 +547,13 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                     request(dst, "downloads", plain)
                     until(lambda: request(dst, item)["state"] == "seeding", "ed2k exchange")
                     owner = other["id"] if dst == reader else node_id
-                    view = until(lambda: request(control, item + "/peers?node=" + owner), "ed2k peer view")
+                    # The two exchanges reuse a file hash and reverse owners.
+                    # Wait for the controller to adopt this destination's new
+                    # task before asking it to route the peer request.
+                    until(lambda: any("downloads/" + row["id"] == item and row["node"] == owner
+                                      and row["state"] == "seeding" and row["name"] == name
+                                      for row in request(control, "downloads")["downloads"]), "ed2k snapshot")
+                    view = request(control, item + "/peers?node=" + owner)
                     if view["protocol"] != "ed2k" or not any(row["received"] == 3 for row in view["rows"]):
                         raise RuntimeError("release ed2k peer view failed")
                     if Path(work, dest, name).read_bytes() != b"abc":
