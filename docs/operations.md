@@ -147,11 +147,11 @@ always requires a code from the worker and a signed-in operator.
 
 **Host downloads folder** is a path on the worker. On Windows, Linux and macOS,
 native and Docker installers expand `~/Downloads` using the home directory of
-the account running setup. Use `~/Downloads/edl` to share only that subfolder.
+the account running setup. Use `~/Downloads/edl` as a dedicated default folder.
 An absolute path also works. Use a dedicated writable
 directory, separate from the application and its private state. This setting
 is used to construct the local command. It is not sent with the pairing
-request. Fleet lists only configured roots and their subdirectories.
+request. The default folder does not limit native worker access.
 The Windows installer opens a folder chooser unless a path or the default
 folder option is selected. Unix installers use the worker's own downloads
 folder when no path is given.
@@ -260,7 +260,29 @@ when publishing the image. This setting overrides archive detection.
 
 ## Additional download locations
 
-In **New download → Browse**, open **This PC** to see drives with shared
+For portable native workers from v0.6.0, pairing authorizes the controller
+to browse and create folders and place downloads under the worker account.
+An upgrade also enables this access. Pair only with a trusted controller.
+Run the worker as a dedicated account or configure explicit
+`edl_fleet.fs_roots` to restrict it. Docker workers stay within their
+configured container paths and mounts.
+
+In **New download → Browse**, select a drive under **This PC** on Windows
+or open the filesystem root on Linux and macOS. Use **Up**, breadcrumbs
+or a pasted absolute path. Select **New folder** to create a directory,
+then **Use this folder**. The worker lists directories only and skips
+symbolic links. Refresh after connecting a drive. Windows shows ready
+drives visible to the worker account. An offline volume or a mapping in
+a different sign-in session may be unavailable.
+
+**Fleet → Delete worker** permanently revokes the enrolled identity.
+It closes the connection and stops new requests. Existing files, software
+and running downloads can remain on the worker. To reconnect, enroll
+a new identity.
+
+### Older workers and shortcuts
+
+On older workers, in **New download → Browse**, open **This PC** to see drives with shared
 folders. Select a drive to browse its locations. Use the breadcrumbs to
 navigate or paste a path under a shared folder. At a shared root, Up
 returns to the drive. Select **Use this folder** for the current download.
@@ -302,7 +324,7 @@ included OTP compiler. It also accepts `-Downloads` with a path instead of
 `--add-folder --downloads` with a path. For a supervised Unix worker,
 include `--foreground` and restart it manually.
 
-Each location grants the worker access to download into that folder and
+Before v0.6.0 each location grants access to download into that folder and
 its subfolders. Keep credentials and unrelated files outside shared
 directories. To withdraw a location, stop the worker, remove its entry
 from the UTF-8 JSON array in `state/download-roots.json`, and start the

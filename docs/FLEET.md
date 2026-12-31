@@ -260,7 +260,15 @@ that node's directories without exposing arbitrary filesystem access.
   `{roots, default_dir}`; with `path` they return
   `{path, parent, entries, truncated}` where an entry is
   `{name, path, dir, size?, mtime?}`, directories first.
-- **Roots.** A node browses only within `edl_fleet.fs_roots`; the default
+- **Native workers.** On portable workers from v0.6.0 without explicit
+  roots, the hello capability `host_filesystem` lets a paired controller
+  request `fs_list` with `host=true`. Roots include ready volumes and
+  shortcuts. Listings contain directories only. The `mkdir` operation
+  accepts an absolute parent `path` and one validated `name` and returns
+  `created` with that name. The worker account controls read and write
+  access. Explicit fleet roots limit browsing and download destinations.
+  Revocation blocks both operations and new task assignments.
+- **Configured roots.** The default request browses only within `edl_fleet.fs_roots`; the default
   is `edl_engine.allowed_dirs` when set, otherwise the node's
   `download_dir`. `path` must be absolute; it is canonicalized (symlinks
   resolved) and rejected unless it stays inside a root. Traversal, symlink

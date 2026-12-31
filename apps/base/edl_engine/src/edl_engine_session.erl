@@ -405,10 +405,18 @@ dir_to_binary(Dir) when is_binary(Dir), byte_size(Dir) > 0 -> {ok, Dir};
 dir_to_binary(Dir) when is_list(Dir), Dir =/= [] -> {ok, unicode:characters_to_binary(Dir)};
 dir_to_binary(_) -> error.
 
-dir_allowed(_Abs, #{allowed_dirs := []}) ->
-    true;
 dir_allowed(Abs, #{allowed_dirs := Roots}) ->
-    lists:any(fun(Root) -> is_within(Abs, Root) end, Roots).
+    case edl_config:native_worker() of
+        true ->
+            %% On portable workers the bootstrap supplies download shortcuts
+            %% in allowed_dirs. Explicit fleet roots still constrain writes.
+            case application:get_env(edl_fleet,fs_roots,[]) of
+                [] -> edl_path:host_directory(Abs);
+                Limits -> lists:any(fun(Root) -> is_within(Abs,Root) end,allowed_dirs(Limits))
+            end;
+        false ->
+            Roots =:= [] orelse lists:any(fun(Root) -> is_within(Abs,Root) end,Roots)
+    end.
 
 %% Both paths are normalised lexically first: filename:absname/1 keeps
 %% ".." components, so a plain component prefix would accept

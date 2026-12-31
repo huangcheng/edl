@@ -61,9 +61,11 @@ errors() -> [update_unavailable,delete_failed,invalid_request,invalid_path,outsi
 fail(Ref,E) -> #{<<"ref">> => Ref, <<"error">> => atom_to_binary(E)}.
 
 run(<<"update">>,Args,_) -> edl_fleet_upgrade:part(Args);
+run(<<"mkdir">>,#{<<"path">> := Path,<<"name">> := Name},_) ->
+    edl_fleet_fs:create(Path,Name);
 run(<<"choose_folder">>,M,_) when map_size(M) =:= 0 -> edl_fleet_picker:choose();
 run(<<"fs_list">>,M,_) ->
-    case edl_fleet_fs:browse(maps:get(<<"path">>,M,undefined)) of
+    case edl_fleet_fs:browse(maps:get(<<"path">>,M,undefined),maps:get(<<"host">>,M,false)) of
         {ok,#{entries := Rows} = Result} ->
             %% Leave room for the envelope. A long directory may hit the
             %% frame limit before the configured entry cap.
@@ -218,6 +220,9 @@ unpack(#{<<"action">> := <<"update">>},#{<<"result">> := #{<<"status">> := Statu
   when map_size(Reply) =:= 1, (Status =:= <<"receiving">> orelse Status =:= <<"restarting">>) ->
     {ok,Reply};
 unpack(#{<<"action">> := <<"update">>},_) -> {error,update_unavailable};
+unpack(#{<<"action">> := <<"mkdir">>,<<"args">> := #{<<"name">> := N}},
+       #{<<"result">> := #{<<"created">> := N} = Reply}) when map_size(Reply) =:= 1 -> {ok,Reply};
+unpack(#{<<"action">> := <<"mkdir">>},_) -> {error,node_unavailable};
 unpack(#{<<"action">> := <<"choose_folder">>},#{<<"result">> := #{<<"path">> := P} = M})
   when map_size(M) =:= 1 ->
     case P of

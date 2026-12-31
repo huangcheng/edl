@@ -98,6 +98,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
         [{_,#{connected := false}}] -> {reply,{error,node_unavailable},S};
+        [{_,N}] when map_get(<<"action">>,Msg) =:= <<"mkdir">>,
+                     not is_map_key(host_filesystem,N) orelse map_get(host_filesystem,N) =/= true ->
+            {reply,{error,unsupported},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"choose_folder">>,
                      not is_map_key(choose_folder,N) orelse map_get(choose_folder,N) =/= true ->
             {reply,{error,unsupported},S};
@@ -412,6 +415,7 @@ request(Id,Action,Args) ->
         remove_files -> {op,Base#{<<"action">> => <<"remove_files">>},30000};
         update -> {op,Base#{<<"action">> => <<"update">>},12000};
         choose_folder -> {op,Base#{<<"action">> => <<"choose_folder">>},55000};
+        mkdir -> {op,Base#{<<"action">> => <<"mkdir">>},5000};
         fs_list -> {op,Base#{<<"action">> => <<"fs_list">>},5000};
         _ -> {op,Base#{<<"action">> => atom_to_binary(Action)},2000}
     end,

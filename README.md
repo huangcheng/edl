@@ -252,7 +252,8 @@ which handler owns it.
 | GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
 | GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported `version`, `install_method` and `platform`, capacity, protocols and labels |
 | POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on an idle, connected member advertising `auto_update`. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
-| GET | `/api/fleet/nodes/:id/fs` | Browse the member's configured roots or supply `?path=` |
+| GET | `/api/fleet/nodes/:id/fs` | Browse configured roots or supply `?path=`. Add `host=true` on a native member advertising `host_filesystem` to list volumes and browse directories under the worker account. |
+| POST | `/api/fleet/nodes/:id/folders` | Create one directory on a connected `host_filesystem` worker. Send `path` (absolute parent) and `name` (one component). Returns 201 with `created` or 409 on conflict. |
 | POST | `/api/fleet/nodes/:id/choose_folder` | Send `{}` to a connected native Windows worker advertising `choose_folder`. The local user approves folders. Returns `{"path":null}` on cancel or the first approved path. Refresh roots to see all grants. See [download locations](docs/operations.md#additional-download-locations). |
 | GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |
 | GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |
@@ -528,6 +529,13 @@ Ambiguous IDs return 409. An unknown target returns 404. A drained,
 offline or full target returns 409. An unreachable member returns 503 for
 actions and its last snapshot shows `node_offline`. Remote payloads must
 fit the 64 KiB control frame after JSON and base64 encoding.
+
+With a portable native worker from v0.6.0, enrollment or upgrading gives
+the controller access to browse directories and place downloads anywhere
+the worker account has permission. Previously shared locations are shortcuts.
+Use a dedicated account, explicit `edl_fleet.fs_roots` or Docker mounts
+to restrict access. Revoking a member disconnects it and prevents rejoining
+with the same identity. It leaves files and local software in place.
 
 The folder picker returns `roots` and `default_dir` without a path.
 An absolute path returns `path`, `parent`, `entries` and `truncated`.

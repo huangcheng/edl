@@ -62,6 +62,8 @@ mesh() ->
                 ?assertEqual(2,count()),
                 ?assertMatch({ok,#{revoked := true,connected := false}},
                              edl_fleet_registry:call({patch,Id,#{<<"revoked">> => true}})),
+                ?assertEqual({error,node_unavailable},edl_fleet_registry:request(Id,fs_list,#{<<"host">> => true})),
+                ?assertEqual({error,node_unavailable},edl_fleet_registry:request(Id,task_start,#{})),
                 stop(PA2),
                 stop(PB),
                 gen_server:stop(Sup),

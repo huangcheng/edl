@@ -12,16 +12,19 @@ init(Req,Mode) ->
     end.
 
 browse(Req,Mode) ->
-    Path = try cowboy_req:parse_qs(Req) of
-        [] -> undefined;
-        [{<<"path">>,Value}] -> Value;
-        _ -> invalid
-    catch _:_ -> invalid end,
+    {Path,Host} = try lists:sort(cowboy_req:parse_qs(Req)) of
+        [] -> {undefined,false};
+        [{<<"path">>,Value}] -> {Value,false};
+        [{<<"host">>,<<"true">>}] when Mode =:= remote -> {undefined,true};
+        [{<<"host">>,<<"true">>},{<<"path">>,Value}] when Mode =:= remote -> {Value,true};
+        _ -> {invalid,false}
+    catch _:_ -> {invalid,false} end,
     Result = case {Mode,edl_fleet:role(),Path} of
         {remote,control,invalid} -> {error,invalid_path};
         {remote,control,_} when is_binary(Path); Path =:= undefined ->
             Args = case Path of undefined -> #{}; _ -> #{<<"path">> => Path} end,
-            edl_fleet_registry:request(cowboy_req:binding(id,Req),fs_list,Args);
+            Query = case Host of true -> Args#{<<"host">> => true}; false -> Args end,
+            edl_fleet_registry:request(cowboy_req:binding(id,Req),fs_list,Query);
         {remote,control,_} -> {error,invalid_path};
         {remote,_,_} -> {error,fleet_disabled};
         _ ->

@@ -3,12 +3,17 @@
 %% filesystem work in a bounded worker, never in a session coordinator.
 -module(edl_fleet_fs).
 -include_lib("kernel/include/file.hrl").
--export([browse/1,validate_reply/2]).
+-export([browse/1,browse/2,host_enabled/0,create/2,validate_reply/2]).
 
-browse(Path) ->
+host_enabled() ->
+    edl_config:native_worker() andalso application:get_env(edl_fleet,fs_roots,[]) =:= [].
+
+browse(Path) -> browse(Path,false).
+
+browse(Path,Host) when is_boolean(Host) ->
     Parent = self(),
     {Pid,Ref} = spawn_monitor(fun() ->
-        Result = try listing(Path) catch throw:Reason -> {error,Reason}; _:_ -> {error,invalid_path} end,
+        Result = try listing(Path,Host andalso host_enabled()) catch throw:Reason -> {error,Reason}; _:_ -> {error,invalid_path} end,
         Parent ! {self(),Result}
     end),
     receive
@@ -20,7 +25,51 @@ browse(Path) ->
         {error,node_unavailable}
     end.
 
-listing(Path) ->
+%% Host browsing is negotiated per request. Legacy clients still receive
+%% the exact shortcut list and configured-root policy they expect.
+listing(undefined,true) ->
+    Default = resolve(absolute(application:get_env(edl_engine,download_dir,<<"./downloads">>))),
+    Volumes = host_volumes(Default),
+    Shortcuts = application:get_env(edl_engine,allowed_dirs,[]),
+    Roots = lists:usort(Volumes ++ [R || R <- Shortcuts,is_binary(R),within(R,Volumes),filelib:is_dir(R)]),
+    {ok,#{roots => Roots,default_dir => case within(Default,Volumes) of true -> Default; false -> null end}};
+listing(B,true) when is_binary(B) ->
+    host_path(B),
+    [Volume|_] = filename:split(B),
+    entries(B,[Volume],true);
+listing(_,true) -> throw(invalid_path);
+listing(Path,false) ->
+    confined_listing(Path).
+
+host_path(B) ->
+    validate(B),
+    check(edl_path:host_directory(B)),
+    %% Keep the spelling returned to the controller stable. Directories
+    %% reached through links are omitted from host listings.
+    check(resolve(B) =:= B).
+
+create(Parent,Name) ->
+    case host_enabled() of
+        true -> create_folder(Parent,Name);
+        false -> {error,unsupported}
+    end.
+
+create_folder(Parent,Name) ->
+    try
+        host_path(Parent),
+        true = edl_path:valid_component(Name),
+        Path = filename:join(Parent,Name),
+        true = byte_size(Path) =< 4096,
+        case file:make_dir(Path) of
+            ok -> {ok,#{<<"created">> => Name}};
+            {error,eexist} -> {error,already_exists};
+            {error,enoent} -> {error,not_found};
+            {error,E} when E =:= eacces; E =:= erofs; E =:= eperm -> {error,outside_roots};
+            _ -> {error,invalid_path}
+        end
+    catch throw:Reason -> {error,Reason}; _:_ -> {error,invalid_path} end.
+
+confined_listing(Path) ->
     Default = absolute(application:get_env(edl_engine,download_dir,<<"./downloads">>)),
     Allowed = application:get_env(edl_engine,allowed_dirs,[]),
     Configured = case application:get_env(edl_fleet,fs_roots,[]) of
@@ -40,8 +89,45 @@ listing(Path) ->
             check(within(B,Roots ++ [A || {A,_} <- Pairs])),
             Canonical = resolve(B),
             check(within(Canonical,Roots)),
-            entries(Canonical,Roots);
+            entries(Canonical,Roots,false);
         _ -> throw(invalid_path)
+    end.
+
+host_volumes(Default) ->
+    case os:type() of
+        {unix,_} -> [<<"/">>];
+        {win32,_} ->
+            %% Drive discovery runs only on the roots request. The command
+            %% is fixed and has no path or other input from the controller.
+            [Fallback|_] = filename:split(Default),
+            try
+                Exe = filename:join([os:getenv("SystemRoot"),"System32","WindowsPowerShell",
+                                     "v1.0","powershell.exe"]),
+                true = filename:pathtype(Exe) =:= absolute,
+                Script = "foreach ($d in [IO.DriveInfo]::GetDrives()) { "
+                         "try { if ($d.IsReady) { [Console]::Write($d.Name[0]) } } catch {} }",
+                Args = ["-NoLogo","-NoProfile","-NonInteractive","-Command",Script],
+                Port = open_port({spawn_executable,Exe},[binary,exit_status,hide,use_stdio,{args,Args}]),
+                Timer = erlang:start_timer(3500,self(),timeout),
+                try lists:usort([Fallback|drive_roots(read_drives(Port,Timer,<<>>))])
+                after erlang:cancel_timer(Timer),catch port_close(Port) end
+            catch _:_ -> [Fallback] end
+    end.
+
+read_drives(Port,Timer,Acc) ->
+    receive
+        {Port,{data,B}} when byte_size(Acc)+byte_size(B) =< 26 ->
+            read_drives(Port,Timer,<<Acc/binary,B/binary>>);
+        {Port,{exit_status,0}} -> Acc;
+        {Port,_} -> <<>>;
+        {timeout,Timer,_} -> Acc
+    end.
+
+drive_roots(Bin) ->
+    Letters = [L || <<L>> <= Bin,(L >= $A andalso L =< $Z) orelse (L >= $a andalso L =< $z)],
+    case length(Letters) =:= byte_size(Bin) of
+        true -> lists:usort([<<L,":/">> || L <- string:lowercase(Letters)]);
+        false -> []
     end.
 
 absolute(P) -> filename:absname(unicode:characters_to_binary(P)).
@@ -87,30 +173,33 @@ walk(Path,[Name|Rest],Left) ->
         _ -> throw(invalid_path)
     end.
 
-entries(Path,Roots) ->
+entries(Path,Roots,Host) ->
     Max = min(5000,max(1,application:get_env(edl_fleet,fs_max_entries,500))),
     case file:list_dir(Path) of
         {ok,Names} ->
             check(resolve(Path) =:= Path),
-            Sample = lists:sublist(Names,Max),
-            Rows = lists:sort(lists:filtermap(fun(Name) -> entry(Path,Name,Roots) end,Sample)),
+            Limit = case Host of true -> min(5000,4*Max); false -> Max end,
+            Sample = lists:sublist(Names,Limit),
+            Found = lists:filtermap(fun(Name) -> entry(Path,Name,Roots,Host) end,Sample),
+            Rows = lists:sublist(lists:sort(Found),Max),
             Up = filename:dirname(Path),
             Parent = case Up =/= Path andalso within(Up,Roots) of true -> Up; false -> null end,
             {ok,#{path => Path,parent => Parent,entries => [E || {_,_,E} <- Rows],
-                  truncated => length(Names) > Max}};
+                  truncated => length(Names) > Limit orelse length(Found) > Max}};
         {error,enoent} -> {error,not_found};
         {error,eacces} -> {error,outside_roots};
         _ -> {error,invalid_path}
     end.
 
-entry(Path,Raw,Roots) ->
+entry(Path,Raw,Roots,Host) ->
     try
         Name = unicode:characters_to_binary(Raw),
         true = edl_path:valid_component(Name),
-        Target = resolve(filename:join(Path,Name)),
+        Child = filename:join(Path,Name),
+        Target = case Host of true -> Child; false -> resolve(Child) end,
         true = within(Target,Roots),
         {ok,#file_info{type = Type}} = file:read_link_info(Target,[raw]),
-        true = Type =:= directory orelse Type =:= regular,
+        true = Type =:= directory orelse (not Host andalso Type =:= regular),
         Dir = Type =:= directory,
         {true,{not Dir,Name,#{name => Name,path => Target,dir => Dir}}}
     catch _:_ -> false end.
@@ -145,6 +234,41 @@ components(B) when is_binary(B),byte_size(B) > 0,byte_size(B) =< 4096 ->
         <<"/",_/binary>> -> ok;
         <<C,":/",_/binary>> when (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z) -> ok
     end,
-    Parts = binary:split(Canonical,<<"/">>,[global,trim]),
+    Parts = case Canonical of
+        <<"/">> -> [<<>>];
+        _ -> binary:split(Canonical,<<"/">>,[global,trim])
+    end,
     true = not lists:member(<<"..">>,Parts) andalso not lists:member(<<".">>,Parts),
     Parts.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+drive_roots_test() ->
+    ?assertEqual([<<$a,$:,$/>>,<<$b,$:,$/>>],drive_roots(<<"BaA">>)),
+    ?assertEqual([],drive_roots(<<"bad!">>)),
+    lists:foreach(fun(Root) ->
+        Child = <<Root/binary,"media">>,
+        Row = #{<<"name">> => <<"media">>,<<"path">> => Child,<<"dir">> => true},
+        M = #{<<"path">> => Root,<<"entries">> => [Row],<<"parent">> => null,<<"truncated">> => false},
+        {ok,M} = validate_reply(Root,M),
+        {ok,_} = validate_reply(Child,M#{<<"path">> := Child,<<"parent">> := Root,<<"entries">> := []})
+    end,[<<"/">>,<<$a,$:,$/>>]).
+
+host_folder_test() ->
+    Path = resolve(absolute("edl-folders-" ++ integer_to_list(erlang:unique_integer([positive])))),
+    ok = file:make_dir(Path),
+    try
+        Name = <<"media">>,
+        {error,unsupported} = create(Path,Name),
+        {error,invalid_path} = create_folder(Path,<<"..">>),
+        {error,invalid_path} = create_folder(Path,<<"a/b">>),
+        {ok,_} = create_folder(Path,Name),
+        {error,already_exists} = create_folder(Path,Name),
+        ok = file:write_file(filename:join(Path,<<"file">>),<<>>),
+        {ok,#{entries := [#{name := Name,dir := true}]} = Listing} = listing(Path,true),
+        {ok,_} = validate_reply(Path,json:decode(iolist_to_binary(json:encode(Listing)))),
+        ?assertNot(edl_path:host_directory(<<"relative">>)),
+        ?assertNot(edl_path:host_directory(filename:join(Path,<<"..">>)))
+    after file:del_dir_r(Path) end.
+-endif.

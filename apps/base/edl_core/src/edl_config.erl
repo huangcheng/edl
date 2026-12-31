@@ -3,7 +3,7 @@
 %% application env key, so sys.config remains the source of defaults.
 -module(edl_config).
 
--export([apply/0, configure_logging/0, to_bootstrap/1, to_host_check/1, fleet_role/0]).
+-export([apply/0, configure_logging/0, to_bootstrap/1, to_host_check/1, fleet_role/0, native_worker/0]).
 
 %% The engine starts before the API. Resolve the role in the common layer
 %% so a controller never binds a peer socket, even briefly during boot.
@@ -16,6 +16,18 @@ fleet_role() ->
         {true,R} when R =:= node; R =:= <<"node">> -> node;
         _ -> error(invalid_fleet_role)
     end.
+
+%% The original portable bootstrap stays installed across application
+%% upgrades. It sets the relative state directory and clears EDL_* before
+%% starting the daemon. Docker uses a different entry point and keeps its
+%% role and installation environment. Never infer trust from a remote hint.
+native_worker() ->
+    fleet_role() =:= node andalso
+    application:get_env(edl_engine,state_dir) =:= {ok,<<"state">>} andalso
+    os:getenv("EDL_WORKER_INSTALL_METHOD") =:= false andalso
+    os:getenv("EDL_ROLE") =:= false andalso
+    code:is_loaded(edl_windows_worker) =/= false andalso
+    is_pid(whereis(edl_fleet_upgrade)).
 
 apply() ->
     lists:foreach(fun apply_one/1, [

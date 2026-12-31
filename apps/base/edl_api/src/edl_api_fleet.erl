@@ -21,6 +21,17 @@ handle(<<"GET">>,nodes,Req) ->
     reply(200,#{role => edl_config:fleet_role(),nodes => edl_fleet_registry:nodes()},Req);
 handle(<<"GET">>,node,Req) -> respond(200,edl_fleet_registry:call({get,cowboy_req:binding(id,Req)}),Req);
 handle(<<"PATCH">>,node,Req) -> body(Req,fun(Map) -> {patch,cowboy_req:binding(id,Req),Map} end,200);
+handle(<<"POST">>,folders,Req) ->
+    Id = cowboy_req:binding(id,Req),
+    request(Req,8192,fun
+        (#{<<"path">> := P,<<"name">> := Name} = M)
+          when map_size(M) =:= 2,is_binary(P),byte_size(P) > 0,byte_size(P) =< 4096 ->
+            case edl_path:valid_component(Name) andalso binary:match(P,<<0>>) =:= nomatch of
+                true -> edl_fleet_registry:request(Id,mkdir,M);
+                false -> {error,invalid_path}
+            end;
+        (_) -> {error,invalid_request}
+    end,201);
 handle(<<"POST">>,choose_folder,Req) ->
     Id = cowboy_req:binding(id,Req),
     request(Req,32,fun

@@ -26,9 +26,15 @@
         "requestBody":{"content":{"application/json":{"schema":{"type":"object","additionalProperties":false}}}},
         "responses":{"200":{"description":"Locally selected path or null on cancel"},"400":{"description":"Invalid request"},"403":{"description":"Folder unavailable"},"404":{"description":"Unsupported worker"},"429":{"description":"Picker busy"},"503":{"description":"Worker unavailable"}}}
     },
+    "/api/fleet/nodes/{id}/folders": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+      "post": {"summary":"Create a directory on a native worker advertising host_filesystem",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["path","name"],"additionalProperties":false,"properties":{"path":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":255}}}}}},
+        "responses":{"201":{"description":"Directory created"},"400":{"description":"Invalid path or name"},"403":{"description":"Access denied"},"404":{"description":"Unsupported worker or missing parent"},"409":{"description":"Name in use"},"503":{"description":"Member unavailable"}}}
+    },
     "/api/fleet/nodes/{id}/fs": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-      "get": {"summary":"Browse a member's roots or list a directory","parameters":[{"name":"path","in":"query","schema":{"type":"string"}}],
+      "get": {"summary":"Browse a member's roots or list a directory","parameters":[{"name":"host","in":"query","description":"Request native directory browsing on a host_filesystem worker","schema":{"type":"boolean","enum":[true]}},{"name":"path","in":"query","schema":{"type":"string"}}],
         "responses":{"200":{"description":"Roots or bounded directory listing"},"400":{"description":"Invalid path"},"403":{"description":"Outside roots"},"404":{"description":"Missing node or directory"},"429":{"description":"Browse rate exceeded"},"503":{"description":"Member unavailable"}}}
     },
     "/api/fleet": {

@@ -76,6 +76,54 @@ if ((Get-EdlJoinFailure 'bad') -notlike 'Enrollment failed.*') { throw 'Invalid 
     assert result.returncode == 0, "Runtime cache or connection diagnostic failed"
 
 
+def check_volumes(erl, package, work):
+    """A second volume must be reachable without a configured shortcut."""
+    import ctypes
+    import string
+
+    used = ctypes.windll.kernel32.GetLogicalDrives()
+    assert used, "Could not enumerate drives"
+    letter = next(c for i, c in reversed(list(enumerate(string.ascii_uppercase)))
+                  if not (used & (1 << i)))
+    volume = letter + ":"
+    storage = work / "storage"
+    storage.mkdir()
+    (storage / "media").mkdir()
+    runtime = work / "runtime"
+    with zipfile.ZipFile(package) as archive:
+        archive.extractall(runtime)
+    probe = """
+    {module,edl_windows_worker} = code:ensure_loaded(edl_windows_worker),
+    ready = edl_fleet_upgrade:boot("state"),
+    ok = application:set_env(edl_fleet,enabled,true),
+    ok = application:set_env(edl_fleet,role,node),
+    ok = application:set_env(edl_engine,state_dir,<<"state">>),
+    Volume = list_to_binary(os:getenv("TEST_VOLUME")),
+    {ok,#{roots := Roots}} = edl_fleet_fs:browse(undefined,true),
+    true = lists:member(Volume,Roots),
+    {ok,#{parent := null,entries := Rows} = Reply} = edl_fleet_fs:browse(Volume,true),
+    {ok,_} = edl_fleet_fs:validate_reply(Volume,json:decode(iolist_to_binary(json:encode(Reply)))),
+    true = lists:any(fun(#{name := N}) -> N =:= <<"media">> end,Rows),
+    {ok,_} = edl_fleet_fs:create(Volume,<<"new">>),
+    ok = application:set_env(edl_fleet,fs_roots,[filename:absname(<<"downloads">>)]),
+    {error,outside_roots} = edl_fleet_fs:browse(Volume,true),
+    {error,unsupported} = edl_fleet_fs:create(Volume,<<"blocked">>),
+    halt(0).
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EDL_")}
+    env["TEST_VOLUME"] = volume.lower() + "/"
+    result = subprocess.run(["subst", volume, str(storage)], capture_output=True, timeout=10)
+    assert not result.returncode, "Could not map test volume"
+    try:
+        result = subprocess.run([erl, "-noshell", "-pa", "ebin", "-eval", probe],
+                                cwd=runtime, env=env, capture_output=True, timeout=30)
+        assert result.returncode == 0 and (storage / "new").is_dir(), "Volume probe failed"
+        assert not (storage / "blocked").exists()
+    finally:
+        result = subprocess.run(["subst", volume, "/D"], capture_output=True, timeout=10)
+        assert not result.returncode, "Could not detach test volume"
+
+
 def check(shell, package):
     erl = shutil.which("erl")
     assert erl
@@ -118,6 +166,8 @@ def check(shell, package):
             refused = subprocess.run(args, capture_output=True, timeout=20)
             assert refused.returncode and (root / "keep").exists()
             check_retry(shell, Path(temp), server.server_port)
+            if os.name == "nt":
+                check_volumes(erl, package, Path(temp))
         finally:
             server.shutdown()
             thread.join()

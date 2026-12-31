@@ -278,6 +278,11 @@ wait_node(N) ->
 
 federation(Id,Path,Url) ->
     {200,#{<<"roots">> := [Root], <<"default_dir">> := Root}} = rest(get,Path++"/fs",#{}),
+    {200,#{<<"roots">> := [Root]}} = rest(get,Path++"/fs?host=true",#{}),
+    {403,_} = rest(get,Path++"/fs?host=true&path="++binary_to_list(uri_string:quote(filename:dirname(Root))),#{}),
+    {404,_} = rest(post,Path++"/folders",#{<<"path">> => Root,<<"name">> => <<"media">>}),
+    {400,_} = rest(post,Path++"/folders",#{<<"path">> => Root,<<"name">> => <<"..">>}),
+    {400,_} = rest(get,Path++"/fs?host=true&host=true",#{}),
     Browse = fun(P) -> rest(get,Path++"/fs?path="++binary_to_list(uri_string:quote(P)),#{}) end,
     {200,#{<<"path">> := Root, <<"entries">> := Entries}} = Browse(Root),
     ?assert(length(Entries) > 0),
