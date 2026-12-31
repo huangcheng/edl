@@ -97,38 +97,13 @@ host_volumes(Default) ->
     case os:type() of
         {unix,_} -> [<<"/">>];
         {win32,_} ->
-            %% Drive discovery runs only on the roots request. The command
-            %% is fixed and has no path or other input from the controller.
+            %% Query the same filesystem and logon session used for downloads.
+            %% Do this only on a roots request, in the bounded browse job.
             [Fallback|_] = filename:split(Default),
-            try
-                Exe = filename:join([os:getenv("SystemRoot"),"System32","WindowsPowerShell",
-                                     "v1.0","powershell.exe"]),
-                true = filename:pathtype(Exe) =:= absolute,
-                Script = "foreach ($d in [IO.DriveInfo]::GetDrives()) { "
-                         "try { if ($d.IsReady) { [Console]::Write($d.Name[0]) } } catch {} }",
-                Args = ["-NoLogo","-NoProfile","-NonInteractive","-Command",Script],
-                Port = open_port({spawn_executable,Exe},[binary,exit_status,hide,use_stdio,{args,Args}]),
-                Timer = erlang:start_timer(3500,self(),timeout),
-                try lists:usort([Fallback|drive_roots(read_drives(Port,Timer,<<>>))])
-                after erlang:cancel_timer(Timer),catch port_close(Port) end
-            catch _:_ -> [Fallback] end
+            lists:usort([Fallback | [Root || Root <- drive_roots(),filelib:is_dir(Root)]])
     end.
 
-read_drives(Port,Timer,Acc) ->
-    receive
-        {Port,{data,B}} when byte_size(Acc)+byte_size(B) =< 26 ->
-            read_drives(Port,Timer,<<Acc/binary,B/binary>>);
-        {Port,{exit_status,0}} -> Acc;
-        {Port,_} -> <<>>;
-        {timeout,Timer,_} -> Acc
-    end.
-
-drive_roots(Bin) ->
-    Letters = [L || <<L>> <= Bin,(L >= $A andalso L =< $Z) orelse (L >= $a andalso L =< $z)],
-    case length(Letters) =:= byte_size(Bin) of
-        true -> lists:usort([<<L,":/">> || L <- string:lowercase(Letters)]);
-        false -> []
-    end.
+drive_roots() -> [<<Letter,$:,$/>> || Letter <- lists:seq($a,$z)].
 
 absolute(P) -> filename:absname(unicode:characters_to_binary(P)).
 
@@ -245,8 +220,7 @@ components(B) when is_binary(B),byte_size(B) > 0,byte_size(B) =< 4096 ->
 -include_lib("eunit/include/eunit.hrl").
 
 drive_roots_test() ->
-    ?assertEqual([<<$a,$:,$/>>,<<$b,$:,$/>>],drive_roots(<<"BaA">>)),
-    ?assertEqual([],drive_roots(<<"bad!">>)),
+    ?assertEqual(26,length(lists:usort(drive_roots()))),
     lists:foreach(fun(Root) ->
         Child = <<Root/binary,"media">>,
         Row = #{<<"name">> => <<"media">>,<<"path">> => Child,<<"dir">> => true},

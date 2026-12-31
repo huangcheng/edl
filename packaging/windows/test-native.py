@@ -93,18 +93,28 @@ def check_volumes(erl, package, work):
     with zipfile.ZipFile(package) as archive:
         archive.extractall(runtime)
     probe = """
+    io:put_chars("bootstrap "),
     {module,edl_windows_worker} = code:ensure_loaded(edl_windows_worker),
     ready = edl_fleet_upgrade:boot("state"),
     ok = application:set_env(edl_fleet,enabled,true),
     ok = application:set_env(edl_fleet,role,node),
     ok = application:set_env(edl_engine,state_dir,<<"state">>),
     Volume = list_to_binary(os:getenv("TEST_VOLUME")),
+    io:put_chars("capability "),
+    true = edl_fleet_fs:host_enabled(),
+    io:put_chars("discovery "),
     {ok,#{roots := Roots}} = edl_fleet_fs:browse(undefined,true),
+    io:put_chars("membership "),
     true = lists:member(Volume,Roots),
+    io:put_chars("listing "),
     {ok,#{parent := null,entries := Rows} = Reply} = edl_fleet_fs:browse(Volume,true),
+    io:put_chars("validation "),
     {ok,_} = edl_fleet_fs:validate_reply(Volume,json:decode(iolist_to_binary(json:encode(Reply)))),
+    io:put_chars("child "),
     true = lists:any(fun(#{name := N}) -> N =:= <<"media">> end,Rows),
+    io:put_chars("creation "),
     {ok,_} = edl_fleet_fs:create(Volume,<<"new">>),
+    io:put_chars("restriction "),
     ok = application:set_env(edl_fleet,fs_roots,[filename:absname(<<"downloads">>)]),
     {error,outside_roots} = edl_fleet_fs:browse(Volume,true),
     {error,unsupported} = edl_fleet_fs:create(Volume,<<"blocked">>),
@@ -115,9 +125,16 @@ def check_volumes(erl, package, work):
     result = subprocess.run(["subst", volume, str(storage)], capture_output=True, timeout=10)
     assert not result.returncode, "Could not map test volume"
     try:
-        result = subprocess.run([erl, "-noshell", "-pa", "ebin", "-eval", probe],
+        # Pass an Erlang source file so Windows argument quoting cannot
+        # change the probe's string literals.
+        (runtime / "probe").write_text(probe, encoding="ascii")
+        run = "file:script(atom_to_list(probe)),halt(1)."
+        result = subprocess.run([erl, "-noshell", "-pa", "ebin", "-eval", run],
                                 cwd=runtime, env=env, capture_output=True, timeout=30)
-        assert result.returncode == 0 and (storage / "new").is_dir(), "Volume probe failed"
+        if result.returncode or not (storage / "new").is_dir():
+            stages = re.findall(rb"(?:bootstrap|capability|discovery|membership|listing|validation|child|creation|restriction) ", result.stdout)
+            step = stages[-1].decode().strip() if stages else "startup"
+            raise RuntimeError(f"Volume probe failed during {step}")
         assert not (storage / "blocked").exists()
     finally:
         result = subprocess.run(["subst", volume, "/D"], capture_output=True, timeout=10)
