@@ -35,6 +35,7 @@ init([]) ->
     },
     ok = ensure_table(),
     edl_output:init(),
+    edl_destination:init(),
     Torrents = rebuild_registry(),
     {ok, #{torrents => Torrents, peer_id => PeerId, config => Config}}.
 
@@ -95,6 +96,7 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
                                                 [#{id => Id,
                                                    metainfo => undefined,
                                                    source => {magnet, Magnet, maps:get(seed_peers, Opts, [])},
+                                                   collision => maps:get(collision,Opts,undefined),
                                                    restore_paused => maps:get(restore_paused, Opts, undefined),
                                                    info_hash => InfoHash,
                                                    topics => maps:with([info_hash_v2, hybrid, web_seeds], Topics),
@@ -240,7 +242,7 @@ handle_call(list, _From, S) ->
     {reply, summaries(), S};
 handle_call({status, Id}, _From, S) ->
     case ets:lookup(?TABLE, {status, Id}) of
-        [{_, Summary}] -> {reply, Summary, S};
+        [{_, Summary}] -> {reply, edl_destination:report(Summary), S};
         [] -> {reply, {error, not_found}, S}
     end;
 handle_call({pause, Id}, _From, S) ->
@@ -497,6 +499,7 @@ child_spec(Id, MI, Dir, Opts, PeerId, Config) ->
                   [#{id => Id,
                      metainfo => MI,
                      source => maps:get(source, Opts),
+                     collision => maps:get(collision,Opts,undefined),
                      restore_paused => maps:get(restore_paused, Opts, undefined),
                      fleet_role => maps:get(fleet_role,Opts,undefined),
                      dir => Dir,
@@ -524,13 +527,14 @@ to_torrent(Id, Action) ->
 summaries() ->
     try
         Rows = ets:match_object(?TABLE, {{status, '_'}, '_'}),
-        lists:sort([Summary || {_, Summary} <- Rows])
+        lists:sort([edl_destination:report(Summary) || {_, Summary} <- Rows])
     catch
         _:_ -> []
     end.
 
 delete_registry(Id) ->
     try
+        edl_destination:forget(ets:lookup_element(?TABLE,Id,2)),
         edl_output:forget(ets:lookup_element(?TABLE,Id,2)),
         ets:delete(?TABLE, Id),
         ets:delete(?TABLE, {status, Id})

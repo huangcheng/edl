@@ -28,6 +28,7 @@ part(_) -> {error,update_unavailable}.
 
 prepare(Dir) ->
     {ok,Tasks} = edl_engine:list(),
+    false = lists:any(fun(T) -> maps:is_key(collision,T) end,Tasks),
     Ids = [I || #{id := I,protocol := bittorrent,state := paused} <- Tasks],
     true = length(Ids) =< 256,
     case Ids of
@@ -45,10 +46,15 @@ collect([],_,Acc) -> Acc;
 collect([Id|Ids],Left,Acc) ->
     [{Id,Pid,bittorrent,_}] = ets:lookup(edl_downloads,Id),
     {ok,{Kind,Raw,Peers},#{dir := Dir,announce := Announce,priorities := P,
-                           limits := Limits,uploaded := Uploaded}} = gen_server:call(Pid,paused_source,2000),
+                           limits := Limits,uploaded := Uploaded} = Settings} = gen_server:call(Pid,paused_source,2000),
     true = byte_size(Raw) =< Left,
     Args = edl_fleet_ops:start_args(atom_to_binary(Kind),Raw,#{dir => Dir,seed_peers => Peers}),
-    Row = Args#{<<"id">> => Id,<<"announce">> => Announce,<<"uploaded">> => Uploaded,
+    Output = case maps:get(output_name,Settings) of
+        undefined -> null;
+        Local -> base64:encode(Local)
+    end,
+    Policy = case maps:get(collision,Settings) of undefined -> null; Mode -> Mode end,
+    Row = Args#{<<"output_name">> => Output,<<"collision">> => Policy,<<"id">> => Id,<<"announce">> => Announce,<<"uploaded">> => Uploaded,
                  <<"outputs">> => edl_output:claims(Pid,owned),
                  <<"priorities">> => [[N,atom_to_binary(V)] || {N,V} <- maps:to_list(P)],
                  <<"limits">> => Limits},
@@ -94,7 +100,15 @@ retire(Dir,N) ->
 restore_row(#{<<"id">> := Id,<<"type">> := Kind,<<"data">> := Data,<<"dir">> := Dir,
               <<"peers">> := Peers,<<"priorities">> := Files,<<"announce">> := Announce,
               <<"limits">> := #{<<"up">> := Up,<<"down">> := Down},<<"uploaded">> := Uploaded} = Row) ->
-    Settings = #{limits => #{up => Up,down => Down},uploaded => Uploaded,
+    Local = case maps:get(<<"output_name">>,Row,null) of
+        null -> undefined;
+        Encoded ->
+            Name = base64:decode(Encoded),
+            true = edl_path:valid_component(Name),
+            Name
+    end,
+    Policy = case maps:get(<<"collision">>,Row,null) of null -> undefined; Mode -> Mode end,
+    Settings = #{output_name => Local,collision => Policy,limits => #{up => Up,down => Down},uploaded => Uploaded,
                  outputs => maps:get(<<"outputs">>,Row,legacy),
                  priorities => maps:from_list([{N,priority(V)} || [N,V] <- Files])},
     Seeds = lists:map(fun([Address,Port]) ->
@@ -201,7 +215,20 @@ paused_restart() ->
                  ok -> ?assertNot(filelib:is_file(Sample));
                  _ -> ?assert(filelib:is_file(Sample)),ok = edl_engine:remove(Id)
              end
-         end || {Tail,Expected} <- [{<<"other">>,{error,delete_unowned}}, {<<0:1024>>,ok}]]
+         end || {Tail,Expected} <- [{<<"other">>,{error,delete_unowned}}, {<<0:1024>>,ok}]],
+        ok = file:write_file(Sample,<<"keep">>),
+        {ok,Id} = edl_engine:add(Torrent,Opts#{collision => <<"keep_both">>}),
+        wait_ready(Id,100),
+        ?assertMatch(#{name := <<"sample (1)">>},edl_engine:status(Id)),
+        ok = edl_engine:pause(Id),
+        ok = prepare(State),
+        ok = edl_engine:remove(Id),
+        ok = restore(State,Node),
+        ok = edl_engine:resume(Id),
+        wait_ready(Id,100),
+        ?assertMatch(#{name := <<"sample (1)">>},edl_engine:status(Id)),
+        ok = edl_engine:remove_files(Id),
+        {ok,<<"keep">>} = file:read_file(Sample)
     after
         application:stop(edl_engine),
         [case V of undefined -> application:unset_env(A,K); {ok,Val} -> application:set_env(A,K,Val) end

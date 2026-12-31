@@ -26,6 +26,7 @@
 %% are present: the `.part` hashes are the source of truth.
 -module(edl_ed2k_download).
 -behaviour(gen_server).
+-include_lib("kernel/include/file.hrl").
 
 -include_lib("edl_ed2k_core/include/edl_ed2k_wire.hrl").
 
@@ -52,6 +53,7 @@
     id :: binary(),
     dir :: binary(),
     name :: binary(),
+    original = undefined,
     size :: non_neg_integer(),
     hash :: binary(),
     aich :: binary() | undefined,
@@ -65,7 +67,8 @@
     hashset = undefined :: tuple() | undefined,
     hashing = false :: boolean(),
     verifying = #{} :: #{non_neg_integer() => true},
-    store :: pid(),
+    selecting = undefined,
+    store :: pid() | undefined,
     store_ref :: reference(),
     have = #{} :: #{non_neg_integer() => true},
     part_done_blocks = #{} :: #{non_neg_integer() => #{non_neg_integer() => true}},
@@ -169,11 +172,25 @@ init(Opts) ->
     case [R || {false, R} <- Cases] of
         [Reason | _] ->
             {stop, Reason};
+        [] when is_binary(map_get(collision,map_get(opts,Opts))) ->
+            Owner = self(),
+            Mode = maps:get(collision,maps:get(opts,Opts)),
+            {_,Ref} = spawn_monitor(fun() ->
+                Resume = filename:join(StateDir,<<Id/binary,".json">>),
+                Result = case resume_name(Resume,Dir,Id,Name,Size,Hash) of
+                    undefined -> edl_destination:select(Owner,Id,Dir,Name,part,Mode);
+                    Previous -> {ok,Previous}
+                end,
+                exit({destination,Result})
+            end),
+            {ok,publish(#state{id = Id,dir = Dir,name = Name,size = Size,hash = Hash,
+                               part_count = edl_ed2k_hash:part_count(Size),engine = true,
+                               selecting = {Ref,Opts},state = checking})};
         [] ->
             {ok, Store} = edl_ed2k_store:start_link(#{dir => Dir, name => Name, size => Size, aich => Aich}),
             StoreRef = erlang:monitor(process, Store),
             {PartPath, _FinalPath} = edl_ed2k_store:paths(Store),
-            Existed = filelib:is_regular(PartPath),
+            Existed = filelib:file_size(PartPath) > 0,
             %% A sub-part file uses its root directly, so a local import
             %% can be checked even when no peer is online.
             Expected = case {Existed,edl_ed2k_hash:hashset_count(Size),maps:get(hashset,Opts,undefined)} of
@@ -218,6 +235,7 @@ init(Opts) ->
                 offer = maps:get(offer,maps:get(opts,Opts,#{}),undefined),
                 hashset = Expected,
                 id = Id, dir = Dir, name = Name, size = Size, hash = Hash,
+                original = maps:get(original,Opts,Name),
                 aich = Aich,
                 share = maps:get(share, Opts, undefined),
                 state_dir = StateDir,
@@ -257,6 +275,8 @@ handle_call(peer_network, _From, S) ->
     {reply,{ok,peer_network(S)},S};
 handle_call(status, _From, S) ->
     {reply, build_status(S), S};
+handle_call(pause, _From, #state{selecting = Pending} = S) when Pending =/= undefined ->
+    {reply,{error,task_changed},S};
 handle_call(pause, _From, S = #state{state = State})
   when State =:= checking; State =:= downloading ->
     withdraw_partial(S),
@@ -307,6 +327,12 @@ handle_cast(publish_status, S) ->
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
+handle_info({'DOWN',Ref,process,_,{destination,{ok,Name}}},#state{selecting = {Ref,Opts}}) ->
+    Options = maps:remove(collision,maps:get(opts,Opts)),
+    {ok,S} = init(Opts#{name => Name,original => maps:get(name,Opts),opts => Options}),
+    {noreply,S};
+handle_info({'DOWN',Ref,process,_,_},#state{selecting = {Ref,_}} = S) ->
+    {noreply,publish(S#state{selecting = undefined,state = error,last_error = invalid_destination})};
 handle_info(Message, S) ->
     {noreply, Next} = on_info(Message, S),
     {noreply, publish(Next)}.
@@ -1152,6 +1178,7 @@ safe_server(Fun) ->
 write_resume(S) ->
     Parts = lists:sort(maps:keys(S#state.have)),
     Doc = #{<<"v">> => 1,
+            <<"original">> => S#state.original,<<"dir">> => S#state.dir,
             <<"id">> => S#state.id,
             <<"name">> => S#state.name,
             <<"size">> => S#state.size,
@@ -1183,6 +1210,20 @@ write_resume(S) ->
 %% The record is untrusted input: only a small, consistent document is
 %% accepted, and its parts list is never trusted (parts come from hashing
 %% the .part file).
+resume_name(Path,Dir,Id,Original,Size,Hash) ->
+    try
+        true = filelib:file_size(Path) =< 1048576,
+        {ok,Bin} = file:read_file(Path),
+        Hex = edl_hex:encode(Hash),
+        #{<<"id">> := Id,<<"name">> := Name,<<"size">> := Size,<<"hash">> := Hex,
+          <<"dir">> := Dir,<<"original">> := Original} = json:decode(Bin),
+        true = edl_path:valid_component(Name),
+        {error,enoent} = file:read_link_info(filename:join(Dir,Name)),
+        {ok,Info} = file:read_link_info(filename:join(Dir,<<Name/binary,".part">>)),
+        #file_info{type=regular,links=1} = Info,
+        Name
+    catch _:_ -> undefined end.
+
 validate_resume(S) ->
     case filelib:file_size(S#state.resume_file) =< 1048576 andalso
          file:read_file(S#state.resume_file) of

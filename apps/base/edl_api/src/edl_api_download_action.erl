@@ -16,7 +16,7 @@ allowed_methods(Req, State) ->
 resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
     Action = cowboy_req:binding(action, Req),
-    Valid = lists:member(Action, [<<"recover">>, <<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>,
+    Valid = lists:member(Action, [<<"keep_both">>, <<"overwrite">>, <<"recover">>, <<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>,
                                   <<"check_history">>, <<"remove_history">>, <<"delete_history">>]),
     case Valid andalso edl_api_tasks:resolve(Req,Id) of
         {ok,Owner,_} ->
@@ -62,6 +62,8 @@ from_json(Req, State) ->
                 <<"remove_history">> -> history(Req,State,Id,remove_history);
                 <<"forget">> -> edl_api_tasks:run(maps:get(owner,State),Id,forget);
                 <<"remove_files">> -> edl_api_tasks:run(maps:get(owner,State),Id,remove_files);
+                <<"keep_both">> -> edl_api_tasks:run(maps:get(owner,State),Id,keep_both);
+                <<"overwrite">> -> edl_api_tasks:run(maps:get(owner,State),Id,overwrite);
                 <<"pause">> -> edl_api_tasks:run(maps:get(owner,State),Id,pause);
                 <<"resume">> -> edl_api_tasks:run(maps:get(owner,State),Id,resume)
             end,

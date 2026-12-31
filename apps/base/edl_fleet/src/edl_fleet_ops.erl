@@ -30,7 +30,7 @@ start_args(Type,Value,Opts) ->
         error -> HTTP
     end,
     Tuned = maps:fold(fun(Key,N,Acc) -> Acc#{atom_to_binary(Key) => N} end,
-                      Options,maps:with([connections,max_retries,http_headers],Opts)),
+                      Options,maps:with([connections,max_retries,http_headers,collision],Opts)),
     WithRole = case maps:get(fleet_role,Opts,undefined) of
         undefined -> Tuned;
         {Role,Id} -> Tuned#{<<"fleet_role">> => [atom_to_binary(Role),Id]}
@@ -56,7 +56,7 @@ execute(#{<<"ref">> := Ref, <<"args">> := Args} = Request,Capacity) ->
         _ -> fail(Ref,too_large)
     end.
 
-errors() -> [update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
+errors() -> [task_changed,collision_unavailable,update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
              delete_busy,delete_unowned,delete_shared,delete_changed,delete_denied,
              already_exists,unsupported,invalid_limits,invalid_url,node_drained,
              node_unavailable,no_node_match,invalid_torrent,invalid_magnet].
@@ -87,7 +87,9 @@ run(<<"start">>,#{<<"type">> := Type, <<"data">> := Data, <<"peers">> := Peers,
             true = not maps:is_key(http_headers,HTTP) orelse Type =:= <<"url">>,
             true = map_size(HTTP) =:= 0 orelse lists:member(protocol(Type,Data),[<<"http">>,<<"https">>])
                 orelse (protocol(Type,Data)=:= <<"ftp">> andalso map_size(maps:with([mirrors,connections,max_retries],HTTP)) =:= 0),
-            Base0 = HTTP#{seed_peers => lists:map(fun peer/1,Peers)},
+            Policy = maps:get(<<"collision">>,Request,undefined),
+            true = Policy =:= undefined orelse edl_destination:valid(Policy),
+            Base0 = HTTP#{seed_peers => lists:map(fun peer/1,Peers),collision => Policy},
             Base = case maps:find(<<"fleet_role">>,Request) of
                 {ok,[<<"proxy">>,Exec]} when Type =:= <<"url">> ->
                     true = edl_fleet_wire:hex(Exec,32),
@@ -142,6 +144,8 @@ run(Action,#{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,<<"size">> := Si
 run(Action,#{<<"id">> := Id} = M,_) ->
     true = edl_fleet_wire:task_id(Id),
     case Action of
+        Choice when Choice =:= <<"keep_both">>; Choice =:= <<"overwrite">> ->
+            changed(edl_destination:resolve(Id,Choice),Id);
         <<"pause">> -> changed(edl_engine:pause(Id),Id);
         <<"resume">> -> changed(edl_engine:resume(Id),Id);
         <<"remove_files">> when map_size(M) =:= 1 ->
@@ -210,8 +214,9 @@ snapshots() ->
     catch error:badarg -> #{} end.
 
 %% Avoid forwarding raw engine error terms or URLs containing credentials.
-summary(D) ->
-    Fields = [id,protocol,name,dir,info_hash,state,progress,pieces,have,downloaded,uploaded,
+summary(Row) ->
+    D = edl_destination:report(Row),
+    Fields = [id,protocol,collision,name,dir,info_hash,state,progress,pieces,have,downloaded,uploaded,
               left,total_size,peers,fleet_peers,download_limit,upload_limit,announce_interval,
               metadata_size,metadata_pieces,metadata_have,info_hash_v2,parts,parts_have,
               upload_rate,download_rate,sources,chunks,mirrors,done,
@@ -286,7 +291,7 @@ unpack(#{<<"action">> := <<"remove">>, <<"args">> := #{<<"id">> := Id}},
        #{<<"result">> := #{<<"removed">> := Id}}) -> ok;
 unpack(#{<<"args">> := Args} = M,#{<<"result">> := #{<<"id">> := Id} = D}) ->
     Action = maps:get(<<"action">>,M,<<"start">>),
-    case lists:member(Action,[<<"start">>,<<"pause">>,<<"resume">>,<<"limits">>]) andalso
+    case lists:member(Action,[<<"start">>,<<"pause">>,<<"resume">>,<<"limits">>,<<"keep_both">>,<<"overwrite">>]) andalso
          maps:get(<<"id">>,Args,Id) =:= Id andalso edl_fleet_wire:summary(D) of
         true -> {ok,D};
         false -> {error,node_unavailable}

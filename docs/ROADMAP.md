@@ -1034,6 +1034,7 @@ for the frame limits and restart behavior.
       for paired native workers. Restart, multiple roots and browser
       navigation passed on a portable host. The Windows task migration and
       rollback use a simulated scheduler in tests.
+- [x] [Worker file name conflicts and dashboard preferences](operations.md#file-name-conflicts)
 - [x] [Worker removal and opt-in file deletion](operations.md#removing-downloads-and-workers)
       with persistent revocation, owner capability checks, exclusive file
       creation tracking, loopback API and browser tests.

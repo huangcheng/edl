@@ -110,6 +110,8 @@ run({delegated,_,Exec},Id,Op) when Op =:= peer_network; Op =:= peer_details -> r
 run({delegated,Owner,_},Id,Action) -> run(Owner,Id,Action);
 run(local,Id,Action) ->
     case Action of
+        keep_both -> edl_destination:resolve(Id,<<"keep_both">>);
+        overwrite -> edl_destination:resolve(Id,<<"overwrite">>);
         pause -> edl_engine:pause(Id);
         resume -> edl_engine:resume(Id);
         remove -> edl_engine:remove(Id);
@@ -140,7 +142,7 @@ run(Node,Id,Action) ->
                 {Node,Row} -> {ok,placed(Node,Row)};
                 false -> {ok,placed(Node,D)}
             end;
-        {ok,_} when Op =:= pause; Op =:= resume -> ok;
+        {ok,_} when Op =:= pause; Op =:= resume; Op =:= keep_both; Op =:= overwrite -> ok;
         Other -> Other
     end.
 
@@ -277,7 +279,12 @@ transfer_id(<<"url">>,URL) ->
 transfer_id(_,_) -> error.
 
 transfer(Type,Data,Opts,#{<<"origin">> := Owner,<<"delegated_to">> := Exec} = Plan,Id) ->
-    Execute = (maps:remove(dir,Opts))#{target => Exec,fleet_role => {executor,Owner}},
+    %% A temporary executor copy is never the user's overwrite target.
+    Remote = case maps:is_key(collision,Opts) of
+        true -> Opts#{collision => <<"keep_both">>};
+        false -> Opts
+    end,
+    Execute = (maps:remove(dir,Remote))#{target => Exec,fleet_role => {executor,Owner}},
     Receive = (maps:remove(seed_peers,Opts))#{target => Owner,fleet_role => {owner,Exec}},
     case start(Type,Data,Execute) of
         {ok,#{<<"id">> := Id}} ->

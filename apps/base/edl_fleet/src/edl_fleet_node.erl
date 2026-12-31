@@ -88,7 +88,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
           <<"host_filesystem">> => edl_fleet_fs:host_enabled(),
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
-          <<"paused_torrents">> => true,
+          <<"collision">> => true, <<"paused_torrents">> => true,
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
           <<"peer_details">> => true, <<"peer_network">> => true, <<"torrent_parts">> => true, <<"http_headers">> => true,
           <<"delete_history">> => true, <<"history_files">> => true,
@@ -104,7 +104,8 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
             Managed = maps:get(managed,Opts,false),
             case Managed of true -> register(edl_fleet_channel,self()); false -> ok end,
             self() ! {refresh,S},
-            try loop(S,#{http_diagnostics => maps:get(<<"http_diagnostics">>,Admission,false),
+            try loop(S,#{collision => maps:get(<<"collision">>,Admission,false),
+                         http_diagnostics => maps:get(<<"http_diagnostics">>,Admission,false),
                          timeout => T*1000, last => now_ms(), capacity => Cap,
                          jobs => #{}, queries => #{}, shared => undefined, managed => Managed,
                          drained => false, buf => <<>>, recent => [], previous => undefined})
@@ -256,8 +257,10 @@ failed(S,R,E) ->
     ok = edl_fleet_session:send(S,op_reply,#{<<"ref">> => R,<<"error">> => E}).
 
 %% Earlier controllers strictly reject unknown snapshot fields.
-compatible(M,#{http_diagnostics := true}) -> M;
 compatible(#{<<"result">> := D} = M,State) -> M#{<<"result">> := compatible(D,State)};
+compatible(#{<<"collision">> := _} = M,#{collision := false} = State) ->
+    compatible(maps:remove(<<"collision">>,M),State);
+compatible(M,#{http_diagnostics := true}) -> M;
 compatible(#{<<"protocol">> := _} = M,_) ->
     maps:without([<<"retry_delay">>,<<"retry_attempt">>,<<"http_issue">>,
                   <<"active_requests">>,<<"connection_limit">>],M);

@@ -303,7 +303,8 @@ finalize_file(S) ->
              Fd -> truncate_fd(Fd, S#state.size), close_fd(Fd), S#state{fd = undefined}
          end,
     S2 = S1#state{finalized = true},
-    case filelib:is_regular(S#state.final_path) of
+    case file:read_link_info(S#state.final_path,[raw]) =/= {error,enoent} andalso
+         not edl_destination:replace_allowed(S#state.output_owner,S#state.final_path) of
         true ->
             {reply, {error, already_exists}, S2};
         false ->

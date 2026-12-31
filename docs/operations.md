@@ -157,6 +157,28 @@ folder option is selected. Unix installers use the worker's own downloads
 folder when no path is given.
 Changing setup options does not move data from an existing worker.
 
+## File name conflicts
+
+Worker v0.8.8 accepts a per-download `collision` option. The dashboard
+stores the default in this browser under **Settings → New download preferences**.
+Use the same selector in **Add download** to change just one task.
+
+- `keep_both` reserves the first available filename or torrent folder.
+  For example, a second `sample.iso` becomes `sample (1).iso`. A multi-file
+  torrent keeps its internal paths, including filenames and subfolders.
+- `overwrite` allows replacing matching files in place and may destroy
+  data before the transfer completes. Use it only for replaceable files.
+- `ask` waits for a choice on the worker. Select **Choose action** in
+  Downloads to keep both, confirm an overwrite or skip the new download.
+- `skip` leaves existing data untouched and keeps a **Skipped** entry.
+
+Pending tasks report `state=paused` and `collision=ask` or `collision=skip`.
+Resolve through `keep_both` or `overwrite`, or remove the queue entry to
+cancel. Resolve pending choices before updating a worker. Pausing and
+resuming an existing task keeps its name. A paused torrent checkpoint
+records the local name separately from the original torrent metadata.
+Re-adding the same active source still returns a duplicate task error.
+
 ## Removing downloads and workers
 
 Removing a download keeps files by default. For one download or a batch,

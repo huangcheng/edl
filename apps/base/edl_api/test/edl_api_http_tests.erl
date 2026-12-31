@@ -81,6 +81,13 @@ ftp_download(Port) ->
             get(Port, "/api/downloads/" ++ binary_to_list(Id)),
         {ok, Data} = file:read_file(filename:join(Dir, Name)),
         {204, _} = delete(Port, "/api/downloads/" ++ binary_to_list(Id)),
+        Fresh = json:encode(#{url => Url,dir => Dir,collision => <<"keep_both">>}),
+        {201,_} = post(Port,"/api/downloads","application/json",Fresh,[]),
+        ok = wait_ftp_complete(Port,Id,200),
+        {200,#{<<"name">> := Second}} = get(Port,"/api/downloads/" ++ binary_to_list(Id)),
+        ?assertNotEqual(Name,Second),
+        {ok,Data} = file:read_file(filename:join(Dir,Second)),
+        {204,_} = delete(Port,"/api/downloads/" ++ binary_to_list(Id)),
         Secure = binary:replace(Url,<<"ftp://">>,<<"ftps://">>),
         {201, #{<<"id">> := SecureId}} = post(Port, "/api/downloads", "application/json",
                                                json:encode(#{url => Secure}), []),
@@ -216,11 +223,48 @@ delete_files(Port,Dir) ->
         {ok,Data} = file:read_file(File),
         {200,_} = get(Port,Path),
         {204,_} = delete(Port,Path),
-        {ok,<<"keep">>} = file:read_file(Other)
+        {ok,<<"keep">>} = file:read_file(Other),
+        collision_http(Port,Url,Folder,Data)
     after
         gen_tcp:close(Listen),
         exit(Server,kill)
     end.
+
+collision_http(Port,Url,Folder,Data) ->
+    Original = filename:join(Folder,<<"file.bin">>),
+    Copy = filename:join(Folder,<<"file (1).bin">>),
+    ok = file:write_file(Original,<<"original">>),
+    Add = fun(Mode) ->
+        post(Port,"/api/downloads","application/json",
+             json:encode(#{url => Url,dir => Folder,collision => Mode}),[])
+    end,
+    {400,_} = Add(<<"unknown">>),
+    {201,#{<<"id">> := Id}} = Add(<<"keep_both">>),
+    Path = "/api/downloads/" ++ binary_to_list(Id),
+    ok = wait_http_complete(Port,Id,100),
+    {ok,Data} = file:read_file(Copy),
+    {ok,<<"original">>} = file:read_file(Original),
+    {204,_} = delete(Port,Path),
+    {201,_} = Add(<<"skip">>),
+    ok = wait_state(Port,Id,<<"paused">>,50),
+    {200,#{<<"collision">> := <<"skip">>}} = get(Port,Path),
+    {204,_} = delete(Port,Path),
+    {201,_} = Add(<<"ask">>),
+    ok = wait_state(Port,Id,<<"paused">>,50),
+    {200,#{<<"collision">> := <<"ask">>}} = get(Port,Path),
+    {ok,<<"original">>} = file:read_file(Original),
+    {200,_} = post(Port,Path ++ "/keep_both","application/json",<<"{}">>,[]),
+    ok = wait_http_complete(Port,Id,100),
+    {200,#{<<"name">> := <<"file (2).bin">>}} = get(Port,Path),
+    {ok,Data} = file:read_file(filename:join(Folder,<<"file (2).bin">>)),
+    {409,_} = post(Port,Path ++ "/overwrite","application/json",<<"{}">>,[]),
+    {204,_} = delete(Port,Path),
+    {201,_} = Add(<<"ask">>),
+    ok = wait_state(Port,Id,<<"paused">>,50),
+    {200,_} = post(Port,Path ++ "/overwrite","application/json",<<"{}">>,[]),
+    ok = wait_http_complete(Port,Id,100),
+    {ok,Data} = file:read_file(Original),
+    {204,_} = delete(Port,Path).
 
 delete_torrent(Port,Dir) ->
     Folder = filename:join(Dir,<<"remove-pack">>),
@@ -240,7 +284,16 @@ delete_torrent(Port,Dir) ->
     ok = file:delete(A),
     {200,_} = Remove(),
     ?assertNot(filelib:is_regular(B)),
-    {404,_} = get(Port,Path).
+    {404,_} = get(Port,Path),
+    ok = file:write_file(A,<<"untouched">>),
+    Copy = json:encode((json:decode(iolist_to_binary(Body)))#{<<"collision">> => <<"keep_both">>}),
+    {201,_} = post(Port,"/api/downloads","application/json",Copy,[]),
+    ok = wait_state(Port,Id,<<"downloading">>,50),
+    {200,#{<<"name">> := <<"pack (1)">>}} = get(Port,Path),
+    ?assert(filelib:is_regular(filename:join([Folder,<<"pack (1)">>,<<"a.bin">>]))),
+    ?assert(filelib:is_regular(filename:join([Folder,<<"pack (1)">>,<<"b.bin">>]))),
+    {200,_} = Remove(),
+    {ok,<<"untouched">>} = file:read_file(A).
 
 http_download(Port) ->
     Data = crypto:strong_rand_bytes(2500000),
@@ -1006,7 +1059,12 @@ ed2k_transfer(Port, Dir) ->
                 ?assertEqual({ok, <<"abc">>}, file:read_file(filename:join(Dir, <<"received.bin">>)))
             after
                 {204, _} = delete(Port, Path)
-            end
+            end,
+            Fresh = json:encode(#{url => Url,dir => Dir,collision => <<"keep_both">>}),
+            {201,_} = post(Port,"/api/downloads","application/json",Fresh,[]),
+            ok = wait_state(Port,Id,<<"seeding">>,100),
+            {ok,<<"abc">>} = file:read_file(filename:join(Dir,<<"received (1).bin">>)),
+            {204,_} = delete(Port,Path)
         after
             edl_ed2k_listen:stop(Listen)
         end

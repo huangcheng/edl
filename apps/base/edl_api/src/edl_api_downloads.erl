@@ -170,6 +170,15 @@ opts_from(Map) when is_map_key(<<"http_headers">>,Map); is_map_key(<<"connection
             end;
         _ -> {error,invalid_http_options}
     end;
+opts_from(#{<<"collision">> := Policy} = Map) ->
+    case edl_destination:valid(Policy) of
+        false -> {error,invalid_collision};
+        true ->
+            case opts_from(maps:remove(<<"collision">>,Map)) of
+                {ok,Opts} -> {ok,Opts#{collision => Policy}};
+                Error -> Error
+            end
+    end;
 opts_from(Map) ->
     DirOpts = case maps:find(<<"dir">>, Map) of
         {ok, Dir} when is_binary(Dir), byte_size(Dir) > 0 -> {ok, #{dir => Dir}};

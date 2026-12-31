@@ -2,11 +2,23 @@
 %% have a separate, explicitly confirmed single-file operation.
 -module(edl_output).
 -include_lib("kernel/include/file.hrl").
--export([init/0,open/3,renamed/3,forget/1,delete/2,delete_checked/2,history_file/5,
+-export([init/0,create/2,open/3,renamed/3,forget/1,delete/2,delete_checked/2,history_file/5,
          claims/2,restore/2]).
 
 init() ->
     ets:new(edl_outputs,[named_table,public,ordered_set,{write_concurrency,true}]).
+
+%% Unlike open/3 a lost create race must never fall back to opening the winner.
+create(Owner,Path) ->
+    case file:open(Path,[write,exclusive,raw,binary]) of
+        {ok,Fd} ->
+            try
+                {ok,Info} = file:read_file_info(Fd,[raw]),
+                ets:insert(edl_outputs,{{Owner,Path},identity(Info)}),
+                ok
+            after file:close(Fd) end;
+        Error -> Error
+    end.
 
 open(Owner,Path,Modes) ->
     case ets:whereis(edl_outputs) of

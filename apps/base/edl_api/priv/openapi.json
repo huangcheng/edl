@@ -114,6 +114,14 @@
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "post": {"summary": "Forget a missing Fleet task without contacting the worker or deleting files", "responses": {"200": {"description": "Forgotten"}, "404": {"$ref": "#/components/responses/NotFound"}, "409":{"description":"Task is present or absence cannot be confirmed"}, "503":{"description":"Controller unavailable"}}}
     },
+    "/api/downloads/{id}/keep_both": {
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
+      "post": {"summary": "Choose a numbered copy", "responses":{"200":{"description":"Decision accepted"},"409":{"description":"No pending choice"},"404":{"$ref":"#/components/responses/NotFound"}}}
+    },
+    "/api/downloads/{id}/overwrite": {
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
+      "post": {"summary": "Confirm overwriting the conflicting file", "responses":{"200":{"description":"Decision accepted"},"409":{"description":"No pending choice"},"404":{"$ref":"#/components/responses/NotFound"}}}
+    },
     "/api/downloads/{id}/remove_files": {
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "post": {"summary": "Remove the task and its exclusively created files on the owner", "responses": {"200": {"description": "Removed"}, "404": {"$ref": "#/components/responses/NotFound"}, "409":{"description":"Deletion refused or failed"}, "503":{"description":"Worker unavailable"}}}
@@ -225,6 +233,7 @@
           "delegate_mode": {"type":"string","enum":["proxy","transfer"]},
           "fetch_back": {"type":"boolean","description":"Only in transfer mode. Defaults to true."},
           "mirrors": {"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","format":"uri"},"description":"HTTP(S) mirror URLs without credentials"},
+          "collision": {"type":"string","enum":["keep_both","overwrite","skip","ask"],"description":"New task file conflict policy. Omission retains legacy resume behavior."},
           "http_headers": {"type":"object","writeOnly":true,"minProperties":1,"maxProperties":7,"additionalProperties":{"type":"string","minLength":1,"maxLength":16384,"pattern":"^[ -~]+$"},"description":"HTTPS GET only. Case-insensitive authorization (Bearer), cookie, accept, accept-language, user-agent, referer and origin. 16 KiB total. Requires an explicit node in control_only. Excluded from sharing and replay."},
           "connections": {"type":"integer","minimum":1,"maximum":16,"description":"Maximum parallel HTTP/HTTPS ranges"},
           "max_retries": {"type":"integer","minimum":0,"maximum":10,"description":"Retries per HTTP probe, stream or range. Zero disables retries."},
@@ -270,6 +279,7 @@
           "active_requests": {"type":"integer","minimum":0,"maximum":16},
           "retry_attempt": {"type":"integer","minimum":1,"maximum":10},
           "retry_delay": {"type":"integer","minimum":1,"maximum":86400,"description":"Scheduled backoff interval in seconds"},
+          "collision": {"type":"string","enum":["ask","skip"],"description":"Waiting for a file conflict decision or skipped."},
           "http_issue": {"type":"string","description":"HTTP status code or safe error category"},
           "chunks": {"type":"integer","description":"Total HTTP chunks, zero for single-stream mode"},
           "done": {"type":"integer","description":"Completed HTTP chunks"},

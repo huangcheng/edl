@@ -90,7 +90,7 @@ valid(op,#{<<"ref">> := R,<<"action">> := <<"remove_files">>,<<"args">> := #{<<"
 valid(op,#{<<"ref">> := R, <<"action">> := Action, <<"args">> := M}) ->
     hex(R,32) andalso is_map(M) andalso
     lists:member(Action,[<<"fs_list">>,<<"pause">>,<<"resume">>,<<"remove">>,
-                         <<"files">>,<<"set_files">>,<<"limits">>]);
+                         <<"files">>,<<"set_files">>,<<"limits">>,<<"keep_both">>,<<"overwrite">>]);
 valid(op_reply,#{<<"ref">> := R, <<"error">> := E} = M) ->
     map_size(M) =:= 2 andalso hex(R,32) andalso text(E,64);
 valid(op_reply,#{<<"ref">> := R, <<"result">> := Result} = M) ->
@@ -181,6 +181,7 @@ summary(#{<<"id">> := Id, <<"protocol">> := P, <<"state">> := State} = M) ->
 summary(_) -> false.
 
 field(K,_) when K =:= <<"id">>; K =:= <<"protocol">>; K =:= <<"state">> -> true;
+field(<<"collision">>,B) -> B =:= <<"ask">> orelse B =:= <<"skip">>;
 field(<<"dir">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
 field(<<"name">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
 field(<<"info_hash">>,B) -> hex(B,40) orelse hex(B,64);
@@ -217,6 +218,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       version => V,protocols => Protocols,
                       install_method => reported(Hello,<<"install_method">>,[<<"native">>,<<"docker">>]),
                       platform => reported(Hello,<<"platform">>,[<<"windows">>,<<"macos">>,<<"linux">>]),
+                      collision => maps:get(<<"collision">>,Hello,false) =:= true,
                       paused_torrents => maps:get(<<"paused_torrents">>,Hello,false) =:= true,
                       auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
                       host_filesystem => maps:get(<<"host_filesystem">>,Hello,false) =:= true,

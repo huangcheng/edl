@@ -57,6 +57,8 @@
     fallback_from = undefined,
     source = undefined,
     restore_outputs = [],
+    collision = undefined,
+    output_name = undefined,
     proof_jobs = #{},
     metainfo :: map(),
     dir :: binary(),
@@ -186,6 +188,7 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         announce_enabled = Announce,
         announce_key = rand:uniform(16#7FFFFFFF),
         source = maps:get(source, Spec, undefined),
+        collision = maps:get(collision,Spec,undefined),
         seed_peers = SeedPeers,
         fleet_role = maps:get(fleet_role,Spec,undefined),
         metainfo = MI,
@@ -195,6 +198,8 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         undefined -> {Base0,erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)};
         #{priorities := Priorities, limits := Limits, uploaded := Uploaded} ->
             {Base0#state{status = paused,priorities = Priorities,limits = Limits,uploaded = Uploaded,
+                         collision = maps:get(collision,Restore,undefined),
+                         output_name = maps:get(output_name,Restore,undefined),
                          restore_outputs = maps:get(outputs,Restore,[])},undefined}
     end,
     SweepTimer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep),
@@ -278,7 +283,7 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
             %% Creating thousands of files and hashing existing data is disk
             %% work: it runs in a monitored worker so neither this process
             %% nor the session blocked in supervisor:start_child waits on it.
-            Readers = start_readers(Storage),
+            Readers = #{},
             State = State1#state{
                 storage = Storage,
                 readers = Readers,
@@ -342,7 +347,7 @@ start_metadata(#state{metadata = #{size := Size, pieces := Pieces}} = S) ->
 
 %% Spawn the resume hash-check worker and remember its monitor.
 start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
-                   restore_outputs = Outputs} = S) ->
+                   restore_outputs = Outputs,id = Id,collision = Policy,output_name = Local} = S) ->
     Parent = self(),
     Cache = case S#state.metadata of
         undefined -> none;
@@ -351,9 +356,23 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
     end,
     {Worker, Ref} = erlang:spawn_monitor(fun() ->
         cache_metadata(Cache),
-        Result = case edl_bt_storage:create_layout(Storage) of
-            ok -> check_outputs(Storage, Hashes, PieceCount, Outputs);
-            {error, _Reason} = Err -> Err
+        #{metainfo := MI,dir := Dir} = Storage,
+        Kind = case maps:get(files,MI) of [{[],_,_}] -> file; _ -> {folder,MI} end,
+        Pick = case Local of
+            undefined -> edl_destination:select(Parent,Id,Dir,maps:get(name,MI),Kind,Policy);
+            _ -> {ok,Local}
+        end,
+        Result = case Pick of
+            {ok,Name} ->
+                %% Keep the wire name intact for metadata exchange and web seeds.
+                {ok,Layout} = edl_bt_storage:new(MI#{name => Name},Dir),
+                Chosen = Layout#{owner => Parent},
+                Parent ! {output_layout,Name,Chosen},
+                case edl_bt_storage:create_layout(Chosen) of
+                    ok -> check_outputs(Chosen,Hashes,PieceCount,Outputs);
+                    Failure -> Failure
+                end;
+            Failure -> Failure
         end,
         Parent ! {hash_check_result, Result}
     end),
@@ -725,6 +744,7 @@ handle_call(paused_source, _From, #state{status = paused, fleet_role = undefined
             source = {_,_,_} = Source} = S) ->
     {reply,{ok,Source,#{dir => S#state.dir,announce => S#state.announce_enabled,
                           priorities => S#state.priorities,limits => S#state.limits,
+                          output_name => S#state.output_name,collision => S#state.collision,
                           uploaded => S#state.uploaded}},S};
 handle_call(delete_readers, _From, #state{status = paused, checking = false, writing = W} = S)
   when map_size(W) =:= 0 ->
@@ -874,6 +894,13 @@ handle_info(connect_seeds, S) ->
         metadata -> maybe_connect(S#state.seed_peers, S);
         _ -> S
     end};
+handle_info({output_layout,Name,Storage}, S) ->
+    Readers = case map_size(S#state.readers) of
+        0 -> start_readers(Storage);
+        _ -> S#state.readers
+    end,
+    {noreply,publish_status(S#state{output_name = Name,storage = Storage,readers = Readers,
+                                    reader_next = maps:keys(Readers)})};
 handle_info({hash_check_result, {ok, {Have, Verified, Bytes}}}, S) ->
     {noreply, handle_hash_check_result(Have, Verified, Bytes, S)};
 handle_info({hash_check_result, {error, Reason}}, #state{id = Id} = S) ->
@@ -1297,9 +1324,9 @@ new_peer(Addr, Ref) ->
       bitfield => 0, am_choking => true, am_interested => false,
       down => 0, up => 0, last_down => 0, last_up => 0, bad => 0}.
 
-files_list(#state{metainfo = MI, priorities = Priorities}) ->
+files_list(#state{metainfo = MI, priorities = Priorities} = S) ->
     Files = maps:get(files, MI),
-    Name = maps:get(name, MI),
+    Name = local_name(S),
     [{Index, case Path of [] -> [Name]; _ -> Path end, Len,
       maps:get(Index, Priorities, normal)}
      || {Index, {Path, Len, _Off}}
@@ -2620,6 +2647,10 @@ peer_row(P,Pending,Count) ->
       choking => maps:get(choking,P),interested => maps:get(interested,P),
       am_choking => maps:get(am_choking,P),am_interested => maps:get(am_interested,P)}.
 
+local_name(#state{output_name = Name}) when is_binary(Name) -> Name;
+local_name(#state{metainfo = #{name := Name}}) -> Name;
+local_name(#state{id = Id}) -> Id.
+
 status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
                   verified = Verified, piece_count = Count, downloaded = D,
                   uploaded = U, left = Left, peers = Peers, error = Error,
@@ -2629,7 +2660,7 @@ status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
     #{
         id => Id,
         protocol => bittorrent,
-        name => (case MI of #{name := N} -> N; _ -> Id end),
+        name => local_name(S),
         info_hash => edl_hex:encode(InfoHash),
         info_hash_v2 => case (case MI of undefined -> S#state.topics; _ -> MI end) of
                             #{info_hash_v2 := V2} -> edl_hex:encode(V2);

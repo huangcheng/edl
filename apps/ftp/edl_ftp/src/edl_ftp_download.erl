@@ -24,6 +24,7 @@
     url :: binary(),
     dir :: binary(),
     file :: binary(),
+    collision = undefined,
     status = connecting :: connecting | downloading | paused | completed | error,
     downloaded = 0 :: non_neg_integer(),
     size = 0 :: non_neg_integer(),
@@ -47,6 +48,7 @@ init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
             File = filename:join(Dir, Name),
             Down = maps:get(max_download_rate, Config, 0),
             S = #state{id = Id, url = Url, dir = Dir, file = File,
+                       collision = maps:get(collision,Opts,undefined),
                        checksum = maps:get(checksum,Opts,undefined),
                        seed = maps:get(seed_to_fleet,Opts,true),
                        offer = maps:get(offer,Opts,undefined),
@@ -117,6 +119,8 @@ handle_info(start, #state{status = downloading} = S) ->
     {noreply, start_worker(S)};
 handle_info(start, S) ->
     {noreply, S};
+handle_info({ftp_output,Pid,File},#state{worker = Pid} = S) ->
+    {noreply,publish(S#state{file = File,collision = undefined})};
 handle_info({ftp_size, Pid, Size}, #state{worker = Pid,status = downloading} = S) ->
     %% announced before the first byte so total_size/progress are right
     %% from the start; a new worker's SIZE wins (the file may have changed)
@@ -183,6 +187,14 @@ stop_worker(#state{worker = Pid} = S) ->
 %% FTP client (worker side)
 %%-----------------------------------------------------------------------------
 
+ftp_transfer(#state{collision = Mode,id = Id,dir = Dir,file = Path} = S, Parent) when Mode =/= undefined ->
+    case edl_destination:select(Parent,Id,Dir,filename:basename(Path),file,Mode) of
+        {ok,Local} ->
+            File = filename:join(Dir,Local),
+            Parent ! {ftp_output,self(),File},
+            ftp_transfer(S#state{file = File,collision = undefined},Parent);
+        {error,Why} -> Parent ! {ftp_error,self(),Why}
+    end;
 ftp_transfer(#state{url = Url} = State, Parent) ->
     case parse_url(Url) of
         {ok, Host, Port, User, Pass, Path} ->

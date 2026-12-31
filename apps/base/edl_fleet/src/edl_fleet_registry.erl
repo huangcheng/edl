@@ -180,6 +180,11 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
         [{_,N}] when is_map_key(parts,Msg),
                      not is_map_key(torrent_parts,N) orelse map_get(torrent_parts,N) =/= true ->
             {reply,{error,torrent_parts_unavailable},S};
+        [{_,N}] when (is_map_key(<<"collision">>,map_get(<<"args">>,Msg)) orelse
+                      map_get(<<"action">>,Msg) =:= <<"overwrite">> orelse
+                      map_get(<<"action">>,Msg) =:= <<"keep_both">>),
+                     not is_map_key(collision,N) orelse map_get(collision,N) =/= true ->
+            {reply,{error,collision_unavailable},S};
         [{_,N}] when Type =:= task_start,is_map_key(<<"http_headers">>,map_get(<<"args">>,Msg)),
                      not is_map_key(http_headers,N) orelse map_get(http_headers,N) =/= true ->
             {reply,{error,headers_unavailable},S};
@@ -762,6 +767,7 @@ recount(#{id := Id} = N) ->
     ok.
 
 update_block([],_) -> false;
+update_block([{_,#{<<"collision">> := _}}|_],_) -> paused;
 update_block([{_,#{<<"state">> := <<"seeding">>}}|_],_) -> seeding;
 update_block([{_,#{<<"state">> := <<"paused">>,<<"protocol">> := <<"bittorrent">>} = D}|Rest],true)
   when not is_map_key(placement,D) -> update_block(Rest,true);

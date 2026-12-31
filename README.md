@@ -377,6 +377,8 @@ which handler owns it.
 | GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
 | POST | `/api/downloads` | add a download (JSON below, raw `.torrent` body, or a magnet link); 409 when it already exists |
 | GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` applies to BitTorrent and ed2k) |
+| POST | `/api/downloads/:id/keep_both` | Resolve a pending name conflict with a numbered copy. Select the owner with `?node=`. Returns 409 if no decision is pending. |
+| POST | `/api/downloads/:id/overwrite` | Explicitly replace matching files for a pending conflict on the selected worker. Returns 409 for a stale decision. |
 | POST | `/api/downloads/:id/remove_files` | Remove the task and its files on the owning worker, skipping missing files. Supply `?node=` for a particular owner. A 409 keeps the entry. Worker v0.8.7 reports `delete_busy`, `delete_unowned`, `delete_shared`, `delete_changed` or `delete_denied` when known. Other failures use `delete_failed`. |
 | DELETE | `/api/downloads/:id` | Remove a live download and its URL resume state, keeping files. For a confirmed missing Fleet task only the queue record is removed. |
 | POST | `/api/downloads/:id/recover?node=<owner>` | Submit only `{"torrent":"<base64>"}` for a missing direct torrent. Checks the info hash and reuses the saved worker and folder. Returns 400 for a mismatch or 409 for a changed assignment. |
@@ -388,6 +390,14 @@ which handler owns it.
 | POST | `/api/downloads/:id/pause` | pause |
 | POST | `/api/downloads/:id/resume` | resume |
 | GET | `/api/events` | Server-Sent Events stream with 15-second keepalives that reset the HTTP idle timeout |
+
+For new JSON downloads, set `collision` to `keep_both`, `ask`, `skip` or
+`overwrite`. The dashboard defaults to `keep_both`. A worker chooses the
+final name, including HTTP response filenames and magnet metadata, before
+writing. See [file conflicts](docs/operations.md#file-name-conflicts).
+Requests without the field retain the existing protocol resume and seeding
+behavior. Older workers return 409 `collision_unavailable` through an
+updated controller when an explicit policy is requested.
 
 Add a BitTorrent download:
 

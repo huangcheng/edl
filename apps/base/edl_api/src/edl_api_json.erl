@@ -28,6 +28,8 @@ download(#{info_hash_v2 := V2} = D) when is_binary(V2) ->
 download(#{} = D) -> common_download(D);
 download(_) -> #{}.
 
+common_download(#{collision := Mode} = D) ->
+    (common_download(maps:remove(collision,D)))#{<<"collision">> => Mode};
 common_download(D) ->
     #{
         <<"id">> => maps:get(id, D),
@@ -87,6 +89,7 @@ status_for(control_only) -> 403;
 status_for(fleet_disabled) -> 503;
 status_for(node_unavailable) -> 503;
 status_for(node_not_found) -> 404;
+status_for(collision_unavailable) -> 409;
 status_for(delete_failed) -> 409;
 status_for(delete_busy) -> 409;
 status_for(delete_unowned) -> 409;

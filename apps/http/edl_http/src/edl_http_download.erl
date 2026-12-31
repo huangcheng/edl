@@ -70,6 +70,8 @@
     offer = undefined,
     verification = #{},
     protocol = http,
+    original = undefined,
+    collision = undefined,
     fresh = true :: boolean()
 }).
 
@@ -109,6 +111,7 @@ init_download(#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts
                         protocol = maps:get(protocol,Opts,http),
                         fetch_from = maps:get(fetch_from,Opts,undefined),
                         seed = maps:get(seed_to_fleet,Opts,true),
+                        original = Name,collision = maps:get(collision,Opts,undefined),
                         name_fixed = maps:is_key(filename, Opts),
                         requested = lists:sublist(lists:uniq(maps:get(mirrors,Opts,[]) -- [Url]),8),
                         checksum = maps:get(checksum,Opts,undefined),
@@ -443,7 +446,7 @@ start_probe(#state{fetch_from = {Provider,Exec},id = Id} = S) ->
     {Pid,Ref} = spawn_opt(fun() ->
         Provider:withdraw(Id),
         Result = wait_for_executor(Provider,Id,Exec,250),
-        Parent ! {probe_result,Token,Result}
+        Parent ! {probe_result,Token,select_output(Parent,Result,S)}
     end,[link,monitor]),
     publish(S#state{provider = Provider,prober = {Ref,Token,Pid},status = connecting,connections = 2,window = 2});
 start_probe(S) ->
@@ -487,7 +490,7 @@ start_probe(S) ->
                 end;
             Error -> Error
         end,
-        Parent ! {probe_result, Token, Result}
+        Parent ! {probe_result, Token, select_output(Parent,Result,S)}
     end, [link, monitor]),
     publish(S#state{provider = Provider,prober = {Ref, Token,Worker}, status = connecting}).
 
@@ -534,6 +537,27 @@ cancel_prober(#state{prober = {Ref,_,Pid}}) ->
 demonitor_ref(undefined) -> ok;
 demonitor_ref(Ref) -> erlang:demonitor(Ref, [flush]), ok.
 
+%% The probe worker sees Content-Disposition before opening any output.
+select_output(Parent,{ok,Headers,_,_,_} = Result,#state{collision = Policy,fresh = true,
+              id = Id,dir = Dir,verification = V} = S) when Policy =/= undefined ->
+    Proposed = apply_disposition(Headers,S),
+    {Kind,Name} = case V of
+        #{display_name := Display} -> {part,Display};
+        _ -> {file,filename:basename(Proposed#state.file)}
+    end,
+    case edl_destination:select(Parent,Id,Dir,Name,Kind,Policy) of
+        {ok,Local} -> {selected,Local,Result};
+        {error,_} = Error -> Error
+    end;
+select_output(_,Result,_) -> Result.
+
+handle_probe_result({selected,Local,Result}, #state{dir = Dir,verification = V} = S) ->
+    {Base,Next} = case V of
+        #{finalizer := {Module,Spec}} ->
+            {<<Local/binary,".part">>,V#{display_name => Local,finalizer => {Module,Spec#{name => Local}}}};
+        _ -> {Local,V}
+    end,
+    handle_probe_result(Result,S#state{file = filename:join(Dir,Base),verification = Next,fresh = false});
 handle_probe_result({ok,Headers,_,_,_} = Result,#state{verification = #{expected_size := Size}} = S) ->
     case resource_size(Headers) =:= Size of
         false -> publish(fail(S,manifest_mismatch));
@@ -996,13 +1020,18 @@ stop_workers(#state{workers = Workers} = S) ->
 %% State / status
 %%-----------------------------------------------------------------------------
 
-load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
+load_state(#state{state_file = StateFile, url = Url, file = Original} = S) ->
     case file:read_file(StateFile) of
         {ok, Bin} when byte_size(Bin) =< 16777216 ->
             try
                 Decoded = json:decode(Bin),
                 #{<<"url_hash">> := Hash, <<"file">> := File,
                   <<"size">> := Size, <<"validator">> := Validator} = Decoded,
+                true = is_binary(File) andalso (File =:= Original orelse
+                    (S#state.collision =/= undefined andalso S#state.verification =:= #{} andalso
+                     filename:dirname(File) =:= S#state.dir andalso
+                     edl_path:valid_component(filename:basename(File)) andalso
+                     maps:get(<<"original">>,Decoded,undefined) =:= filename:basename(Original))),
                 From = case S#state.fetch_from of {_,Exec} -> Exec; _ -> undefined end,
                 true = maps:get(<<"delegated_from">>,Decoded,undefined) =:= From,
                 true = maps:get(<<"private_request">>,Decoded,false) =:= (map_size(S#state.headers)>0),
@@ -1010,7 +1039,7 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
                 true = Hash =:= url_hash(Url) andalso is_binary(Validator)
                        andalso is_integer(Size) andalso Size >= 0,
                 {Done,D} = edl_http_chunks:restore(Decoded,Size,filelib:file_size(File),S#state.connections),
-                S#state{size = Size, validator = Validator, fresh = false,
+                S#state{file = File, size = Size, validator = Validator, fresh = false,
                         fleet_key = maps:get(<<"fleet_key">>,Decoded,undefined),
                         chunks = maps:get(<<"chunks">>,Decoded,0),done = Done, downloaded = D}
             catch
@@ -1020,6 +1049,7 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
             S
     end.
 
+persist(#state{fresh = true,collision = Mode} = S) when Mode =/= undefined -> S;
 persist(#state{state_file = StateFile, url = Url, file = File, size = Size,
                validator = Validator, done = Done, downloaded = Downloaded} = S) ->
     Version = case S#state.chunks of
@@ -1035,6 +1065,7 @@ persist(#state{state_file = StateFile, url = Url, file = File, size = Size,
         _ -> Meta
     end,
     Bin = json:encode(Record#{
+        <<"original">> => S#state.original,
         <<"url_hash">> => url_hash(Url),
         <<"private_request">> => map_size(S#state.headers)>0,
         <<"file">> => File,
