@@ -223,6 +223,27 @@ use comma-separated `host:port` entries),
 See [docs/operations.md](docs/operations.md) for service installation and
 remote-console usage.
 
+### Private HTTPS downloads
+
+For a GET that requires login, send `http_headers` as a JSON object in
+`POST /api/downloads`. Supported names are `authorization` (Bearer only),
+`cookie` (name/value pairs), `accept`, `accept-language`, `user-agent`,
+`referer` and `origin`. Names are case insensitive. Values must be
+printable ASCII, up to 16 KiB combined. Use a trusted HTTPS connection to
+the API. The source must be an HTTPS URL without embedded credentials.
+
+On a dedicated controller, set `node` explicitly. Select a trusted worker
+advertising `http_headers` (0.7.0 or later). Unsupported workers return
+409 before dispatch. Label selection, delegated downloads, mirrors and
+Fleet sharing are unavailable with private headers.
+
+The worker applies the headers to HEAD, GET, byte ranges and retries.
+It follows up to five HTTPS redirects and permanently drops imported
+headers on the first change of host or port. If HEAD returns 403, 405
+or 501, the worker tries a sequential GET. Status omits the source URL
+and headers. Credentials stay in memory for the task and are excluded
+from checkpoints and automatic replay. Resubmit after a worker restart.
+
 ### HTTP retries and connection limits
 
 The optional HTTP/HTTPS creation fields `connections` (1–16) and
@@ -566,8 +587,12 @@ execution and merges member snapshots with its own downloads.
 Use `?node=<owner-id>` for detail, files, pause, resume, limits and removal.
 Ambiguous IDs return 409. An unknown target returns 404. A drained,
 offline or full target returns 409. An unreachable member returns 503 for
-actions and its last snapshot shows `node_offline`. Remote payloads must
-fit the 64 KiB control frame after JSON and base64 encoding.
+actions and its last snapshot shows `node_offline`. Workers advertising
+`torrent_parts` (0.7.0 or later) accept torrents larger than a single
+64 KiB control frame. The encoded torrent is limited to 20,000,000 bytes
+and the complete API request must fit `edl_api.max_body`. Older workers
+return 409 for multipart starts. Resubmit a multipart torrent if the
+worker restarts and reports it missing.
 
 With a portable native worker from v0.6.0, enrollment or upgrading gives
 the controller access to browse directories and place downloads anywhere

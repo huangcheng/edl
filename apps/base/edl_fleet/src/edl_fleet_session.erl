@@ -100,11 +100,20 @@ frames(S,Id,Buf,Last) ->
 bad_frame(S) ->
     send(S,error,#{<<"code">> => <<"invalid_frame">>,<<"message">> => <<"Invalid control frame">>}).
 
+send(S,task_start,#{parts := Data,<<"ref">> := R} = Payload) ->
+    ok = send_parts(S,R,Data,0),
+    send(S,task_start,maps:remove(parts,Payload));
 send(S,Type,Payload) ->
     case edl_fleet_wire:encode(Type,Payload) of
         {ok,B} -> ssl:send(S,B);
         Error -> Error
     end.
+
+send_parts(_,_,Data,Offset) when Offset =:= byte_size(Data) -> ok;
+send_parts(S,R,Data,Offset) ->
+    {Next,Part} = edl_fleet_wire:torrent_part(R,Data,Offset),
+    ok = send(S,torrent_part,Part),
+    send_parts(S,R,Data,Next).
 
 receive_frame(S,Timeout) ->
     End = now_ms()+Timeout,

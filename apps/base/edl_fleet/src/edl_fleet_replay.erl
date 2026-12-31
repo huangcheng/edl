@@ -25,7 +25,8 @@ aad({Node,Task},Digest) ->
                  binary:encode_hex(crypto:hash(sha256,Policy))]).
 
 seal(Key,Assignment,#{digest := Digest,<<"dir">> := Dir} = D,Args)
-  when is_binary(Key),not is_map_key(<<"fleet_role">>,Args) ->
+  when is_binary(Key),not is_map_key(<<"fleet_role">>,Args),not is_map_key(<<"http_headers">>,Args),
+       not is_map_key(<<"torrent_size">>,Args) ->
     %% Pin the original resolved destination even when the member's
     %% default directory has changed since the initial assignment.
     Start = Args#{<<"dir">> => Dir},
@@ -45,7 +46,8 @@ open(Key,Assignment,Digest,Encoded) when is_binary(Key) ->
         Plain = crypto:crypto_one_time_aead(aes_256_gcm,Key,IV,Cipher,
                                              aad(Assignment,Digest),Tag,false),
         Args = json:decode(Plain),
-        true = fits(Args) andalso not maps:is_key(<<"fleet_role">>,Args),
+        true = fits(Args) andalso not maps:is_key(<<"fleet_role">>,Args)
+            andalso not maps:is_key(<<"http_headers">>,Args) andalso not maps:is_key(<<"torrent_size">>,Args),
         {ok,Args}
     catch _:_ -> error end;
 open(_,_,_,_) -> error.

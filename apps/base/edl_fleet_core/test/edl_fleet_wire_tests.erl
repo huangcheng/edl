@@ -144,3 +144,28 @@ update_test() ->
      || Bad <- [#{<<"offset">> => -1},#{<<"size">> => 2097153},#{<<"data">> => <<"x">>},
                 #{<<"sha256">> => <<"bad">>},#{<<"path">> => <<"other">>}]],
     ?assertMatch({error,invalid_payload},edl_fleet_wire:encode(op,M#{<<"other">> => true})).
+
+torrent_parts_test() ->
+    R = binary:copy(<<"a">>,32),
+    Data = base64:encode(crypto:strong_rand_bytes(84000)),
+    Msg = #{<<"ref">> => R,<<"args">> => #{<<"type">> => <<"torrent">>,<<"data">> => Data}},
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(task_start,Msg)),
+    {ok,Start,Data} = edl_fleet_wire:torrent_start(Msg),
+    {60000,First} = edl_fleet_wire:torrent_part(R,Data,0),
+    {End,Last} = edl_fleet_wire:torrent_part(R,Data,60000),
+    ?assertEqual(byte_size(Data),End),
+    [begin
+        {ok,<<28:16,0:16,N:32,B:N/binary>> = Frame} = edl_fleet_wire:encode(torrent_part,Part),
+        ?assert(N =< 65536),
+        ?assertEqual(Part,json:decode(B)),
+        ?assertEqual({ok,torrent_part,Part,<<>>},edl_fleet_wire:decode(Frame))
+     end || Part <- [First,Last]],
+    ?assertEqual(error,edl_fleet_wire:assemble(torrent_part,Last,undefined)),
+    {more,S} = edl_fleet_wire:assemble(torrent_part,First,undefined),
+    ?assertEqual(error,edl_fleet_wire:assemble(task_start,Start,S)),
+    ?assertEqual(error,edl_fleet_wire:assemble(torrent_part,First,S)),
+    {more,Complete} = edl_fleet_wire:assemble(torrent_part,Last,S),
+    ?assertEqual(error,edl_fleet_wire:assemble(task_start,Start#{<<"ref">> := binary:copy(<<"f">>,32)},Complete)),
+    ?assertEqual({ok,Msg},edl_fleet_wire:assemble(task_start,Start,Complete)),
+    [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(torrent_part,maps:merge(First,Bad)))
+     || Bad <- [#{<<"size">> => 20000001},#{<<"offset">> => 1},#{<<"data">> => <<>>}]].

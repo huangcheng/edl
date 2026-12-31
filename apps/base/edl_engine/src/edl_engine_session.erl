@@ -9,12 +9,15 @@
 -behaviour(gen_server).
 
 -export([start_link/0]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3, format_status/1]).
 
 -define(TABLE, edl_downloads).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+
+%% Incoming add requests may carry private HTTP headers.
+format_status(Status) -> maps:without([message,reason,log],Status).
 
 init([]) ->
     PeerId = edl_bt_peer_id:encode(crypto:strong_rand_bytes(12)),

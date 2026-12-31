@@ -839,6 +839,12 @@ Working design, message shapes and delivery order:
 [docs/FLEET.md](FLEET.md). Depends on M4 and M6 (both done); the ed2k
 fleet path uses M8.
 
+Worker 0.7.0 adds negotiated support for multipart torrent placement
+and private HTTPS request headers. The release test covers a large
+generated torrent, a retried range, same-origin redirects and removal
+of headers on a change of origin. See the [control protocol](FLEET.md)
+for the frame limits and restart behavior.
+
 ### Spec
 
 **1. Roles**

@@ -1,12 +1,15 @@
 %% docs/FLEET.md section 13.1. Reserved types remain errors until a
 %% handler can enforce their payload contract. No atom creation from JSON.
 -module(edl_fleet_wire).
--export([encode/2,decode/1,hello/1,labels/1,hex/2,artifact/1,select/3,task_id/1,summary/1,spec_digest/1]).
+-export([encode/2,decode/1,hello/1,labels/1,hex/2,artifact/1,select/3,task_id/1,summary/1,spec_digest/1,
+         torrent_start/1,torrent_part/3,assemble/3]).
 
 -define(MAX,65536).
+-define(PART,60000).
+-define(MAX_TORRENT,20000000).
 -define(TYPES,[{hello,1},{admitted,2},{rejected,3},{ping,4},{pong,5},
                {task_start,6},{op,8},{op_reply,9},{snapshot,10},{event,11},
-               {task_list,12},{drain,13},{undrain,14},{peers,15},{authorize,16},{error,17},{relay_open,24},{relay_ready,25}]).
+               {task_list,12},{drain,13},{undrain,14},{peers,15},{authorize,16},{error,17},{relay_open,24},{relay_ready,25},{torrent_part,28}]).
 
 encode(Type,Payload) ->
     case lists:keyfind(Type,1,?TYPES) of
@@ -45,6 +48,13 @@ valid(admitted,#{<<"session_id">> := Id,<<"heartbeat_interval">> := I,<<"heartbe
     text(Id,64) andalso is_integer(I) andalso I > 0 andalso is_integer(T) andalso T > I andalso T =< 300;
 valid(rejected,#{<<"reason">> := Reason}) -> text(Reason,64);
 valid(error,#{<<"code">> := Code,<<"message">> := Msg}) -> text(Code,64) andalso text(Msg,256);
+valid(torrent_part,#{<<"ref">> := R,<<"offset">> := Offset,<<"size">> := Size,
+                     <<"data">> := Data} = M) ->
+    map_size(M) =:= 4 andalso hex(R,32) andalso is_integer(Size) andalso Size > 0
+        andalso Size =< ?MAX_TORRENT andalso is_integer(Offset) andalso Offset >= 0
+        andalso Offset < Size andalso Offset rem ?PART =:= 0 andalso is_binary(Data)
+        andalso byte_size(Data) =:= min(?PART,Size-Offset)
+        andalso re:run(Data,<<"^[a-zA-Z0-9+/=]+$">>,[dollar_endonly,{capture,none}]) =:= match;
 valid(task_start,#{<<"ref">> := R, <<"args">> := M}) ->
     hex(R,32) andalso is_map(M);
 valid(op,#{<<"ref">> := R,<<"action">> := <<"update">>,
@@ -196,6 +206,8 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
                       host_filesystem => maps:get(<<"host_filesystem">>,Hello,false) =:= true,
                       choose_folder => maps:get(<<"choose_folder">>,Hello,false) =:= true,
+                      torrent_parts => maps:get(<<"torrent_parts">>,Hello,false) =:= true,
+                      http_headers => maps:get(<<"http_headers">>,Hello,false) =:= true,
                       remove_files => maps:get(<<"remove_files">>,Hello,false) =:= true}};
         false -> {error,invalid_hello}
     end;
@@ -250,3 +262,31 @@ eligible(#{protocols := Ps} = N,P) ->
 
 less(#{tasks := A,capacity := C,id := I},#{tasks := B,capacity := D,id := J}) ->
     {A*D,I} =< {B*C,J}.
+
+%% A large torrent is sent as contiguous parts followed by one small
+%% task_start. Only the final frame can dispatch work. The parts belong
+%% exclusively to this session and are never persisted for replay.
+torrent_start(#{<<"args">> := #{<<"type">> := <<"torrent">>,<<"data">> := Data} = Args} = M)
+  when is_binary(Data), byte_size(Data) > 0, byte_size(Data) =< ?MAX_TORRENT ->
+    Start = M#{<<"args">> := Args#{<<"data">> := <<>>,<<"torrent_size">> => byte_size(Data)}},
+    case encode(task_start,maps:remove(delegated,Start)) of
+        {ok,_} -> {ok,Start,Data};
+        _ -> error
+    end;
+torrent_start(_) -> error.
+
+torrent_part(R,Data,Offset) ->
+    N = min(?PART,byte_size(Data)-Offset),
+    {Offset+N,#{<<"ref">> => R,<<"size">> => byte_size(Data),<<"offset">> => Offset,
+                <<"data">> => binary:part(Data,Offset,N)}}.
+
+assemble(torrent_part,#{<<"ref">> := R,<<"size">> := Size,<<"offset">> := 0} = M,undefined) ->
+    assemble(torrent_part,M,{R,Size,0,[]});
+assemble(torrent_part,#{<<"ref">> := R,<<"size">> := Size,<<"offset">> := Offset,<<"data">> := D},
+         {R,Size,Offset,Parts}) ->
+    {more,{R,Size,Offset+byte_size(D),[D|Parts]}};
+assemble(task_start,#{<<"ref">> := R,<<"args">> := #{<<"type">> := <<"torrent">>,
+         <<"data">> := <<>>,<<"torrent_size">> := Size} = Args} = M,{R,Size,Size,Parts}) ->
+    Data = iolist_to_binary(lists:reverse(Parts)),
+    {ok,M#{<<"args">> := maps:remove(<<"torrent_size">>,Args#{<<"data">> := Data})}};
+assemble(_,_,_) -> error.

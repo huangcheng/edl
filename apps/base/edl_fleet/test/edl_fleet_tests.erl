@@ -211,7 +211,10 @@ silent_member(#{state_dir := Dir,name := Name,token := Token,address := {Host,Po
 http_options_test() ->
     Opts = #{connections => 3,max_retries => 0},
     Request = edl_fleet_ops:start_args(<<"url">>,<<"https://example.invalid/data">>,Opts),
-    ?assertEqual({ok,Opts},edl_http_chunks:options(Request)).
+    ?assertEqual({ok,Opts},edl_http_chunks:options(Request)),
+    Private = Opts#{http_headers => #{<<"accept">> => <<"*/*">>},seed_to_fleet => false},
+    Start = edl_fleet_ops:start_args(<<"url">>,<<"https://example.invalid/file">>,Private),
+    ?assertEqual({ok,Private},edl_http_chunks:options(Start)).
 
 replay_test() ->
     Key = crypto:strong_rand_bytes(32),
@@ -231,6 +234,8 @@ replay_test() ->
     <<B,Rest/binary>> = base64:decode(Box),
     ?assertEqual(error,edl_fleet_replay:open(Key,K,Digest,base64:encode(<<(B bxor 1),Rest/binary>>))),
     ?assertEqual(Row,edl_fleet_replay:seal(disabled,K,Row,Start)),
+    ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"http_headers">> => #{}})),
+    ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"torrent_size">> => 70000})),
     ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"fleet_role">> => []})),
     [begin
         Ineligible = Row#{<<"state">> := State},

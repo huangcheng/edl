@@ -753,3 +753,21 @@ fleet_demotion_test() ->
         edl_http_chunks:sample(Warm,Bytes,1,30000),
     #{peer := {_,undefined,undefined}} =
         edl_http_chunks:sample(Initial,Bytes#{peer := 2000},30000,30000).
+
+private_headers_test() ->
+    Url = <<"https://example.invalid/file">>,
+    Auth = <<"Bearer ",(binary:encode_hex(crypto:strong_rand_bytes(12)))/binary>>,
+    Cookie = <<"session=",(binary:encode_hex(crypto:strong_rand_bytes(12)))/binary>>,
+    Data = #{<<"Authorization">> => Auth,<<"Cookie">> => Cookie},
+    Base = #{<<"url">> => Url,<<"http_headers">> => Data},
+    ?assertMatch({ok,#{http_headers := #{<<"authorization">> := Auth,<<"cookie">> := Cookie},
+                       seed_to_fleet := false}},edl_http_chunks:options(Base)),
+    [ ?assertEqual({error,invalid_http_options},edl_http_chunks:options(Base#{<<"http_headers">> := M}))
+      || M <- [#{},null,#{<<"authorization">> => <<"Basic">>},#{<<"cookie">> => <<"file">>},
+               #{<<"Host">> => <<"example.invalid">>},#{<<"range">> => <<"bytes=1-">>},
+               #{<<"user-agent">> => <<"x\r\nInjected: y">>},#{<<"accept">> => <<"x\n">>},
+               #{<<"accept">> => binary:copy(<<"x">>,16385)},Data#{<<"cookie">> => Cookie}]],
+    [ ?assertEqual({error,invalid_http_options},edl_http_chunks:options(maps:merge(Base,M)))
+      || M <- [#{<<"url">> => <<"http://example.invalid/file">>},
+               #{<<"url">> => <<"https://invalid@example.invalid/file">>},
+               #{<<"mirrors">> => [Url]},#{<<"fleet_role">> => []},#{<<"seed_to_fleet">> => true}]].

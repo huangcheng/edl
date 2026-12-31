@@ -229,7 +229,7 @@ http_download(Port) ->
         [begin
             Bad = json:encode(Options#{url => Url}),
             {400,#{<<"error">> := _}} = post(Port,"/api/downloads","application/json",Bad,[])
-        end || Options <- [#{max_retries => -1},#{max_retries => 11},#{connections => 17},#{connections => false}]],
+        end || Options <- [#{http_headers => #{<<"accept">> => <<"*/*">>}},#{max_retries => -1},#{max_retries => 11},#{connections => 17},#{connections => false}]],
         Body = json:encode(#{<<"url">> => Url,connections => 2,max_retries => 1}),
         {201, #{<<"id">> := Id}} =
             post(Port, "/api/downloads", "application/json", Body, []),

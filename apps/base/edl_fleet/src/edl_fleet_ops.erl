@@ -30,7 +30,7 @@ start_args(Type,Value,Opts) ->
         error -> HTTP
     end,
     Tuned = maps:fold(fun(Key,N,Acc) -> Acc#{atom_to_binary(Key) => N} end,
-                      Options,maps:with([connections,max_retries],Opts)),
+                      Options,maps:with([connections,max_retries,http_headers],Opts)),
     WithRole = case maps:get(fleet_role,Opts,undefined) of
         undefined -> Tuned;
         {Role,Id} -> Tuned#{<<"fleet_role">> => [atom_to_binary(Role),Id]}
@@ -82,7 +82,8 @@ run(<<"start">>,#{<<"type">> := Type, <<"data">> := Data, <<"peers">> := Peers,
     case length(Active) < Capacity andalso length(Tasks) < 256 of
         false -> {error,no_node_match};
         true ->
-            {ok,HTTP} = edl_http_chunks:options(Request),
+            {ok,HTTP} = edl_http_chunks:options(Request#{<<"url">> => Data}),
+            true = not maps:is_key(http_headers,HTTP) orelse Type =:= <<"url">>,
             true = map_size(HTTP) =:= 0 orelse lists:member(protocol(Type,Data),[<<"http">>,<<"https">>])
                 orelse (protocol(Type,Data)=:= <<"ftp">> andalso map_size(maps:with([mirrors,connections,max_retries],HTTP)) =:= 0),
             Base0 = HTTP#{seed_peers => lists:map(fun peer/1,Peers)},

@@ -1,7 +1,7 @@
 %% M11.3a. Chunk coordinates do not depend on worker or mirror count.
 %% Legacy segment indices are meaningful only with their old layout.
 -module(edl_http_chunks).
--export([count/1,range/2,restore/4,options/1,strong/1,sample/4]).
+-export([count/1,range/2,restore/4,options/1,request_headers/2,strong/1,sample/4]).
 
 -define(CHUNK,1048576).
 
@@ -16,6 +16,42 @@ strong(<<$",Tag/binary>>) when byte_size(Tag)>1,byte_size(Tag)=<4095 ->
               binary_to_list(binary:part(Tag,0,byte_size(Tag)-1)));
 strong(_) -> false.
 
+%% Custom headers are scoped to one HTTPS origin. Keep framing, routing
+%% and range headers under the downloader's control.
+request_headers(Url,Headers) when is_map(Headers),map_size(Headers)>0,map_size(Headers)=<7 ->
+    try
+        true = valid_url(Url),
+        {ok,<<"https">>} = edl_url:scheme(Url),
+        Pairs = [{string:lowercase(K),V} || {K,V} <- maps:to_list(Headers),
+                  is_binary(K),byte_size(K)=<32,is_binary(V),byte_size(V)>0,byte_size(V)=<16384],
+        Checked = maps:from_list(Pairs),
+        true = map_size(Checked) =:= map_size(Headers),
+        true = lists:sum([byte_size(V) || {_,V} <- Pairs]) =< 16384,
+        true = lists:all(fun({K,V}) ->
+            re:run(V,<<"^[ -~]+$">>,[{capture,none},dollar_endonly]) =:= match
+                andalso valid_header(K,V)
+        end,Pairs),
+        {ok,Checked}
+    catch _:_ -> {error,invalid_http_options} end;
+request_headers(_,_) -> {error,invalid_http_options}.
+
+valid_header(<<"authorization">>,V) ->
+    re:run(V,<<"^Bearer [^ ]+$">>,[caseless,{capture,none}]) =:= match;
+valid_header(<<"cookie">>,V) -> binary:match(V,<<"=">>) =/= nomatch;
+valid_header(K,_) ->
+    lists:member(K,[<<"accept">>,<<"accept-language">>,<<"user-agent">>,<<"referer">>,<<"origin">>]).
+
+options(#{<<"http_headers">> := H} = Map) ->
+    Url = maps:get(<<"url">>,Map,maps:get(<<"data">>,Map,undefined)),
+    case request_headers(Url,H) of
+        {ok,Headers} when not is_map_key(<<"mirrors">>,Map), not is_map_key(<<"fleet_role">>,Map) ->
+            case options(maps:remove(<<"http_headers">>,Map)) of
+                {ok,#{seed_to_fleet := true}} -> {error,invalid_http_options};
+                {ok,Opts} -> {ok,Opts#{http_headers => Headers,seed_to_fleet => false}};
+                Error -> Error
+            end;
+        _ -> {error,invalid_http_options}
+    end;
 options(#{<<"connections">> := N} = Map) when is_integer(N), N >= 1, N =< 16 ->
     add_option(connections,N,Map);
 options(#{<<"connections">> := _}) -> {error,invalid_http_options};

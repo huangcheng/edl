@@ -122,8 +122,14 @@ run(Node,Id,Action) ->
         Other -> Other
     end.
 
+add(_,_,#{http_headers := _,target := Target}) when is_map(Target) ->
+    {error,invalid_selector};
+add(_,_,#{http_headers := _,delegation := D}) when map_size(D)>0 ->
+    {error,invalid_delegation};
 add(Type,Data,Opts) ->
     case edl_config:fleet_role() of
+        control_only when is_map_key(http_headers,Opts),not is_map_key(target,Opts) ->
+            {error,invalid_selector};
         control_only ->
             %% An empty label selector uses the normal eligible worker
             %% ranking. Failure to find a worker must never start a local job.
@@ -159,6 +165,7 @@ place(Type,Data,Opts) ->
                         false -> Opts#{target => Owner}
                     end,
                     start(Type,Data,maps:remove(delegation,TargetOpts));
+                {ok,_} when is_map_key(http_headers,Opts) -> {error,invalid_delegation};
                 {ok,Plan} -> delegate(Type,Data,Opts,Plan);
                 Error -> Error
             end;

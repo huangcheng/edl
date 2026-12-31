@@ -90,6 +90,8 @@ status_for(node_not_found) -> 404;
 status_for(delete_failed) -> 409;
 status_for(node_task_lost) -> 409;
 status_for(task_changed) -> 409;
+status_for(torrent_parts_unavailable) -> 409;
+status_for(headers_unavailable) -> 409;
 status_for(node_drained) -> 409;
 status_for(node_offline) -> 409;
 status_for(no_node_match) -> 409;

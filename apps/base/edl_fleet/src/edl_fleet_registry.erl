@@ -128,16 +128,30 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
                      map_get(remove_files,N) =/= true ->
             {reply,{error,delete_failed},S};
+        [{_,N}] when is_map_key(parts,Msg),
+                     not is_map_key(torrent_parts,N) orelse map_get(torrent_parts,N) =/= true ->
+            {reply,{error,torrent_parts_unavailable},S};
+        [{_,N}] when Type =:= task_start,is_map_key(<<"http_headers">>,map_get(<<"args">>,Msg)),
+                     not is_map_key(http_headers,N) orelse map_get(http_headers,N) =/= true ->
+            {reply,{error,headers_unavailable},S};
         [{_,#{drained := true}}] when Type =:= task_start -> {reply,{error,node_drained},S};
         [{_,#{pid := Pid}}] ->
             Busy = [ok || {P,_,_,_} <- maps:values(Requests),P =:= Pid],
-            case length(Busy) >= 8 orelse map_size(Requests) >= 128 of
+            Transferring = is_map_key(parts,Msg) andalso
+                lists:any(fun({P,_,_,M}) -> P =:= Pid andalso is_map_key(parts,M) end,maps:values(Requests)),
+            case Transferring orelse length(Busy) >= 8 orelse map_size(Requests) >= 128 of
                 true -> {reply,{error,node_unavailable},S};
                 false ->
                     R = maps:get(<<"ref">>,Msg),
                     Timer = erlang:send_after(Timeout,self(),{expire,R}),
                     Pid ! {request,Type,maps:remove(delegated,Msg)},
-                    {noreply,S#{requests := Requests#{R => {Pid,From,Timer,Msg}}}}
+                    Pending = case Msg of
+                        #{parts := _} -> Msg#{parts := true};
+                        #{<<"args">> := #{<<"http_headers">> := _} = A} ->
+                            Msg#{<<"args">> := A#{<<"http_headers">> := true}};
+                        _ -> Msg
+                    end,
+                    {noreply,S#{requests := Requests#{R => {Pid,From,Timer,Pending}}}}
             end
     end;
 handle_call({frame,Id,Type,Msg},{Pid,_},S) ->
@@ -505,11 +519,18 @@ send_request(Id,Action,Args) ->
         _ -> {op,Base#{<<"action">> => atom_to_binary(Action)},2000}
     end,
     case edl_fleet_wire:encode(Type,maps:remove(delegated,Msg)) of
-        {ok,_} ->
-            try gen_server:call(?MODULE,{request,Id,Type,Msg,Timeout},Timeout+250)
-            catch exit:_ -> {error,node_unavailable} end;
+        {ok,_} -> dispatch_request(Id,Type,Msg,Timeout);
+        _ when Type =:= task_start ->
+            case edl_fleet_wire:torrent_start(Msg) of
+                {ok,Start,Data} -> dispatch_request(Id,Type,Start#{parts => Data},30000);
+                error -> {error,too_large}
+            end;
         _ -> {error,too_large}
     end.
+
+dispatch_request(Id,Type,Msg,Timeout) ->
+    try gen_server:call(?MODULE,{request,Id,Type,Msg,Timeout},Timeout+250)
+    catch exit:_ -> {error,node_unavailable} end.
 
 finish(R,Result,#{requests := Requests} = S) ->
     case maps:take(R,Requests) of
@@ -643,7 +664,7 @@ snapshot(#{<<"id">> := Task} = D,#{id := Id} = N,Source) ->
 remember(_,D,[{_,#{replay := Box}}],refresh) ->
     case edl_fleet_replay:active(D) of true -> D#{replay => Box}; false -> D end;
 remember(K,D,_,{command,#{<<"args">> := Args} = Msg,Key})
-  when is_binary(Key),not is_map_key(delegated,Msg),not is_map_key(<<"action">>,Msg) ->
+  when is_binary(Key),not is_map_key(parts,Msg),not is_map_key(delegated,Msg),not is_map_key(<<"action">>,Msg) ->
     case ets:select_count(edl_fleet_tasks,[{{'_',#{replay => '_'}},[],[true]}]) < 256 of
         true -> edl_fleet_replay:seal(Key,K,D,Args);
         false -> D

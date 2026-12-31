@@ -245,12 +245,54 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
 
     data = bytes(range(256)) * 4096
     requests = []
+    private_values = [os.urandom(18).hex() for _ in range(2)]
+    private_headers = {"authorization": "Bearer " + private_values[0],
+                       "cookie": "session=" + private_values[1]}
+    observed = []
 
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
+        def private(self):
+            if self.path not in ("/private.bin", "/follow.bin", "/other.bin", "/target.bin"):
+                return False
+            expected = self.path != "/target.bin"
+            correct = all(self.headers.get(k) == (v if expected else None)
+                          for k, v in private_headers.items())
+            observed.append((self.path, self.command, correct))
+            if not correct:
+                self.send_error(403)
+            elif self.path in ("/private.bin", "/other.bin"):
+                self.send_response(302)
+                destination = "/follow.bin" if self.path == "/private.bin" else redirected
+                self.send_header("Location", destination)
+                self.end_headers()
+            elif self.path == "/target.bin":
+                if self.command == "HEAD":
+                    self.send_error(405)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+            elif self.command == "HEAD":
+                self.send_response(200)
+                self.metadata()
+            elif self.headers.get("Range") != f"bytes=0-{len(data)-1}":
+                self.send_error(416)
+            elif observed.count(("/follow.bin", "GET", True)) == 1:
+                self.send_error(503)
+            else:
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 0-{len(data)-1}/{len(data)}")
+                self.metadata()
+                self.wfile.write(data)
+            return True
+
         def do_HEAD(self):
+            if self.private():
+                return
             if self.path == "/failed.bin":
                 self.send_error(404)
                 return
@@ -264,6 +306,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
             self.end_headers()
 
         def do_GET(self):
+            if self.private():
+                return
             requests.append(self.headers.get("Range"))
             if len(requests) != 1:
                 self.send_error(503)
@@ -345,6 +389,7 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                 reader = free_port()
                 ticket = request(control, "fleet/tokens", {})["token"]
                 second = launch("reader", reader, str(Path(tls, "bundle-reader")),
+                                EDL_HTTPS_CA_FILE=str(Path(tls, "ca.pem")),
                                 EDL_FLEET_NAME="reader", EDL_CONTROL_ADDR=address, EDL_MAX_UPLOAD_RATE="768",
                                 EDL_FLEET_DATA_BIND="::1", EDL_FLEET_PROXY_PORTS=str(proxy_port),
                                 EDL_FLEET_JOIN_TOKEN=ticket)
@@ -365,6 +410,37 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                     serving.start()
                     try:
                         source = f"https://localhost:{proxy_port}/tunnel.bin"
+                        if not other.get("http_headers") or not other.get("torrent_parts"):
+                            raise RuntimeError("release worker capabilities failed")
+                        with http.server.ThreadingHTTPServer((host, 0), Origin) as cdn:
+                            cdn.socket = ctx.wrap_socket(cdn.socket, server_side=True)
+                            redirected = f"https://localhost:{cdn.server_port}/target.bin"
+                            background = threading.Thread(target=cdn.serve_forever, daemon=True)
+                            background.start()
+                            try:
+                                for name in ("private.bin", "other.bin"):
+                                    body = {"node": other["id"], "http_headers": private_headers,
+                                            "url": source.replace("tunnel.bin", name)}
+                                    private_task = request(control, "downloads", body)
+                                    path = "downloads/" + private_task["id"]
+                                    until(lambda: request(control, path)["state"] in ("completed", "error"),
+                                          "authenticated transfer")
+                                    result = request(control, path)
+                                    if result["state"] != "completed":
+                                        raise RuntimeError("release private " + name + " failed")
+                                    public = json.dumps([private_task, result, request(reader, path)])
+                                    if (any(v in public for v in private_values)
+                                            or Path(work, "reader", name).read_bytes() != data):
+                                        raise RuntimeError("release private response failed")
+                                    request(control, path, method="DELETE")
+                                if (not all(row[2] for row in observed)
+                                        or observed.count(("/follow.bin", "GET", True)) != 2
+                                        or ("/target.bin", "GET", True) not in observed):
+                                    raise RuntimeError("release HTTP header scope failed")
+                                print("release authenticated HTTPS retry and redirects passed", flush=True)
+                            finally:
+                                cdn.shutdown()
+                                background.join()
                         # A valid pre-interruption checkpoint must survive
                         # placement. Only the missing range may reach HTTPS.
                         previous = data[::-1]
@@ -477,6 +553,16 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                 payload = secrets.token_bytes(65536)
                 pieces = b"".join(hashlib.sha1(payload[i:i+16384]).digest()
                                   for i in range(0, len(payload), 16384))
+                # Exercise several complete control frames and a short final part.
+                large = (b"d7:comment320000:" + b"x" * 320000 + b"4:infod6:lengthi65536e"
+                         b"4:name9:large.bin12:piece lengthi16384e6:pieces80:" + pieces + b"ee")
+                Path(work, "node", "large.bin").write_bytes(payload)
+                placed = request(control, "downloads", {
+                    "torrent": base64.b64encode(large).decode(), "node": node_id})
+                item = "downloads/" + placed["id"]
+                until(lambda: request(control, item)["state"] == "seeding", "large torrent")
+                request(control, item, method="DELETE")
+                print("release multipart fleet torrent passed", flush=True)
                 for private in (True, False):
                     name = "local.bin" if private else "fleet.bin"
                     info = (b"d6:lengthi65536e4:name9:" + name.encode() +
@@ -562,6 +648,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
             if not path.is_file():
                 return False
             content = path.read_bytes()
+            if any(v.encode() in content for v in private_values):
+                raise RuntimeError("release private header persistence failed")
             if b"magnet:" in content or replay.read_bytes() in content:
                 raise RuntimeError("release replay checkpoint privacy failed")
             records = json.loads(content)

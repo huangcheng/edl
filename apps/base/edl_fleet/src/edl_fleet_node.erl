@@ -87,7 +87,8 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"host_filesystem">> => edl_fleet_fs:host_enabled(),
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
-          <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
+          <<"torrent_parts">> => true, <<"http_headers">> => true,
+           <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
     {ok,_} = edl_fleet_wire:hello(H),
     ok = edl_fleet_session:send(S,hello,H),
     case edl_fleet_session:receive_frame(S,10000) of
@@ -193,6 +194,12 @@ answer(R,Type,Result,#{queries := Queries} = State) ->
 frames(S,B,State) ->
     case edl_fleet_wire:decode(B) of
         more -> State#{buf := B};
+        {ok,Type,M,Rest} when Type =:= torrent_part; is_map_key(parts,State) ->
+            case edl_fleet_wire:assemble(Type,M,maps:get(parts,State,undefined)) of
+                {more,Parts} -> frames(S,Rest,State#{parts => Parts});
+                {ok,Start} -> frames(S,Rest,dispatch(S,task_start,Start,maps:remove(parts,State)));
+                error -> error(invalid_torrent_parts)
+            end;
         {ok,ping,empty,Rest} ->
             ok = edl_fleet_session:send(S,pong,empty),
             frames(S,Rest,State#{last := now_ms()});

@@ -12,7 +12,7 @@
 -behaviour(gen_server).
 
 -export([start_link/1, web_seed/4]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3, format_status/1]).
 
 -define(CONNECTIONS, 4).
 -define(MIN_SEGMENT, (1024 * 1024)).
@@ -22,6 +22,7 @@
 -record(state, {
     id :: binary(),
     url :: binary(),
+    headers = #{},
     dir :: binary(),
     file :: binary(),
     state_file :: binary(),
@@ -75,7 +76,20 @@
 start_link(#{id := _Id, url := _Url, dir := _Dir, config := _Config, opts := _Opts} = Spec) ->
     gen_server:start_link(?MODULE, [Spec], []).
 
-init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
+format_status(Status) -> maps:without([state,message,reason,log],Status).
+
+init([#{url := Url,opts := #{http_headers := Headers} = Opts} = Spec]) ->
+    process_flag(sensitive,true),
+    case edl_http_chunks:request_headers(Url,Headers) of
+        {ok,H} when not is_map_key(tunnel,Opts),not is_map_key(fetch_from,Opts),
+                    not is_map_key(offer,Opts),not is_map_key(mirrors,Opts),
+                    not is_map_key(fleet_role,Opts) ->
+            init_download(Spec#{opts := Opts#{seed_to_fleet => false}},H);
+        _ -> {stop,invalid_http_options}
+    end;
+init([Spec]) -> init_download(Spec,#{}).
+
+init_download(#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts},Headers) ->
     %% Workers remain monitored for failure reporting. A link in the
     %% opposite direction also stops blocked writers on coordinator death.
     process_flag(trap_exit, true),
@@ -86,7 +100,8 @@ init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
             File = filename:join(Dir, Name),
             StateFile = filename:join(StateDir, <<Id/binary, ".json">>),
             Down = maps:get(max_download_rate, Config, 0),
-            S0 = #state{id = Id, url = Url, dir = Dir, file = File,
+            S0 = #state{id = Id, url = Url, dir = Dir, file = File,headers = Headers,
+                        origin_only = map_size(Headers) > 0,
                         state_file = StateFile,
                         tunnel = maps:get(tunnel,Opts,undefined),
                         verification = maps:with([finalizer,expected_size,display_name,parts],Opts),
@@ -446,7 +461,7 @@ start_probe(S) ->
     PriorTag = S#state.validator,
     {Worker, Ref} = spawn_opt(fun() ->
         case Provider of undefined -> ok; _ -> Provider:withdraw(Id) end,
-        Result = case probe_url(Url,Tunnel) of
+        Result = case probe_url(Url,Tunnel,S#state.headers) of
             {ok,H,true} ->
                 Tag = header_bin(<<"etag">>,H,undefined),
                 Size = resource_size(H),
@@ -559,7 +574,24 @@ start_plan({ok, Headers, Ranges, Mirrors, {Key,Fleet,Share}}, #state{size = Size
 with_profile(undefined,_,Fun) -> Fun(default,[]);
 with_profile({Module,Exec},Url,Fun) -> Module:with_proxy(Exec,Url,Fun).
 
-probe_url(Url,Tunnel) ->
+probe_url(Url,_,Headers) when map_size(Headers)>0 ->
+    private_request(Url,Headers,5,fun(Target,Custom) ->
+        case http_opts(https) of
+            {ok,Opts} ->
+                case httpc:request(head,{binary_to_list(Target),Custom},[{autoredirect,false}|Opts],[]) of
+                    {ok,{{_,200,_},H,_}} ->
+                        {ok,H,header_bin(<<"accept-ranges">>,H,<<>>) =:= <<"bytes">>};
+                    %% Some signed links permit GET only. Stream the body
+                    %% once instead of buffering a speculative range probe.
+                    {ok,{{_,Status,_},_,_}} when Status =:= 403; Status =:= 405; Status =:= 501 ->
+                        {ok,[],false};
+                    {ok,{{_,Status,_},H,_}} -> response_error(Status,H);
+                    Error -> Error
+                end;
+            Error -> Error
+        end
+    end);
+probe_url(Url,Tunnel,_) ->
     try
         with_profile(Tunnel,Url,fun(Profile,Extra) -> probe_url_1(Url,Profile,Extra) end)
     catch
@@ -649,7 +681,7 @@ spawn_chunk(Index,#state{file = File,validator = Validator,size = Size,workers =
                     {ok,Bin} -> write_fleet(Parent,File,Start,Bin);
                     Error -> Error
                 end;
-            _ -> stream_to_file(Url,Headers,File,Start,Len,{range,Expected,Validator},Parent,S#state.tunnel)
+            _ -> stream_to_file(Url,Headers,File,Start,Len,{range,Expected,Validator},Parent,S#state.tunnel,S#state.headers)
         end,
         case Result of
             {ok,Len} -> Parent ! {seg_done,self(),Index,Len};
@@ -689,7 +721,7 @@ spawn_single(#state{url = Url, file = File, validator = Validator,
             persist(S#state{downloaded = Pos}),
             Parent ! {checkpoint, self(), Pos}
         end,
-        Result = stream_to_file(Url, Headers, File, Offset, Expected, Checkpoint, Parent,S#state.tunnel),
+        Result = stream_to_file(Url, Headers, File, Offset, Expected, Checkpoint, Parent,S#state.tunnel,S#state.headers),
         case Result of
             {ok, Bytes} -> Parent ! {single_done, self(), Bytes, Offset};
             {error, Reason} -> Parent ! {single_error, self(), Reason}
@@ -711,10 +743,52 @@ if_range(V) ->
 %% segmented plan (range_not_supported), a checkpoint callback restarts
 %% from zero. Expected is the byte count the response must have (unknown
 %% when the size was never probed).
-stream_to_file(Url,Headers,File,Offset,Expected,NoRange,Parent,Tunnel) ->
+stream_to_file(Url,Headers,File,Offset,Expected,NoRange,Parent,_,Custom) when map_size(Custom)>0 ->
+    private_request(Url,Custom,5,fun(Target,RequestHeaders) ->
+        stream_get(Target,Headers ++ RequestHeaders,File,Offset,Expected,NoRange,Parent,
+                   default,[{autoredirect,false}])
+    end);
+stream_to_file(Url,Headers,File,Offset,Expected,NoRange,Parent,Tunnel,_) ->
     with_profile(Tunnel,Url,fun(Profile,Extra) ->
-        stream_get(Url,Headers,File,Offset,Expected,NoRange,Parent,Profile,Extra)
+        case stream_get(Url,Headers,File,Offset,Expected,NoRange,Parent,Profile,Extra) of
+            {error,{redirect,_}} -> {error,invalid_redirect};
+            Result -> Result
+        end
     end).
+
+%% Keep inets automatic redirects disabled for the whole chain, even
+%% after dropping every imported header at the first origin change.
+private_request(Url,Headers,Left,Request) ->
+    process_flag(sensitive,true),
+    try
+        Pairs = [{binary_to_list(K),binary_to_list(V)} || {K,V} <- maps:to_list(Headers)],
+        case Request(Url,Pairs) of
+            {error,{redirect,Location}} when Left>0,is_binary(Location),byte_size(Location)>0,byte_size(Location)=<8192 ->
+                Next = uri_string:resolve(Location,Url),
+                From = https_origin(Url),
+                To = https_origin(Next),
+                Forward = case From =:= To of true -> Headers; false -> #{} end,
+                private_request(Next,Forward,Left-1,Request);
+            {error,{redirect,_}} -> {error,invalid_redirect};
+            {error,{http_status,Code}} -> {error,{http_status,Code}};
+            {error,{http_status,Code,Delay}} -> {error,{http_status,Code,Delay}};
+            {error,Reason} -> {error,private_error(Reason)};
+            Result -> Result
+        end
+    catch _:_ -> {error,private_request_failed} end.
+
+https_origin(Url) when is_binary(Url),byte_size(Url)=<16384 ->
+    {ok,<<"https">>} = edl_url:scheme(Url),
+    #{host := Host} = Parsed = uri_string:parse(Url),
+    true = byte_size(Host)>0 andalso not maps:is_key(userinfo,Parsed),
+    {string:lowercase(Host),maps:get(port,Parsed,443)}.
+
+%% Transport exceptions can include request headers and redirect URLs.
+private_error({write,_}) -> {write,failed};
+private_error({open,_}) -> {open,failed};
+private_error(R) when is_atom(R) -> R;
+private_error(R) ->
+    case transient(R) of true -> server_closed; false -> private_request_failed end.
 
 stream_get(Url, Headers, File, Offset, Expected, NoRange, Parent, Profile, Extra) ->
     case http_opts(scheme_of(Url)) of
@@ -803,7 +877,7 @@ stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
                 Expected -> {error, {short_body, Received, Expected}}
             end;
         {http, {ReqId, {{_, Status, _}, Headers, _}}} ->
-            status_error(Status,Headers);
+            response_error(Status,Headers);
         {http, {ReqId, {error, Reason}}} ->
             %% connection failures and a stream closed by the origin
             {error, Reason};
@@ -884,6 +958,11 @@ await_grant(Parent, Bytes) ->
             receive stop -> stopped after ?GRANT_WAIT_MS -> await_grant(Parent, Bytes) end
     end.
 
+response_error(Code,Headers) when Code =:= 301; Code =:= 302; Code =:= 303;
+                                Code =:= 307; Code =:= 308 ->
+    {error,{redirect,header(<<"location">>,Headers)}};
+response_error(Code,Headers) -> status_error(Code,Headers).
+
 status_error(Code,Headers) ->
     case header_int(<<"retry-after">>,Headers,0) of
         N when N > 0 -> {error,{http_status,Code,min(86401,N)}};
@@ -917,6 +996,8 @@ load_state(#state{state_file = StateFile, url = Url, file = File} = S) ->
                   <<"size">> := Size, <<"validator">> := Validator} = Decoded,
                 From = case S#state.fetch_from of {_,Exec} -> Exec; _ -> undefined end,
                 true = maps:get(<<"delegated_from">>,Decoded,undefined) =:= From,
+                true = maps:get(<<"private_request">>,Decoded,false) =:= (map_size(S#state.headers)>0),
+                true = map_size(S#state.headers) =:= 0 orelse edl_http_chunks:strong(Validator),
                 true = Hash =:= url_hash(Url) andalso is_binary(Validator)
                        andalso is_integer(Size) andalso Size >= 0,
                 {Done,D} = edl_http_chunks:restore(Decoded,Size,filelib:file_size(File),S#state.connections),
@@ -946,6 +1027,7 @@ persist(#state{state_file = StateFile, url = Url, file = File, size = Size,
     end,
     Bin = json:encode(Record#{
         <<"url_hash">> => url_hash(Url),
+        <<"private_request">> => map_size(S#state.headers)>0,
         <<"file">> => File,
         <<"size">> => Size,
         <<"validator">> => case Validator of undefined -> <<>>; V -> V end,
@@ -1098,7 +1180,7 @@ status_map(#state{id = Id, url = Url, protocol = Protocol,file = File, dir = Dir
         chunks => Count,
         mirrors => length(Mirrors),
         done => maps:size(Done),
-        url => edl_url:redact(Url),
+        url => case map_size(S#state.headers) of 0 -> edl_url:redact(Url); _ -> <<>> end,
         download_limit => maps:get(down, Limits),
         error => Error
     }.

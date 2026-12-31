@@ -183,6 +183,8 @@ public snapshots never include it. Each entry uses OTP AES-256-GCM with
 a new 12-byte nonce and a 16-byte tag. Associated data binds the format,
 controller, member, task, destination digest and egress policy. Restore
 pins the resolved destination and requires a valid 64 KiB start frame.
+Requests with private HTTP headers and multipart torrent uploads are
+excluded from replay.
 At most 256 entries are retained across the fleet.
 
 Only the first inventory after authenticated reconnect can trigger
@@ -686,6 +688,23 @@ Assigned exchange frames include `peers` 15, `authorize` 16,
 `data_hello` 18, `chunk` 21,
 `manifest` 22, `data_error` 23, `relay_open`/`relay_ready` 24–25,
 `chunk_request` 26 and `manifest_request` 27 (M11.3b).
+
+Workers from 0.7.0 advertise the optional boolean fields `http_headers`
+and `torrent_parts` in hello. Missing flags mean unsupported. Private
+HTTPS starts carry the validated header map only to the chosen worker.
+The control refuses a start requiring an unsupported feature with 409.
+
+If an encoded torrent exceeds one frame, the control sends contiguous
+`torrent_part` frames (type 28) and one final `task_start`. Each part
+contains `ref`, `size`, `offset` and `data`. Size and zero-based offset
+count bytes of base64. Each part carries 60,000 bytes except the last,
+which carries the remainder. The total is capped at 20,000,000 bytes.
+The final start repeats the reference and includes `type` set to
+`torrent`, empty `data`, and `torrent_size` equal to the total in its
+arguments. A session accepts only one contiguous sequence. A gap,
+duplicate, interleaved frame or size mismatch aborts the sequence.
+Disconnect discards pending parts. Only a complete start goes through
+the regular torrent validation and placement path.
 
 **Hello schema**
 
