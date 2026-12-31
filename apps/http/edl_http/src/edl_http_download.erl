@@ -641,14 +641,20 @@ stream_get(Url, Headers, File, Offset, Expected, NoRange, Parent, Profile, Extra
             ok = filelib:ensure_dir(File),
             case edl_output:open(Parent,File, [read, write, raw, binary]) of
                 {ok, Fd} ->
-                    Res = case httpc:request(get, {binary_to_list(Url), Headers}, Extra ++ Opts,
+                    %% httpc's timeout caps the entire request, including time
+                    %% spent writing and waiting for rate grants. Use the
+                    %% receive timeout in stream_loop for each next chunk.
+                    StreamOpts = lists:keyreplace(timeout,1,Opts,{timeout,infinity}),
+                    Res = case httpc:request(get, {binary_to_list(Url), Headers}, Extra ++ StreamOpts,
                                              [{sync, false}, {stream, {self, once}}, {body_format, binary}],Profile) of
                         {ok, ReqId} ->
+                            Guard = monitor_stream(ReqId,Profile),
                             R = stream_loop(ReqId, undefined, Fd, Offset, 0, Expected, NoRange, Parent),
                             _ = case R of
                                     {ok, _} -> ok;
                                     _ -> httpc:cancel_request(ReqId,Profile)
                                 end,
+                            Guard ! finished,
                             R;
                         {error, Reason} ->
                             {error, Reason}
@@ -666,6 +672,18 @@ stream_get(Url, Headers, File, Offset, Expected, NoRange, Parent, Profile, Extra
                     {error, {open, Reason}}
             end
     end.
+
+%% A killed worker cannot run an after clause. Its pull-based request
+%% would otherwise wait indefinitely for the next stream_next call.
+monitor_stream(ReqId,Profile) ->
+    Worker = self(),
+    spawn(fun() ->
+        Ref = erlang:monitor(process,Worker),
+        receive
+            finished -> ok;
+            {'DOWN',Ref,process,Worker,_} -> catch httpc:cancel_request(ReqId,Profile)
+        end
+    end).
 
 %% `Next` is what httpc:stream_next/1 expects: the request handler pid
 %% that recent OTP releases attach to stream_start, or the request id on
@@ -708,7 +726,7 @@ stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
             {error, Reason};
         {http, {ReqId, Reason}} ->
             {error, Reason}
-    after ?HTTP_TIMEOUT + 5000 ->
+    after ?HTTP_TIMEOUT ->
         {error, timeout}
     end.
 

@@ -431,6 +431,9 @@ protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
       to disk before completion), resume after a failed probe, stale
       validator restarts cleanly, pause during a pending probe, 404
       status, rate limit (`apps/http/edl_http/test`).
+- [x] HTTP body streams use a 30-second idle timeout. A loopback test
+      checks a continuously progressing range lasting over 30 seconds and
+      an idle sequential response (`stream_deadlines/1`).
 - [x] Chunked transfer-coding (single stream, size unknown until the end),
       redirects (a relative `Location` is followed to its target; a loop is
       `{probe, {http_status, 302}}` after httpc's limit of 4, where this

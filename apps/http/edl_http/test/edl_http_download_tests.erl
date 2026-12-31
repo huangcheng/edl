@@ -22,6 +22,8 @@ http_test_() ->
           {"a worker crash retries its chunk",{timeout,30,fun() -> worker_retry(Dir) end}},
           {"killed coordinator resumes after restart",
            {timeout, 30, fun() -> kill_resume(Dir) end}},
+          {"slow HTTP streams keep making progress while idle streams time out",
+           {timeout,55,fun() -> stream_deadlines(Dir) end}},
           {"segmented download streams to disk before the body completes",
            {timeout, 60, fun() -> segmented_streams_to_disk(Dir) end}},
           {"resume after a failed probe re-probes instead of completing",
@@ -274,6 +276,29 @@ tls_accept_loop(LSock) ->
             tls_accept_loop(LSock);
         _ ->
             ok
+    end.
+
+%% Exercise the actual transport timer. A 1 MiB range takes over 30 s,
+%% but no two writes are more than 11 s apart. Start a stalled sequential
+%% transfer alongside it to check that the idle deadline is still enforced.
+stream_deadlines(Dir) ->
+    Data = crypto:strong_rand_bytes(?MIB),
+    Steady = edl_http_test_server:start(Data,<<"stable">>,#{chunk => ?MIB div 4,pause => 11000}),
+    Idle = edl_http_test_server:start(Data,<<"idle">>,#{ranges => false,halves => 42000}),
+    try
+        {P,_} = start_download(Dir,edl_http_test_server:url(Steady,"/steady.bin"),#{}),
+        {Q,_} = start_download(Dir,edl_http_test_server:url(Idle,"/idle.bin"),#{}),
+        try
+            #{done := 1,downloaded := ?MIB} = wait_state(P,completed,400),
+            {ok,Data} = file:read_file(filename:join(Dir,<<"steady.bin">>)),
+            #{error := timeout} = wait_state(Q,error,50)
+        after
+            gen_server:stop(P),
+            gen_server:stop(Q)
+        end
+    after
+        edl_http_test_server:stop(Steady),
+        edl_http_test_server:stop(Idle)
     end.
 
 segmented_streams_to_disk(Dir) ->

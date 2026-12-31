@@ -223,6 +223,14 @@ use comma-separated `host:port` entries),
 See [docs/operations.md](docs/operations.md) for service installation and
 remote-console usage.
 
+### Slow HTTP downloads
+
+HTTP and HTTPS downloads allow 30 seconds of inactivity while waiting
+for each part of a streamed response. A slow range can take longer than
+30 seconds in total as long as data keeps arriving. Segmented progress
+counts complete, checkpointed chunks, so the displayed speed can drop to
+zero between updates.
+
 ### Download folders
 
 Every download accepts an optional `dir` (`POST /api/downloads` JSON or the
