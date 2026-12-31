@@ -254,6 +254,7 @@ For each worker release, bump `vsn` in
 `apps/base/edl_fleet/src/edl_fleet.app.src` using major.minor.patch.
 Rebuild the worker image and native archive from the same revision.
 Deploy the dashboard with that archive and the corresponding image.
+The dashboard README describes the persistent Compose deployment.
 The dashboard reads the release version at startup. For a Docker-only
 deployment, set `DASHBOARD_WORKER_VERSION` to the stable worker release
 when publishing the image. This setting overrides archive detection.

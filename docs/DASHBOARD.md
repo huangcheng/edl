@@ -10,8 +10,8 @@ agents and is not used here.
 
 The separate `edl-dashboard` repository contains the FastAPI service,
 React client, Dockerfiles, Compose setup and tests. Its README covers
-configuration and commands. Build edl with `rebar3 release` first for
-the native browser tests.
+configuration, persistent deployment and commands. Build edl with
+`rebar3 release` first for the native browser tests.
 
 - Backend tests cover session rotation and logout, CSRF, action routing,
   folder queries, upstream errors, slow subscribers and reconnect.
