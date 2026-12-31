@@ -473,7 +473,8 @@ The worker private key stays in its volume. Never cache enrollment responses.
 
 ## Fleet enrollment
 
-Build a release and use its `bin/edl fleet` extension. OpenSSL must be on
+Build a release and use its `bin/edl fleet` extension. The `bin/edl worker`
+alias accepts the same enrollment commands. OpenSSL must be on
 the command path for issuance. Use a fresh, private directory for the
 control and a separate directory for each member. Keep the CA key on the
 issuing machine. Never commit or log the contents of the identity directory.

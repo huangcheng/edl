@@ -150,11 +150,10 @@ walk(Path,[Name|Rest],Left) ->
 
 entries(Path,Roots,Host) ->
     Max = min(5000,max(1,application:get_env(edl_fleet,fs_max_entries,500))),
-    %% Keep wire paths canonical while using native separators for disk I/O.
-    case file:list_dir(filename:nativename(Path)) of
+    Limit = case Host of true -> min(5000,4*Max); false -> Max end,
+    case list_directory(Path,Host,Limit) of
         {ok,Names} ->
             check(resolve(Path) =:= Path),
-            Limit = case Host of true -> min(5000,4*Max); false -> Max end,
             Sample = lists:sublist(Names,Limit),
             Found = lists:filtermap(fun(Name) -> entry(Path,Name,Roots,Host) end,Sample),
             Rows = lists:sublist(lists:sort(Found),Max),
@@ -164,6 +163,42 @@ entries(Path,Roots,Host) ->
         {error,enoent} -> {error,not_found};
         {error,eacces} -> {error,outside_roots};
         _ -> {error,invalid_path}
+    end.
+
+%% OTP's Windows efile_list_dir appends a separator and wildcard even
+%% when a drive root already ends in a separator. Some volumes reject
+%% that search. Only the bare drive letter can reach this fallback.
+list_directory(<<L,$:,$/>> = Path,true,Limit) when L >= $a,L =< $z ->
+    case file:list_dir(Path) of
+        {error,_} -> drive_directories(L,Limit);
+        Listing -> Listing
+    end;
+list_directory(Path,_,_) -> file:list_dir(Path).
+
+drive_directories(L,Limit) ->
+    Exe = filename:join([os:getenv("SystemRoot"),"System32","WindowsPowerShell",
+                         "v1.0","powershell.exe"]),
+    absolute = filename:pathtype(Exe),
+    Script = "$ErrorActionPreference='Stop'; "
+             "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+             "$n=0; foreach ($p in [IO.Directory]::EnumerateDirectories($env:EDL_VOLUME)) { "
+             "[Console]::WriteLine([IO.Path]::GetFileName($p)); "
+             "if (++$n -gt [int]$env:EDL_LIMIT) { break } }",
+    Args = ["-NoLogo","-NoProfile","-NonInteractive","-Command",Script],
+    Env = [{"EDL_VOLUME",[L,$:,$/]},{"EDL_LIMIT",integer_to_list(Limit)}],
+    Port = open_port({spawn_executable,Exe},[binary,exit_status,hide,use_stdio,{args,Args},{env,Env}]),
+    try read_directories(Port,[],0)
+    after catch port_close(Port) end.
+
+read_directories(Port,Chunks,Size) ->
+    receive
+        {Port,{data,B}} when Size+byte_size(B) =< 4194304 ->
+            read_directories(Port,[B|Chunks],Size+byte_size(B));
+        {Port,{exit_status,0}} ->
+            Data = iolist_to_binary(lists:reverse(Chunks)),
+            {ok,binary:split(Data,[<<13>>,<<10>>],[global,trim_all])};
+        {Port,_} -> {error,eacces}
+    after 3500 -> {error,timeout}
     end.
 
 %% A drive root is a location in its own right. Its parent in the

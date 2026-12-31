@@ -109,8 +109,6 @@ def check_volumes(erl, package, work):
     io:put_chars("pathcheck "),
     true = edl_path:host_directory(Volume),
     [Volume] = filename:split(Volume),
-    io:put_chars("directory "),
-    {ok,_} = file:list_dir(filename:nativename(Volume)),
     io:put_chars("listing "),
     Reply = case edl_fleet_fs:browse(Volume,true) of
         {ok,Data} -> Data;
@@ -125,6 +123,9 @@ def check_volumes(erl, package, work):
     {ok,_} = edl_fleet_fs:validate_reply(Volume,json:decode(iolist_to_binary(json:encode(Reply)))),
     io:put_chars("child "),
     true = lists:any(fun(#{name := N}) -> N =:= <<"media">> end,Rows),
+    io:put_chars("subfolder "),
+    Media = filename:join(Volume,<<"media">>),
+    {ok,#{parent := Volume,entries := []}} = edl_fleet_fs:browse(Media,true),
     io:put_chars("creation "),
     {ok,_} = edl_fleet_fs:create(Volume,<<"new">>),
     io:put_chars("restriction "),
@@ -145,7 +146,7 @@ def check_volumes(erl, package, work):
         result = subprocess.run([erl, "-noshell", "-pa", "ebin", "-eval", run],
                                 cwd=runtime, env=env, capture_output=True, timeout=30)
         if result.returncode or not (storage / "new").is_dir():
-            stages = re.findall(rb"(?:bootstrap|capability|discovery|membership|pathcheck|directory|listing|invalidpath|denied|missing|parent|validation|child|creation|restriction) ", result.stdout)
+            stages = re.findall(rb"(?:bootstrap|capability|discovery|membership|pathcheck|listing|invalidpath|denied|missing|parent|validation|child|subfolder|creation|restriction) ", result.stdout)
             step = stages[-1].decode().strip() if stages else "startup"
             raise RuntimeError(f"Volume probe failed during {step}")
         assert not (storage / "blocked").exists()
