@@ -150,20 +150,30 @@ walk(Path,[Name|Rest],Left) ->
 
 entries(Path,Roots,Host) ->
     Max = min(5000,max(1,application:get_env(edl_fleet,fs_max_entries,500))),
-    case file:list_dir(Path) of
+    %% Keep wire paths canonical while using native separators for disk I/O.
+    case file:list_dir(filename:nativename(Path)) of
         {ok,Names} ->
             check(resolve(Path) =:= Path),
             Limit = case Host of true -> min(5000,4*Max); false -> Max end,
             Sample = lists:sublist(Names,Limit),
             Found = lists:filtermap(fun(Name) -> entry(Path,Name,Roots,Host) end,Sample),
             Rows = lists:sublist(lists:sort(Found),Max),
-            Up = filename:dirname(Path),
-            Parent = case Up =/= Path andalso within(Up,Roots) of true -> Up; false -> null end,
+            Parent = parent(Path,Roots),
             {ok,#{path => Path,parent => Parent,entries => [E || {_,_,E} <- Rows],
                   truncated => length(Names) > Limit orelse length(Found) > Max}};
         {error,enoent} -> {error,not_found};
         {error,eacces} -> {error,outside_roots};
         _ -> {error,invalid_path}
+    end.
+
+%% A drive root is a location in its own right. Its parent in the
+%% dashboard is the drive list, never a drive-relative working directory.
+parent(Path,Roots) ->
+    case filename:split(Path) of
+        [_Volume] -> null;
+        Parts ->
+            Up = filename:join(lists:droplast(Parts)),
+            case within(Up,Roots) of true -> Up; false -> null end
     end.
 
 entry(Path,Raw,Roots,Host) ->
@@ -240,6 +250,9 @@ host_folder_test() ->
         {ok,_} = create_folder(Path,Name),
         {error,already_exists} = create_folder(Path,Name),
         ok = file:write_file(filename:join(Path,<<"file">>),<<>>),
+        [Volume|_] = filename:split(Path),
+        ?assertEqual(null,parent(Volume,[Volume])),
+        ?assertEqual(Volume,parent(filename:join(Volume,Name),[Volume])),
         {ok,#{entries := [#{name := Name,dir := true}]} = Listing} = listing(Path,true),
         {ok,_} = validate_reply(Path,json:decode(iolist_to_binary(json:encode(Listing)))),
         ?assertNot(edl_path:host_directory(<<"relative">>)),
