@@ -272,6 +272,13 @@ or 501, the worker tries a sequential GET. Status omits the source URL
 and headers. Credentials stay in memory for the task and are excluded
 from checkpoints and automatic replay. Resubmit after a worker restart.
 
+### HTTP client identification
+
+Worker 0.8.1 and later send `User-Agent: edl` by default on HTTP and
+HTTPS probes, downloads, range requests, mirrors and web seeds. A custom
+User-Agent replaces the default on the original HTTPS site. After a
+change of origin the worker uses its default again.
+
 ### HTTP retries and connection limits
 
 The optional HTTP/HTTPS creation fields `connections` (1–16) and

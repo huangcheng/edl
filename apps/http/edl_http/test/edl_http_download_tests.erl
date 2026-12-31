@@ -15,7 +15,9 @@ http_test_() ->
          edl_http_test_support:rm_rf(Dir)
      end,
      fun(Dir) ->
-         [{"shorter replacements leave no stale tail",
+         [{"HTTP probes, streams and web seeds identify the downloader",
+           {timeout,20,fun() -> user_agent(Dir) end}},
+          {"shorter replacements leave no stale tail",
            {timeout,30,fun() -> replacements(Dir) end}},
           {"mirrors interleave and chunks are verified",{timeout,30,fun() -> mirrors(Dir) end}},
           {"missing ETag disables mirrors and a wrong checksum fails",{timeout,30,fun() -> checksum_failure(Dir) end}},
@@ -281,6 +283,21 @@ tls_accept_loop(LSock) ->
         _ ->
             ok
     end.
+
+user_agent(Dir) ->
+    Data = crypto:strong_rand_bytes(1024),
+    Server = edl_http_test_server:start(Data,<<"tag">>,#{require_agent => true,head_status => 405}),
+    Url = edl_http_test_server:url(Server,"/agent.bin"),
+    {Pid,_} = start_download(Dir,Url,#{max_retries => 0}),
+    try
+        #{downloaded := 1024} = wait_state(Pid,completed,60),
+        ?assertEqual({ok,Data},edl_http_download:web_seed(Url,{0,1024},1024,fun(_) -> ok end)),
+        Hits = edl_http_test_server:hits(Server),
+        ?assert(lists:member({head,405},Hits)),
+        ?assert(lists:member({range,0,0},Hits)),
+        ?assert(lists:member(plain,Hits)),
+        ?assertNot(lists:member(invalid_agent,Hits))
+    after gen_server:stop(Pid), edl_http_test_server:stop(Server) end.
 
 retry_recovery(Dir) ->
     [begin
@@ -660,7 +677,7 @@ kill_resume(Dir) ->
 mirrors(Dir) ->
     Data = crypto:strong_rand_bytes(8*?MIB+100),
     Origin = edl_http_test_server:start(Data,<<"tag">>,#{}),
-    Slow = edl_http_test_server:start(Data,<<"tag">>,#{halves => 700}),
+    Slow = edl_http_test_server:start(Data,<<"tag">>,#{halves => 700,require_agent => true}),
     Other = edl_http_test_server:start(Data,<<"other">>,#{}),
     Shifted = edl_http_test_server:start(Data,<<"tag">>,#{shift => 1}),
     try

@@ -260,6 +260,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
             expected = self.path != "/target.bin"
             correct = all(self.headers.get(k) == (v if expected else None)
                           for k, v in private_headers.items())
+            agent = "fixture" if expected else "edl"
+            correct = correct and self.headers.get_all("User-Agent") == [agent]
             observed.append((self.path, self.command, correct))
             if not correct:
                 self.send_error(403)
@@ -421,6 +423,7 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                                 for name in ("private.bin", "other.bin"):
                                     body = {"node": other["id"], "http_headers": private_headers,
                                             "url": source.replace("tunnel.bin", name)}
+                                    body["http_headers"] = {**private_headers, "User-Agent": "fixture"}
                                     private_task = request(control, "downloads", body)
                                     path = "downloads/" + private_task["id"]
                                     until(lambda: request(control, path)["state"] in ("completed", "error"),

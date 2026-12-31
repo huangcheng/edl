@@ -508,11 +508,20 @@ resource_size(H) ->
         N -> N
     end.
 
+%% Some mirrors allow HEAD but deny GET without a User-Agent. Imported
+%% header names are normalized to lowercase before reaching this point.
+request_target(Url,Headers) ->
+    Fields = case lists:keymember("user-agent",1,Headers) of
+        true -> Headers;
+        false -> [{"user-agent","edl"}|Headers]
+    end,
+    {binary_to_list(Url),Fields}.
+
 %% Never send a speculative GET to an unvalidated mirror.
 compatible(Url,Size,Tag) ->
     try
         {ok,Opts} = http_opts(scheme_of(Url)),
-        {ok,{{_,200,_},H,_}} = httpc:request(head,{binary_to_list(Url),[]},Opts,[]),
+        {ok,{{_,200,_},H,_}} = httpc:request(head,request_target(Url,[]),Opts,[]),
         resource_size(H) =:= Size andalso header_bin(<<"etag">>,H,undefined) =:= Tag
             andalso header_bin(<<"accept-ranges">>,H,<<>>) =:= <<"bytes">>
     catch _:_ -> false end.
@@ -578,7 +587,7 @@ probe_url(Url,_,Headers) when map_size(Headers)>0 ->
     private_request(Url,Headers,5,fun(Target,Custom) ->
         case http_opts(https) of
             {ok,Opts} ->
-                case httpc:request(head,{binary_to_list(Target),Custom},[{autoredirect,false}|Opts],[]) of
+                case httpc:request(head,request_target(Target,Custom),[{autoredirect,false}|Opts],[]) of
                     {ok,{{_,200,_},H,_}} ->
                         {ok,H,header_bin(<<"accept-ranges">>,H,<<>>) =:= <<"bytes">>};
                     %% Some signed links permit GET only. Stream the body
@@ -613,13 +622,13 @@ probe_url_1(Url,Profile,Extra) ->
     end.
 
 probe_url_2(Url, Opts, Profile) ->
-    case httpc:request(head, {binary_to_list(Url), []}, Opts, [], Profile) of
+    case httpc:request(head, request_target(Url,[]), Opts, [], Profile) of
         {ok, {{_, 200, _}, Headers, _}} ->
             {ok, Headers, header_bin(<<"accept-ranges">>, Headers, <<>>) =:= <<"bytes">>};
         {ok, {{_, Status, _}, Headers, _}} when Status =:= 429; Status =:= 503 ->
             status_error(Status,Headers);
         _ ->
-            case httpc:request(get, {binary_to_list(Url), [{"Range", "bytes=0-0"}]},
+            case httpc:request(get, request_target(Url,[{"Range", "bytes=0-0"}]),
                                Opts, [{body_format, binary}], Profile) of
                 {ok, {{_, 206, _}, Headers, _}} -> {ok, Headers, true};
                 {ok, {{_, 200, _}, Headers, _}} -> {ok, Headers, false};
@@ -802,7 +811,7 @@ stream_get(Url, Headers, File, Offset, Expected, NoRange, Parent, Profile, Extra
                     %% spent writing and waiting for rate grants. Use the
                     %% receive timeout in stream_loop for each next chunk.
                     StreamOpts = lists:keyreplace(timeout,1,Opts,{timeout,infinity}),
-                    Res = case httpc:request(get, {binary_to_list(Url), Headers}, Extra ++ StreamOpts,
+                    Res = case httpc:request(get, request_target(Url,Headers), Extra ++ StreamOpts,
                                              [{sync, false}, {stream, {self, once}}, {body_format, binary}],Profile) of
                         {ok, ReqId} ->
                             Guard = monitor_stream(ReqId,Profile),
@@ -1367,7 +1376,7 @@ web_seed(Url, Range, Size, Grant) ->
     end,
     case http_opts(scheme_of(Url)) of
         {ok, Opts} ->
-            case httpc:request(get, {binary_to_list(Url), Request}, Opts,
+            case httpc:request(get, request_target(Url,Request), Opts,
                                [{sync,false},{stream,{self,once}},{body_format,binary}]) of
                 {ok, Id} ->
                     try seed_stream(Id, undefined, Expected, Size, Grant, [])

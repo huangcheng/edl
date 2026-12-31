@@ -88,7 +88,13 @@ serve(Sock, #{opts := Opts} = State) ->
                 true ->
                     hold(Sock);
                 false ->
-                    reply(Sock, Method, Headers, State#{path => Path}),
+                    case maps:get(require_agent,Opts,false) andalso
+                         proplists:get_all_values('User-Agent',Headers) =/= [<<"edl">>] of
+                        true ->
+                            hit(State,invalid_agent),
+                            gen_tcp:send(Sock, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        false -> reply(Sock, Method, Headers, State#{path => Path})
+                    end,
                     gen_tcp:close(Sock)
             end;
         _ ->
