@@ -62,7 +62,7 @@ errors() -> [update_unavailable,delete_failed,invalid_request,invalid_path,outsi
 
 fail(Ref,E) -> #{<<"ref">> => Ref, <<"error">> => atom_to_binary(E)}.
 
-run(<<"update">>,Args,_) -> edl_fleet_upgrade:part(Args);
+run(<<"update">>,Args,_) -> edl_fleet_pause:part(Args);
 run(<<"mkdir">>,#{<<"path">> := Path,<<"name">> := Name},_) ->
     edl_fleet_fs:create(Path,Name);
 run(<<"choose_folder">>,M,_) when map_size(M) =:= 0 -> edl_fleet_picker:choose();

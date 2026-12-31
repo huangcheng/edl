@@ -68,6 +68,21 @@ resolve_control(Id,Filter) ->
         _ -> {error,ambiguous_id}
     end.
 
+run({missing,Owner},Id,{recover,Bin}) ->
+    case lookup(Id,[Owner]) of
+        {ok,{missing,Owner},#{<<"protocol">> := <<"bittorrent">>,<<"dir">> := Dir,
+                              <<"delegated_to">> := null}} when is_binary(Dir) ->
+            case edl_bt_metainfo:parse(Bin) of
+                {ok,MI} ->
+                    case edl_bt_metainfo:info_hash_hex(MI) of
+                        Id -> add(<<"torrent">>,Bin,#{target => Owner,dir => Dir,recover => Id});
+                        _ -> {error,torrent_mismatch}
+                    end;
+                _ -> {error,invalid_torrent}
+            end;
+        _ -> {error,task_changed}
+    end;
+run(_,_,{recover,_}) -> {error,task_changed};
 run({missing,Owner},Id,Action) when Action =:= remove; Action =:= forget ->
     edl_fleet_registry:call({forget_missing,Owner,Id});
 run({missing,Owner},Id,{history,Op,Proof}) ->
@@ -172,6 +187,7 @@ place(Type,Data,Opts) ->
                         false -> Opts#{target => Owner}
                     end,
                     start(Type,Data,maps:remove(delegation,TargetOpts));
+                {ok,_} when is_map_key(recover,Opts) -> {error,task_changed};
                 {ok,_} when is_map_key(http_headers,Opts) -> {error,invalid_delegation};
                 {ok,Plan} -> delegate(Type,Data,Opts,Plan);
                 Error -> Error
@@ -289,9 +305,10 @@ start(Type,Data,#{target := Target} = Opts) ->
     case edl_fleet_wire:select(Target,Proto,Nodes) of
         {ok,#{id := Id}} ->
             Args = edl_fleet_ops:start_args(Type,Data,Opts),
-            Action = case maps:get(delegated,Opts,false) of
-                true -> delegated_start;
-                false -> task_start
+            Action = case Opts of
+                #{recover := Original} -> {recover,Original};
+                #{delegated := true} -> delegated_start;
+                _ -> task_start
             end,
             case edl_fleet_registry:request(Id,Action,Args) of
                 {ok,#{<<"id">> := Task}} -> {ok,#{<<"node">> => Id,<<"id">> => Task}};

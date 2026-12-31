@@ -1042,6 +1042,9 @@ for the frame limits and restart behavior.
 - [x] [Operator-triggered application updates](operations.md#worker-updates)
       for portable and Docker workers over Fleet with version checks, SHA-256
       verification, restart, reconnect and rollback tests.
+- [x] Preserve paused direct torrents and magnets during Fleet application
+      updates, recheck existing pieces, and block unsafe updates while
+      the worker is syncing, seeding or has unsupported paused jobs.
 - [ ] Confirm the portable runtime, per-user permissions, sign-in task
       and reconnect on an actual Windows x64 host.
 - [x] With recovery enabled, restarting both roles replays a missing active

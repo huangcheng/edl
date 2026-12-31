@@ -85,6 +85,8 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
                                       start => {edl_bt_torrent, start_link,
                                                 [#{id => Id,
                                                    metainfo => undefined,
+                                                   source => {magnet, Magnet, maps:get(seed_peers, Opts, [])},
+                                                   restore_paused => maps:get(restore_paused, Opts, undefined),
                                                    info_hash => InfoHash,
                                                    topics => maps:with([info_hash_v2, hybrid, web_seeds], Topics),
                                                    trackers => Trackers,
@@ -104,7 +106,7 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
                                     S1 = S#{torrents := Torrents2},
                                     %% an explicit dir is remembered as the
                                     %% next default, like the other add paths
-                                    S2 = case maps:is_key(dir, Opts) andalso
+                                    S2 = case not maps:is_key(restore_paused, Opts) andalso maps:is_key(dir, Opts) andalso
                                                  maps:get(remember_last_dir, Config) of
                                              true ->
                                                  Config2 = maps:put(download_dir, Dir, Config),
@@ -194,14 +196,15 @@ handle_call({add, TorrentBin, Opts}, _From, #{peer_id := PeerId, config := Confi
                     case validate_dir(Opts, Config) of
                         {ok, Dir} ->
                             InfoHash = maps:get(info_hash, MI),
-                            Spec = child_spec(Id, MI, Dir, Opts, PeerId, Config),
+                            Source = {torrent, TorrentBin, maps:get(seed_peers, Opts, [])},
+                            Spec = child_spec(Id, MI, Dir, Opts#{source => Source}, PeerId, Config),
                             case safe_start_child(Spec) of
                                 {ok, Pid} ->
                                     Ref = erlang:monitor(process, Pid),
                                     ets:insert(?TABLE, {Id, Pid, bittorrent, InfoHash}),
                                     Torrents2 = maps:put(Id, {Pid, Ref}, maps:get(torrents, S)),
                                     S1 = S#{torrents := Torrents2},
-                                    S2 = case maps:is_key(dir, Opts) andalso
+                                    S2 = case not maps:is_key(restore_paused, Opts) andalso maps:is_key(dir, Opts) andalso
                                                  maps:get(remember_last_dir, Config) of
                                         true ->
                                             Config2 = maps:put(download_dir, Dir, Config),
@@ -483,6 +486,8 @@ child_spec(Id, MI, Dir, Opts, PeerId, Config) ->
         start => {edl_bt_torrent, start_link,
                   [#{id => Id,
                      metainfo => MI,
+                     source => maps:get(source, Opts),
+                     restore_paused => maps:get(restore_paused, Opts, undefined),
                      fleet_role => maps:get(fleet_role,Opts,undefined),
                      dir => Dir,
                      peer_id => PeerId,

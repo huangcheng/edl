@@ -217,6 +217,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       version => V,protocols => Protocols,
                       install_method => reported(Hello,<<"install_method">>,[<<"native">>,<<"docker">>]),
                       platform => reported(Hello,<<"platform">>,[<<"windows">>,<<"macos">>,<<"linux">>]),
+                      paused_torrents => maps:get(<<"paused_torrents">>,Hello,false) =:= true,
                       auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
                       host_filesystem => maps:get(<<"host_filesystem">>,Hello,false) =:= true,
                       choose_folder => maps:get(<<"choose_folder">>,Hello,false) =:= true,

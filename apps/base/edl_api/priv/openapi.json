@@ -104,6 +104,12 @@
       },
       "delete": {"summary": "Remove download (files are kept)", "responses": {"204": {"description": "Removed"}, "409": {"description": "Task changed or owner is ambiguous"}, "404": {"$ref": "#/components/responses/NotFound"}}}
     },
+    "/api/downloads/{id}/recover": {
+      "parameters": [{"$ref":"#/components/parameters/Id"},{"name":"node","in":"query","required":true,"schema":{"type":"string"}}],
+      "post": {"summary":"Recover a missing direct torrent on the original worker in the saved folder",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["torrent"],"additionalProperties":false,"properties":{"torrent":{"type":"string","format":"byte"}}}}}},
+        "responses":{"200":{"description":"Matching task started"},"400":{"description":"Invalid or mismatched torrent"},"404":{"description":"Missing entry"},"409":{"description":"Assignment changed or unavailable"},"413":{"description":"Torrent too large"},"503":{"description":"Worker unavailable"}}}
+    },
     "/api/downloads/{id}/forget": {
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "post": {"summary": "Forget a missing Fleet task without contacting the worker or deleting files", "responses": {"200": {"description": "Forgotten"}, "404": {"$ref": "#/components/responses/NotFound"}, "409":{"description":"Task is present or absence cannot be confirmed"}, "503":{"description":"Controller unavailable"}}}

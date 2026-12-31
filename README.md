@@ -362,7 +362,7 @@ which handler owns it.
 | GET | `/api/fs` | Folder picker roots, or a capped listing with `?path=` inside a configured root |
 | GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
 | GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported `version`, `install_method` and `platform`, capacity, protocols and labels |
-| POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on an idle, connected member advertising `auto_update`. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
+| POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on an idle, connected member advertising `auto_update`. Check `update_blocked` and `paused_torrents` before updating. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
 | GET | `/api/fleet/nodes/:id/fs` | Browse configured roots or supply `?path=`. Add `host=true` on a native member advertising `host_filesystem` to list volumes and browse directories under the worker account. |
 | POST | `/api/fleet/nodes/:id/default_folder` | Send `{"path":"<absolute-folder>"}` to save a per-worker default. Returns `default_dir` and `default_pinned: true`. Subsequent roots requests include both fields. |
 | POST | `/api/fleet/nodes/:id/folders` | Create one directory on a connected `host_filesystem` worker. Send `path` (absolute parent) and `name` (one component). Returns 201 with `created` or 409 on conflict. |
@@ -377,6 +377,7 @@ which handler owns it.
 | GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` applies to BitTorrent and ed2k) |
 | POST | `/api/downloads/:id/remove_files` | Remove the task and files created by it on the owning worker. Supply `?node=` for a particular owner. Returns 409 for unsupported workers or unsafe deletion. |
 | DELETE | `/api/downloads/:id` | Remove a live download and its URL resume state, keeping files. For a confirmed missing Fleet task only the queue record is removed. |
+| POST | `/api/downloads/:id/recover?node=<owner>` | Submit only `{"torrent":"<base64>"}` for a missing direct torrent. Checks the info hash and reuses the saved worker and folder. Returns 400 for a mismatch or 409 for a changed assignment. |
 | POST | `/api/downloads/:id/forget` | Clear a missing Fleet entry. Supply `?node=` to identify its owner. Returns 409 if the task is present or its absence cannot be confirmed. No worker or file operations are performed. |
 | POST | `/api/downloads/:id/delete_history?node=:owner` | Delete the local file at the saved folder and name on its original worker, then clear the entry. An already missing file succeeds. An unsafe target or failed deletion returns 409. |
 | POST | `/api/downloads/:id/check_history?node=:owner` | Ask the original worker to check one fully received, missing HTTP download. Returns its recorded dir, name, size and a file proof. |

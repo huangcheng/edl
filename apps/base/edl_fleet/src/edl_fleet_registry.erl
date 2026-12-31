@@ -138,6 +138,21 @@ handle_call({forget_missing,Id,Task},_,#{requests := Requests} = S) ->
         _ -> {error,task_changed}
     end,
     {reply,Result,S};
+%% Re-check absence and the pinned directory at dispatch, after reading
+%% and validating the supplied torrent outside the registry.
+handle_call({request,Id,{recover,Task},#{<<"args">> := #{<<"dir">> := Dir}} = Msg,Timeout},
+            From,#{requests := Requests} = S) ->
+    case {ets:lookup(edl_fleet_tasks,{Id,Task}),ets:lookup(edl_fleet_nodes,Id),
+          ets:lookup(edl_fleet_meta,{expected,Id})} of
+        {[{_,#{<<"error">> := <<"node_task_lost">>,<<"protocol">> := <<"bittorrent">>,
+               <<"dir">> := Dir} = D}],[{_,#{connected := true,pid := Pid}}],[{_,Present}]}
+          when not is_map_key(placement,D),not is_map_key(Task,Present) ->
+            case lists:any(fun({P,_,_,_}) -> P =:= Pid end,maps:values(Requests)) of
+                true -> {reply,{error,task_changed},S};
+                false -> handle_call({request,Id,task_start,Msg,Timeout},From,S)
+            end;
+        _ -> {reply,{error,task_changed},S}
+    end;
 handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
@@ -149,7 +164,8 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
                      not is_map_key(choose_folder,N) orelse map_get(choose_folder,N) =/= true ->
             {reply,{error,unsupported},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"update">>,
-                     map_get(auto_update,N) =/= true ->
+                     map_get(auto_update,N) =/= true orelse map_get(update_blocked,N) =/= false
+                     orelse map_get(tasks,N) =/= 0 ->
             {reply,{error,update_unavailable},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
                      map_get(remove_files,N) =/= true ->
@@ -345,7 +361,8 @@ commit({join,Key},N,{Pid,_} = From,#{tokens := Tokens} = S) ->
         error -> Tokens
     end,
     Now = erlang:system_time(second),
-    New = N#{pid => Pid,monitor => monitor(process,Pid),connected => true,connected_at => Now,last_seen => Now},
+    New = N#{pid => Pid,monitor => monitor(process,Pid),connected => true,
+             update_blocked => syncing,connected_at => Now,last_seen => Now},
     ets:delete(edl_fleet_meta,{expected,maps:get(id,N)}),
     store(New),
     event(<<"node_joined">>,N),
@@ -549,6 +566,7 @@ send_request(Id,Action,Args) ->
     Base = #{<<"ref">> => hex(16),<<"args">> => Args},
     {Type,Msg,Timeout} = case Action of
         task_start -> {task_start,Base,2000};
+        {recover,_} -> {task_start,Base,2000};
         delegated_start -> {task_start,Base#{delegated => true},2000};
         remove_files -> {op,Base#{<<"action">> => <<"remove_files">>},30000};
         update -> {op,Base#{<<"action">> => <<"update">>},12000};
@@ -557,11 +575,12 @@ send_request(Id,Action,Args) ->
         fs_list -> {op,Base#{<<"action">> => <<"fs_list">>},5000};
         _ -> {op,Base#{<<"action">> => atom_to_binary(Action)},2000}
     end,
+    Dispatch = case Action of {recover,_} -> Action; _ -> Type end,
     case edl_fleet_wire:encode(Type,maps:remove(delegated,Msg)) of
-        {ok,_} -> dispatch_request(Id,Type,Msg,Timeout);
+        {ok,_} -> dispatch_request(Id,Dispatch,Msg,Timeout);
         _ when Type =:= task_start ->
             case edl_fleet_wire:torrent_start(Msg) of
-                {ok,Start,Data} -> dispatch_request(Id,Type,Start#{parts => Data},30000);
+                {ok,Start,Data} -> dispatch_request(Id,Dispatch,Start#{parts => Data},30000);
                 error -> {error,too_large}
             end;
         _ -> {error,too_large}
@@ -724,7 +743,39 @@ shared_entry(Node,Id,#{<<"dir">> := Dir,<<"name">> := Name}) ->
 owned(Id) -> ets:match_object(edl_fleet_tasks,{{Id,'_'},'_'}).
 
 recount(#{id := Id} = N) ->
-    Active = [ok || {_,#{<<"state">> := V}} <- owned(Id),
+    Rows = owned(Id),
+    Active = [ok || {_,#{<<"state">> := V}} <- Rows,
                     not lists:member(V,[<<"completed">>,<<"paused">>,<<"seeding">>,<<"error">>])],
-    store(N#{tasks := length(Active)}),
+    %% After admission the compact inventory precedes the detailed snapshots.
+    %% Do not call an older worker idle before its paused jobs are known.
+    Block = case ets:lookup(edl_fleet_meta,{expected,Id}) of
+        [{_,Present}] ->
+            Known = maps:from_list([{Task,H} || {{_,Task},#{digest := H} = D} <- Rows,
+                                        maps:get(<<"error">>,D,none) =/= <<"node_task_lost">>]),
+            case maps:with(maps:keys(Present),Known) =:= Present of
+                true -> update_block(Rows,maps:get(paused_torrents,N,false));
+                false -> syncing
+            end;
+        [] -> syncing
+    end,
+    store(N#{tasks := length(Active),update_blocked => Block}),
     ok.
+
+update_block([],_) -> false;
+update_block([{_,#{<<"state">> := <<"seeding">>}}|_],_) -> seeding;
+update_block([{_,#{<<"state">> := <<"paused">>,<<"protocol">> := <<"bittorrent">>} = D}|Rest],true)
+  when not is_map_key(placement,D) -> update_block(Rest,true);
+update_block([{_,#{<<"state">> := <<"paused">>}}|_],_) -> paused;
+update_block([_|Rest],Supported) -> update_block(Rest,Supported).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+update_block_test() ->
+    D = #{<<"state">> => <<"paused">>,<<"protocol">> => <<"bittorrent">>},
+    ?assertEqual(paused,update_block([{key,D}],false)),
+    ?assertEqual(false,update_block([{key,D}],true)),
+    ?assertEqual(paused,update_block([{key,D#{placement => #{}}}],true)),
+    ?assertEqual(paused,update_block([{key,D#{<<"protocol">> => <<"http">>}}],true)),
+    ?assertEqual(seeding,update_block([{key,D#{<<"state">> => <<"seeding">>}}],true)).
+-endif.

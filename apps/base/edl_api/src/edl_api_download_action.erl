@@ -1,3 +1,4 @@
+%% POST /api/downloads/:id/recover
 %% POST /api/downloads/:id/forget
 %% POST /api/downloads/:id/remove_files
 %% POST /api/downloads/:id/pause
@@ -15,7 +16,7 @@ allowed_methods(Req, State) ->
 resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
     Action = cowboy_req:binding(action, Req),
-    Valid = lists:member(Action, [<<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>,
+    Valid = lists:member(Action, [<<"recover">>, <<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>,
                                   <<"check_history">>, <<"remove_history">>, <<"delete_history">>]),
     case Valid andalso edl_api_tasks:resolve(Req,Id) of
         {ok,Owner,_} ->
@@ -33,6 +34,25 @@ content_types_accepted(Req, State) ->
       {{<<"application">>, <<"x-www-form-urlencoded">>, '*'}, from_json},
       {{<<"text">>, <<"plain">>, '*'}, from_json}], Req, State}.
 
+from_json(Req0, #{action := <<"recover">>,id := Id,owner := {missing,Node} = Owner} = State) ->
+    case edl_api_json:read_body(Req0,edl_api_json:max_body()) of
+        {ok,Body,Req} ->
+            case {[V || {<<"node">>,V} <- cowboy_req:parse_qs(Req)],edl_api_json:decode_json(Body)} of
+                {[Node],{ok,#{<<"torrent">> := Data} = M}} when is_binary(Data),map_size(M) =:= 1 ->
+                    case try base64:decode(Data) catch _:_ -> invalid end of
+                        invalid -> edl_api_json:reply_error(Req,State,invalid_torrent);
+                        Bin ->
+                            case edl_api_tasks:run(Owner,Id,{recover,Bin}) of
+                                {ok,Reply} -> edl_api_json:reply(Req,State,200,Reply);
+                                {error,E} -> edl_api_json:reply_error(Req,State,E)
+                            end
+                    end;
+                _ -> edl_api_json:reply_error(Req,State,invalid_request)
+            end;
+        {error,E} -> edl_api_json:reply_error(Req0,State,E)
+    end;
+from_json(Req,#{action := <<"recover">>} = State) ->
+    edl_api_json:reply_error(Req,State,task_changed);
 from_json(Req, State) ->
     case State of
         #{id := Id, action := Action} ->

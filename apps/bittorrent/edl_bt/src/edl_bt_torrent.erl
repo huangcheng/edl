@@ -17,7 +17,7 @@
 -behaviour(gen_server).
 
 -export([start_link/1, peer_spec/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3, format_status/1]).
 
 -define(SWEEP_INTERVAL, 15000).
 -define(REQUEST_TIMEOUT, 30000).
@@ -55,6 +55,7 @@
     web_timer = undefined,
     web_cursor = 0,
     fallback_from = undefined,
+    source = undefined,
     proof_jobs = #{},
     metainfo :: map(),
     dir :: binary(),
@@ -154,11 +155,15 @@ peer_spec(Pid) ->
 %% init
 %%-----------------------------------------------------------------------------
 
+%% A torrent or magnet can carry private tracker credentials.
+format_status(Status) -> maps:without([state,message,reason,log],Status).
+
 init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
          announce := Announce, seed_peers := SeedPeers, config := Config} = Spec]) ->
     process_flag(trap_exit, true),
     StateDir = maps:get(state_dir, Config, <<"./state">>),
-    Base = #state{
+    Restore = maps:get(restore_paused, Spec, undefined),
+    Base0 = #state{
         id = Id,
         dir = Dir,
         peer_id = PeerId,
@@ -166,13 +171,18 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         state_dir = StateDir,
         announce_enabled = Announce,
         announce_key = rand:uniform(16#7FFFFFFF),
+        source = maps:get(source, Spec, undefined),
         seed_peers = SeedPeers,
         fleet_role = maps:get(fleet_role,Spec,undefined),
         metainfo = MI,
         dht = Announce andalso whereis(edl_bt_dht_node) =/= undefined
     },
+    {Base,ChokeTimer} = case Restore of
+        undefined -> {Base0,erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)};
+        #{priorities := Priorities, limits := Limits, uploaded := Uploaded} ->
+            {Base0#state{status = paused,priorities = Priorities,limits = Limits,uploaded = Uploaded},undefined}
+    end,
     SweepTimer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep),
-    ChokeTimer = erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick),
     case MI of
         #{} ->
             init_from_metainfo(MI, Base, SweepTimer, ChokeTimer);
@@ -189,10 +199,15 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
                 left = 16#7FFFFFFF,
                 announce_urls = Trackers,
                 metadata = Metadata,
-                status = metadata
+                sweep_timer = SweepTimer,
+                choke_timer = ChokeTimer,
+                status = case Restore of undefined -> metadata; _ -> paused end
             },
             _ = publish_status(S),
-            {ok, start_metadata(S#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer})}
+            case Restore of
+                undefined -> {ok,start_metadata(S)};
+                _ -> {ok,S}
+            end
     end.
 
 %% Peers connected before the metadata arrived had their bitfields and
@@ -253,13 +268,18 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
                 storage = Storage,
                 readers = Readers,
                 reader_next = maps:keys(Readers),
-                status = checking,
+                selected = selection(State1),
                 checking = true,
-                down_limiter = edl_rate_limit:paced(maps:get(max_download_rate, State1#state.config, 0) * 1024, ?BLOCK_SIZE),
-                up_limiter = edl_rate_limit:paced(maps:get(max_upload_rate, State1#state.config, 0) * 1024, ?BLOCK_SIZE)
+                down_limiter = initial_limit(down,max_download_rate,State1),
+                up_limiter = initial_limit(up,max_upload_rate,State1)
             },
-            _ = publish_status(State),
-            {ok, start_check(State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer})};
+            Checking = start_check(State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer}),
+            %% Keep the first inventory paused, even while verifying existing pieces.
+            Initial = case Base#state.status of
+                paused -> Checking#state{status = paused};
+                _ -> Checking
+            end,
+            {ok, publish_status(Initial)};
         {error, Reason} ->
             {stop, {storage_error, Reason}}
     end.
@@ -653,6 +673,13 @@ stream_hash(Storage, Index, Offset, Size, Ctx) ->
 %% Calls
 %%-----------------------------------------------------------------------------
 
+%% Only a direct, paused job can cross the update boundary. Never put the
+%% source in status snapshots, events or the public download registry.
+handle_call(paused_source, _From, #state{status = paused, fleet_role = undefined,
+            source = {_,_,_} = Source} = S) ->
+    {reply,{ok,Source,#{dir => S#state.dir,announce => S#state.announce_enabled,
+                          priorities => S#state.priorities,limits => S#state.limits,
+                          uploaded => S#state.uploaded}},S};
 handle_call(peer_network, _From, S) ->
     {reply,{ok,peer_network(S)},S};
 handle_call(status, _From, S) ->
@@ -2388,6 +2415,10 @@ pace_requests(Pid,[{_,_,Len} = Block|Rest] = Pending,S,Acc) ->
 allow_up(S, Bytes) ->
     {Allowed, Limiter} = edl_rate_limit:allow(S#state.up_limiter, Bytes, now_ms()),
     {Allowed, S#state{up_limiter = Limiter}}.
+
+initial_limit(Key,Setting,S) ->
+    Rate = rate_bytes(maps:get(Key,S#state.limits),maps:get(Setting,S#state.config,0)),
+    edl_rate_limit:paced(Rate,?BLOCK_SIZE).
 
 changed_limit(Key,Value,Setting,Old,S) ->
     case Value =:= maps:get(Key,S#state.limits) of

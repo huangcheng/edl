@@ -26,7 +26,7 @@ newer(V,Old) ->
 
 push(Id,#{<<"version">> := V} = M) when map_size(M) =:= 1 ->
     case edl_fleet_registry:call({get,Id}) of
-        {ok,#{connected := true,auto_update := true,version := Old,tasks := 0}} ->
+        {ok,#{connected := true,auto_update := true,version := Old,tasks := 0,update_blocked := false}} ->
             case newer(V,Old) of
                 true -> publish(Id,V);
                 false -> {error,update_unavailable}

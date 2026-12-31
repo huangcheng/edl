@@ -6,7 +6,9 @@
 start_link(Opts) ->
     {ok,spawn_link(fun() ->
         Id = identity(maps:get(state_dir,Opts),maps:get(name,Opts)),
-        edl_fleet_records:start(maps:get(state_dir,Opts),node,Id),
+        Dir = maps:get(state_dir,Opts),
+        edl_fleet_pause:restore(Dir,Id),
+        edl_fleet_records:start(Dir,node,Id),
         connect(Opts,Id,1)
     end)}.
 
@@ -86,6 +88,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
           <<"host_filesystem">> => edl_fleet_fs:host_enabled(),
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
+          <<"paused_torrents">> => true,
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
           <<"peer_details">> => true, <<"peer_network">> => true, <<"torrent_parts">> => true, <<"http_headers">> => true,
           <<"delete_history">> => true, <<"history_files">> => true,

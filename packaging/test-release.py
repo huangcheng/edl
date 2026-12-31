@@ -690,6 +690,12 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         magnet = "magnet:?xt=urn:btih:" + os.urandom(20).hex()
         active = request(control, "downloads", {"magnet": magnet, "node": node_id})["id"]
         active_path = "downloads/" + active
+        # Simulate an old worker that loses a paused task on a cold restart.
+        original = {"torrent": base64.b64encode(large).decode()}
+        interrupted = request(control, "downloads", {**original, "node": node_id})["id"]
+        interrupted_path = "downloads/" + interrupted
+        until(lambda: request(control, interrupted_path)["state"] == "seeding", "original torrent")
+        request(control, interrupted_path + "/pause?node=" + node_id, {})
 
         def saved(name):
             path = Path(work, name, "fleet-tasks.json")
@@ -701,6 +707,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
             if b"magnet:" in content or replay.read_bytes() in content:
                 raise RuntimeError("release replay checkpoint privacy failed")
             records = json.loads(content)
+            if not any(row["id"] == interrupted and row["state"] == "paused" for row in records):
+                return False
             if not any(row["id"] == active and row["state"] == "metadata"
                        and ("replay" in row) == (name == "control") for row in records):
                 return False
@@ -731,6 +739,20 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         if request(member, active_path)["state"] != "metadata" or "replay" in request(control, active_path):
             raise RuntimeError("release replay visibility failed")
         owner = "?node=" + node_id
+        until(lambda: request(control, interrupted_path).get("error") == "node_task_lost", "lost torrent")
+        recover = interrupted_path + "/recover"
+        request(control, recover, original, expected=400)
+        request(control, recover + owner, {**original, "dir": "other"}, expected=400)
+        request(control, recover + owner, {"torrent": "bad"}, expected=400)
+        request(control, recover + owner, torrent, expected=400)
+        request(member, interrupted_path, expected=404)
+        restored = request(control, recover + owner, original)
+        if restored != {"id": interrupted, "node": node_id}:
+            raise RuntimeError("release torrent recovery changed assignment")
+        until(lambda: request(control, interrupted_path)["state"] == "seeding", "torrent recovery")
+        request(control, recover + owner, original, expected=409)
+        request(control, interrupted_path, method="DELETE")
+        print("release missing torrent recovery passed", flush=True)
         request(control, active_path + "/forget" + owner, {}, expected=409)
         request(control, target + "/remove_files" + owner, {}, expected=409)
         request(control, target + "/resume" + owner, {}, expected=409)

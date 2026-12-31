@@ -187,7 +187,33 @@ with a manual Docker deployment. Without it the host family is unknown.
 
 ### Install from Fleet
 
-Pause transfers and seeding. Select **Update available → Update worker**
+Finish active downloads and seeding, or pause direct BitTorrent jobs on
+workers **already running v0.8.6 or newer**. Fleet reports
+`paused_torrents` when a worker supports that handoff. An older worker
+cannot preserve a paused download during its first upgrade. Finish it
+first, or keep its original source, note the destination, remove only
+the queue entry and add it again after the update. If an earlier update
+already left a missing torrent, open its details and supply the original
+torrent file. Recovery checks the info hash before reusing the worker
+and folder. The controller keeps bounded, encrypted destination hints
+for paused and missing direct torrents alongside its HTTP receipts.
+If the destination is unavailable, add the original source to the same
+worker and folder. The matching entry is replaced after a successful add.
+
+Both individual and bulk updates wait for the task inventory. The node
+field `update_blocked` reports `syncing`, `seeding`, `paused` (a paused
+job cannot be restored) or `false`. Active jobs still count toward `tasks`.
+The worker saves direct paused torrents and magnets just before restart.
+It encrypts their sources, destination, explicit peers, file priorities,
+upload count and rate limits in its state directory. The handoff is limited
+to 256 tasks and 64 MiB of encoded data. A failed save stops the update.
+The worker restores the jobs before its first inventory and keeps them
+paused until **Resume**. It rechecks pieces from disk and retrieves missing
+magnet metadata on resume. The checkpoint survives a failed trial and is
+removed after confirmation or rollback. This handoff applies to Fleet
+application updates. It does not cover arbitrary service restarts.
+
+Select **Update available → Update worker**
 on a connected worker with `auto_update` enabled. The controller sends its
 local release over the existing mutually authenticated Fleet connection.
 The worker checks SHA-256, version and activity, stages the new application
