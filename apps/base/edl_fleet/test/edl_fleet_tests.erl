@@ -208,6 +208,11 @@ silent_member(#{state_dir := Dir,name := Name,token := Token,address := {Host,Po
         wait(fun() -> count() =:= 0 end)
     after ssl:close(S) end.
 
+http_options_test() ->
+    Opts = #{connections => 3,max_retries => 0},
+    Request = edl_fleet_ops:start_args(<<"url">>,<<"https://example.invalid/data">>,Opts),
+    ?assertEqual({ok,Opts},edl_http_chunks:options(Request)).
+
 replay_test() ->
     Key = crypto:strong_rand_bytes(32),
     Task = binary:copy(<<"b">>,40),

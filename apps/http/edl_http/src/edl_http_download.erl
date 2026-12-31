@@ -43,6 +43,10 @@
     mirrors = [],
     rotation = [],
     retry = #{},
+    cooldown = undefined,
+    max_retries = undefined,
+    window = ?CONNECTIONS,
+    successes = 0,
     ready = [],
     commits = [],
     writer = undefined,
@@ -93,11 +97,12 @@ init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
                         name_fixed = maps:is_key(filename, Opts),
                         requested = lists:sublist(lists:uniq(maps:get(mirrors,Opts,[]) -- [Url]),8),
                         checksum = maps:get(checksum,Opts,undefined),
+                        max_retries = maps:get(max_retries,Opts,undefined),
                         connections = max(1,min(16,maps:get(connections, Opts,
                                                 maps:get(http_connections, Config, ?CONNECTIONS)))),
                         limits = #{down => Down},
                         down_limiter = edl_rate_limit:new(Down * 1024)},
-            S1 = load_state(S0),
+            S1 = load_state(S0#state{window = S0#state.connections}),
             {ok, start_probe(S1)};
         {error, Reason} ->
             {stop, Reason}
@@ -119,7 +124,7 @@ handle_call(pause, _From, S) ->
     S2 = persist(S1),
     {reply, ok, publish(S2)};
 handle_call(resume, _From, #state{status = Status} = S) when Status =:= paused; Status =:= error ->
-    {reply, ok, start_probe(S#state{status = connecting, error = undefined})};
+    {reply, ok, start_probe(S#state{status = connecting, error = undefined,window = S#state.connections})};
 handle_call(resume, _From, S) ->
     {reply, ok, S};
 handle_call({set_limits, Limits}, _From, S) when is_map(Limits) ->
@@ -192,10 +197,11 @@ handle_info({seg_error, Worker, Index, Reason}, #state{workers = W} = S) ->
     end;
 handle_info({timeout,Ref,{sample,Last}}, #state{rate_timer = Ref,status = downloading} = S) ->
     {noreply,sample_rates(Last,S#state{rate_timer = undefined})};
-handle_info({retry,Index,Token}, #state{retry = Retry,ready = Ready} = S) ->
-    case maps:find(Index,Retry) of
-        {ok,{_,Token,_}} -> {noreply,fill(S#state{ready = [Index|Ready]})};
-        _ -> {noreply,S}
+handle_info({timeout,Ref,retry}, #state{cooldown = {Ref,_,_,_}} = S) ->
+    Next = S#state{cooldown = undefined},
+    case Next#state.status of
+        connecting -> {noreply,start_probe(Next)};
+        downloading -> {noreply,publish(fill(Next))}
     end;
 handle_info({'DOWN',Ref,process,Pid,normal},
             #state{writer = {Pid,Ref},commits = [{I,Bytes}|Rest],done = Done} = S) ->
@@ -203,7 +209,7 @@ handle_info({'DOWN',Ref,process,Pid,normal},
                       downloaded = S#state.downloaded+Bytes,retry = maps:remove(I,S#state.retry)},
     Next = case map_size(Done)+1 =:= S#state.chunks of
         true -> complete(Updated);
-        false -> fill(commit(Updated))
+        false -> fill(commit(recover_window(Updated)))
     end,
     {noreply,publish(Next)};
 handle_info({'DOWN',Ref,process,Pid,_}, #state{writer = {Pid,Ref}} = S) ->
@@ -245,9 +251,11 @@ handle_info({single_done, Worker, Bytes, Offset}, #state{workers = Workers, size
                  end,
             {noreply, publish(S2)}
     end;
-handle_info({single_error, Worker, _Reason}, #state{workers = Workers} = S) ->
+handle_info({single_error, Worker, Reason}, #state{workers = Workers} = S) ->
     case maps:is_key(Worker, Workers) of
-        true -> {noreply, publish(fail(S#state{workers = maps:remove(Worker, Workers)}, seg_error_reason(_Reason)))};
+        true ->
+            Next = S#state{workers = maps:remove(Worker, Workers)},
+            {noreply,retry_request(single,Reason,Next)};
         false -> {noreply, S}
     end;
 handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{prober = {Ref, _Token, _}} = S) ->
@@ -321,22 +329,94 @@ commit(#state{writer = undefined,commits = [{I,Bytes}|_],done = Done} = S) ->
     S#state{writer = Job};
 commit(S) -> S.
 
-retry(Pid,Reason,#state{workers = W,retry = Retry,mirrors = Mirrors} = S) ->
+%% Block new work for the entire file during backoff. Otherwise an
+%% unavailable origin can exhaust the retry queue with fresh ranges
+%% before even the first retry is due. In-flight writes can still commit.
+retry(Pid,Reason,#state{workers = W,mirrors = Mirrors} = S) ->
     {{I,Source,_},Remaining} = maps:take(Pid,W),
-    {Attempts,_,_} = maps:get(I,Retry,{0,undefined,undefined}),
     Fleet = case S#state.fetch_from of
         undefined -> lists:delete(Source,S#state.fleet);
         _ -> S#state.fleet
     end,
     New = S#state{workers = Remaining,mirrors = lists:delete(Source,Mirrors),
                   fleet = Fleet,rotation = []},
-    case Attempts >= 4 orelse map_size(Retry) >= 64 of
-        true -> publish(fail(New,Reason));
-        false ->
-            Token = make_ref(),
-            Timer = erlang:send_after(min(30000,1000 bsl Attempts),self(),{retry,I,Token}),
-            publish(fill(New#state{retry = Retry#{I => {Attempts+1,Token,Timer}}}))
+    case Source =/= S#state.url orelse transient(Reason) of
+        true -> backoff(I,Reason,New#state{ready = [I|New#state.ready]});
+        false -> publish(fail(New,Reason))
     end.
+
+retry_request(Key,Reason,S) ->
+    Failure = case Key of probe -> {probe,Reason}; single -> Reason end,
+    case transient(Reason) of
+        true -> backoff(Key,Failure,S#state{status = connecting});
+        false -> publish(fail(S,Failure))
+    end.
+
+transient({http_status,Code,_}) -> transient({http_status,Code});
+transient({http_status,Code}) -> lists:member(Code,[408,425,429,500,502,503,504]);
+transient({failed_connect,Details}) when is_list(Details) ->
+    lists:any(fun
+        ({_,_,Reason}) -> transient(Reason);
+        (_) -> false
+    end,Details);
+transient({shutdown,Reason}) -> transient(Reason);
+transient({short_body,_,_}) -> true;
+transient({worker,_}) -> true;
+transient(Reason) ->
+    lists:member(Reason,[timeout,connect_timeout,closed,socket_closed_remotely,server_closed,
+                         econnreset,econnrefused,econnaborted,etimedout,enetdown,enetunreach,
+                         ehostunreach,nxdomain,eai_again]).
+
+retry_after({probe,Reason}) -> retry_after(Reason);
+retry_after({http_status,_,Delay}) -> Delay;
+retry_after(_) -> 0.
+
+retry_limit(_,#state{max_retries = N}) when is_integer(N) -> N;
+retry_limit(I,_) when is_integer(I) -> 8;
+retry_limit(_,_) -> 3.
+
+backoff(Key,Reason,#state{retry = Retry} = S) ->
+    Attempt = maps:get(Key,Retry,0)+1,
+    Delay = max(min(30,1 bsl (Attempt-1)),retry_after(Reason)),
+    case Attempt > retry_limit(Key,S) orelse Delay > 86400 of
+        true -> publish(fail(S,Reason));
+        false ->
+            Next = S#state{retry = Retry#{Key => Attempt}},
+            publish(schedule_retry(Delay,Attempt,Reason,Next))
+    end.
+
+schedule_retry(Delay,Attempt,Reason,#state{cooldown = undefined,window = Window} = S) ->
+    Ref = erlang:start_timer(Delay*1000,self(),retry),
+    S#state{cooldown = {Ref,Attempt,Delay,issue(Reason)},successes = 0,
+            window = max(1,Window div 2)};
+schedule_retry(Delay,Attempt,Reason,#state{cooldown = {Ref,_,_,_}} = S) ->
+    case erlang:read_timer(Ref) of
+        Remaining when is_integer(Remaining), Remaining >= Delay*1000 -> S;
+        _ ->
+            erlang:cancel_timer(Ref),
+            Timer = erlang:start_timer(Delay*1000,self(),retry),
+            S#state{cooldown = {Timer,Attempt,Delay,issue(Reason)}}
+    end.
+
+recover_window(#state{cooldown = undefined,window = W,connections = Max,successes = N} = S) when W < Max ->
+    case N+1 >= 8 of
+        true -> S#state{window = W+1,successes = 0};
+        false -> S#state{successes = N+1}
+    end;
+recover_window(S) -> S.
+
+%% Only fixed categories and numeric HTTP codes may cross Fleet.
+issue({probe,R}) -> issue(R);
+issue({http_status,N,_}) -> issue({http_status,N});
+issue({http_status,N}) when is_integer(N), N >= 100, N < 600 -> integer_to_binary(N);
+issue(timeout) -> <<"timeout">>;
+issue({write,_}) -> <<"storage">>;
+issue({open,_}) -> <<"storage">>;
+issue(checkpoint_failed) -> <<"storage">>;
+issue({checksum_mismatch,_}) -> <<"checksum">>;
+issue(invalid_range_response) -> <<"range">>;
+issue({worker,_}) -> <<"worker">>;
+issue(R) -> case transient(R) of true -> <<"network">>; false -> <<"failed">> end.
 
 %%-----------------------------------------------------------------------------
 %% Probe / planning
@@ -350,7 +430,7 @@ start_probe(#state{fetch_from = {Provider,Exec},id = Id} = S) ->
         Result = wait_for_executor(Provider,Id,Exec,250),
         Parent ! {probe_result,Token,Result}
     end,[link,monitor]),
-    publish(S#state{provider = Provider,prober = {Ref,Token,Pid},status = connecting,connections = 2});
+    publish(S#state{provider = Provider,prober = {Ref,Token,Pid},status = connecting,connections = 2,window = 2});
 start_probe(S) ->
     Parent = self(),
     Url = S#state.url,
@@ -436,11 +516,11 @@ handle_probe_result({ok,Headers,_,_,_} = Result,#state{verification = #{expected
         true -> start_plan(Result,S)
     end;
 handle_probe_result({ok,_,_,_,_} = Result,S) -> start_plan(Result,S);
-handle_probe_result({error,Reason},S) -> publish(fail(S,{probe,Reason})).
+handle_probe_result({error,Reason},S) -> retry_request(probe,Reason,S).
 
 start_plan({ok, Headers, Ranges, Mirrors, {Key,Fleet,Share}}, #state{size = Size0, validator = Validator0,
                                                    done = Done0, downloaded = D0} = S0) ->
-    S = apply_disposition(Headers, S0),
+    S = apply_disposition(Headers, S0#state{retry = maps:remove(probe,S0#state.retry)}),
     Size = max(0,resource_size(Headers)),
     Validator = header_bin(<<"etag">>, Headers, <<>>),
     HasProgress = D0 > 0 orelse maps:size(Done0) > 0,
@@ -504,19 +584,22 @@ probe_url_2(Url, Opts, Profile) ->
     case httpc:request(head, {binary_to_list(Url), []}, Opts, [], Profile) of
         {ok, {{_, 200, _}, Headers, _}} ->
             {ok, Headers, header_bin(<<"accept-ranges">>, Headers, <<>>) =:= <<"bytes">>};
+        {ok, {{_, Status, _}, Headers, _}} when Status =:= 429; Status =:= 503 ->
+            status_error(Status,Headers);
         _ ->
             case httpc:request(get, {binary_to_list(Url), [{"Range", "bytes=0-0"}]},
                                Opts, [{body_format, binary}], Profile) of
                 {ok, {{_, 206, _}, Headers, _}} -> {ok, Headers, true};
                 {ok, {{_, 200, _}, Headers, _}} -> {ok, Headers, false};
-                {ok, {{_, Status, _}, _, _}} -> {error, {http_status, Status}};
+                {ok, {{_, Status, _}, Headers, _}} -> status_error(Status,Headers);
                 {error, Reason} -> {error, Reason}
             end
     end.
 
 %% At most one in-flight chunk per mirror. Spare connections go to
 %% the origin. Fast workers become available first and take more work.
-fill(#state{workers = W,connections = Max,commits = Q} = S) when map_size(W)+length(Q) >= Max -> S;
+fill(#state{cooldown = Wait} = S) when Wait =/= undefined -> S;
+fill(#state{workers = W,window = Max,commits = Q} = S) when map_size(W)+length(Q) >= Max -> S;
 fill(#state{ready = [I|Rest]} = S) -> fill(spawn_chunk(I,S#state{ready = Rest}));
 fill(#state{cursor = N,chunks = N} = S) -> S;
 fill(#state{cursor = I,done = Done} = S) ->
@@ -719,8 +802,8 @@ stream_loop(ReqId, Next, Fd, Offset, Received, Expected, NoRange, Parent) ->
                 Expected when Received =:= Expected -> {ok, Received};
                 Expected -> {error, {short_body, Received, Expected}}
             end;
-        {http, {ReqId, {{_, Status, _}, _, _}}} ->
-            {error, {http_status, Status}};
+        {http, {ReqId, {{_, Status, _}, Headers, _}}} ->
+            status_error(Status,Headers);
         {http, {ReqId, {error, Reason}}} ->
             %% connection failures and a stream closed by the origin
             {error, Reason};
@@ -801,10 +884,11 @@ await_grant(Parent, Bytes) ->
             receive stop -> stopped after ?GRANT_WAIT_MS -> await_grant(Parent, Bytes) end
     end.
 
-%% `stopped` is only ever reported by a worker we stopped ourselves; it
-%% is not an error of the download.
-seg_error_reason(stopped) -> stopped;
-seg_error_reason(Reason) -> Reason.
+status_error(Code,Headers) ->
+    case header_int(<<"retry-after">>,Headers,0) of
+        N when N > 0 -> {error,{http_status,Code,min(86401,N)}};
+        _ -> {error,{http_status,Code}}
+    end.
 
 stop_workers(#state{workers = Workers} = S) ->
     %% a graceful stop lets the worker cancel its streaming request; an
@@ -813,9 +897,12 @@ stop_workers(#state{workers = Workers} = S) ->
         (Pid,{_,{fleet,_,_,_,_},_}) -> exit(Pid,kill);
         (Pid,_) -> Pid ! stop
     end,Workers),
-    [erlang:cancel_timer(Timer) || {_,_,Timer} <- maps:values(S#state.retry)],
+    case S#state.cooldown of
+        undefined -> ok;
+        {Timer,_,_,_} -> erlang:cancel_timer(Timer)
+    end,
     [begin exit(Pid,kill), demonitor_ref(Ref) end || {Pid,Ref} <- [S#state.writer,S#state.checker]],
-    stop_sampling(S#state{workers = #{},commits = [],retry = #{},ready = [],writer = undefined,checker = undefined}).
+    stop_sampling(S#state{workers = #{},commits = [],retry = #{},cooldown = undefined,successes = 0,ready = [],writer = undefined,checker = undefined}).
 
 %%-----------------------------------------------------------------------------
 %% State / status
@@ -988,8 +1075,16 @@ status_map(#state{verification = #{display_name := Name,parts := N},status = Sta
         sources=>#{total=>0,connected=>0,dropped=>0}};
 status_map(#state{id = Id, url = Url, protocol = Protocol,file = File, dir = Dir, status = Status,
                   size = Size, downloaded = D, chunks = Count, mirrors = Mirrors, done = Done,
-                  error = Error, limits = Limits}) ->
-    #{
+                  error = Error, limits = Limits} = S) ->
+    Info = case S#state.cooldown of
+        {_,Attempt,Delay,Issue} ->
+            #{retry_attempt => Attempt,retry_delay => Delay,http_issue => Issue};
+        undefined when Status =:= error -> #{http_issue => issue(Error)};
+        undefined -> #{}
+    end,
+    Info#{
+        active_requests => map_size(S#state.workers),
+        connection_limit => S#state.connections,
         id => Id,
         protocol => Protocol,
         name => filename:basename(File),

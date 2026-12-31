@@ -153,14 +153,16 @@ opts_from(Map) when is_map_key(<<"node">>,Map); is_map_key(<<"node_labels">>,Map
                 _ -> {error,invalid_selector}
             end
     end;
-opts_from(Map) when is_map_key(<<"seed_to_fleet">>,Map); is_map_key(<<"mirrors">>,Map); is_map_key(<<"checksum">>,Map) ->
+opts_from(Map) when is_map_key(<<"connections">>,Map); is_map_key(<<"max_retries">>,Map);
+                    is_map_key(<<"seed_to_fleet">>,Map); is_map_key(<<"mirrors">>,Map); is_map_key(<<"checksum">>,Map) ->
     case edl_url:scheme(maps:get(<<"url">>,Map,undefined)) of
         {ok,Scheme} when Scheme =:= <<"http">>; Scheme =:= <<"https">>;
                           (Scheme =:= <<"ftp">> orelse Scheme =:= <<"ftps">>) andalso
-                          not is_map_key(<<"mirrors">>,Map) ->
+                          not is_map_key(<<"mirrors">>,Map) andalso not is_map_key(<<"connections">>,Map)
+                          andalso not is_map_key(<<"max_retries">>,Map) ->
             case edl_http_chunks:options(Map) of
                 {ok,HTTP} ->
-                    case opts_from(maps:without([<<"mirrors">>,<<"checksum">>,<<"seed_to_fleet">>],Map)) of
+                    case opts_from(maps:without([<<"connections">>,<<"max_retries">>,<<"mirrors">>,<<"checksum">>,<<"seed_to_fleet">>],Map)) of
                         {ok,Base} -> {ok,maps:merge(Base,HTTP)};
                         Error -> Error
                     end;

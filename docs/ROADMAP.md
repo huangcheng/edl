@@ -390,8 +390,9 @@ protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
   range owning its socket, requesting `Range: bytes=A-B`, validating 206
   + matching `Content-Range`, writing at the file offset via the
   download's writer process, verifying received length. Per-segment
-  retry with exponential backoff (1 s base, ×2, cap 30 s, 5 tries,
-  jitter), re-requesting only the missing suffix.
+  retry with shared exponential backoff (1 s base, ×2, cap 30 s,
+  eight retries per range by default). Pending chunks retry before
+  new ranges. A failed range restarts at its chunk boundary.
 - Single-stream mode: one GET, sequential writes, chunked/unknown size
   supported, no resume.
 - Resume state: `<state_dir>/<id>.json` (`edl_engine.state_dir`,
@@ -431,6 +432,9 @@ protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
       to disk before completion), resume after a failed probe, stale
       validator restarts cleanly, pause during a pending probe, 404
       status, rate limit (`apps/http/edl_http/test`).
+- [x] HTTP requests retry transient probe, stream and range failures.
+      Loopback tests cover backoff, server delays, pause, retry exhaustion,
+      recovery and permanent failures. Fleet reports bounded diagnostics.
 - [x] HTTP body streams use a 30-second idle timeout. A loopback test
       checks a continuously progressing range lasting over 30 seconds and
       an idle sequential response (`stream_deadlines/1`).

@@ -26,6 +26,9 @@ start(Data, ETag, Opts) ->
     #{sock => LSock, pid => Pid, port => Port}.
 
 %% Replace the served content and validator (simulates a changed file).
+set(#{pid := Pid}, Data, Opts) when is_map(Opts) ->
+    Pid ! {options,Data,Opts,self()},
+    receive updated -> ok after 2000 -> error(update_timeout) end;
 set(#{pid := Pid}, Data, ETag) ->
     Pid ! {set, Data, ETag},
     ok.
@@ -61,6 +64,9 @@ loop(LSock, Acceptor, State) ->
         {accepted, Sock} ->
             _ = spawn(fun() -> serve(Sock, State) end),
             loop(LSock, Acceptor, State);
+        {options,Data,Opts,From} ->
+            From ! updated,
+            loop(LSock, Acceptor, State#{data := Data,opts := Opts});
         {set, Data, ETag} ->
             loop(LSock, Acceptor, State#{data := Data, etag := ETag});
         {hits, From} ->
@@ -122,17 +128,25 @@ reply(Sock, _Method, _Headers, State) ->
             end
     end.
 
+reply_1(Sock, 'HEAD', _, #{opts := #{head_status := Status}} = State) ->
+    gen_tcp:send(Sock,["HTTP/1.1 ",integer_to_list(Status)," X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"]),
+    hit(State,{head,Status});
 reply_1(Sock, 'HEAD', _Headers, State) ->
     Data = maps:get(data, State),
     gen_tcp:send(Sock, head_headers(State, byte_size(Data)));
 reply_1(Sock, 'GET', Headers, State) ->
     #{data := Data, opts := Opts} = State,
     Total = byte_size(Data),
-    case maps:get(status, Opts, undefined) of
+    case maps:get(get_status, Opts, maps:get(status, Opts, undefined)) of
         Status when is_integer(Status) ->
             Body = <<"error">>,
-            gen_tcp:send(Sock, [io_lib:format("HTTP/1.1 ~p X\r\nContent-Length: ~p\r\nConnection: close\r\n\r\n",
-                                              [Status, byte_size(Body)]), Body]),
+            Retry = case maps:find(retry_after,Opts) of
+                {ok,Delay} -> ["Retry-After: ",integer_to_list(Delay),"\r\n"];
+                error -> []
+            end,
+            gen_tcp:send(Sock, ["HTTP/1.1 ",integer_to_list(Status)," X\r\n",Retry,
+                                "Content-Length: ",integer_to_list(byte_size(Body)),
+                                "\r\nConnection: close\r\n\r\n",Body]),
             hit(State, {status, Status});
         _ ->
             Range = case lists:keyfind('Range', 1, Headers) of

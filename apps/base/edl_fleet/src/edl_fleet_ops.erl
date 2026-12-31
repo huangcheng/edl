@@ -29,9 +29,11 @@ start_args(Type,Value,Opts) ->
         {ok,Seed} -> HTTP#{<<"seed_to_fleet">> => Seed};
         error -> HTTP
     end,
+    Tuned = maps:fold(fun(Key,N,Acc) -> Acc#{atom_to_binary(Key) => N} end,
+                      Options,maps:with([connections,max_retries],Opts)),
     WithRole = case maps:get(fleet_role,Opts,undefined) of
-        undefined -> Options;
-        {Role,Id} -> Options#{<<"fleet_role">> => [atom_to_binary(Role),Id]}
+        undefined -> Tuned;
+        {Role,Id} -> Tuned#{<<"fleet_role">> => [atom_to_binary(Role),Id]}
     end,
     WithRole#{<<"type">> => Type, <<"data">> => Data, <<"peers">> => Peers,
       <<"dir">> => maps:get(dir,Opts,null)}.
@@ -82,7 +84,7 @@ run(<<"start">>,#{<<"type">> := Type, <<"data">> := Data, <<"peers">> := Peers,
         true ->
             {ok,HTTP} = edl_http_chunks:options(Request),
             true = map_size(HTTP) =:= 0 orelse lists:member(protocol(Type,Data),[<<"http">>,<<"https">>])
-                orelse (protocol(Type,Data)=:= <<"ftp">> andalso not maps:is_key(mirrors,HTTP)),
+                orelse (protocol(Type,Data)=:= <<"ftp">> andalso map_size(maps:with([mirrors,connections,max_retries],HTTP)) =:= 0),
             Base0 = HTTP#{seed_peers => lists:map(fun peer/1,Peers)},
             Base = case maps:find(<<"fleet_role">>,Request) of
                 {ok,[<<"proxy">>,Exec]} when Type =:= <<"url">> ->
@@ -192,7 +194,8 @@ summary(D) ->
     Fields = [id,protocol,name,dir,info_hash,state,progress,pieces,have,downloaded,uploaded,
               left,total_size,peers,fleet_peers,download_limit,upload_limit,announce_interval,
               metadata_size,metadata_pieces,metadata_have,info_hash_v2,parts,parts_have,
-              upload_rate,download_rate,sources,chunks,mirrors,done],
+              upload_rate,download_rate,sources,chunks,mirrors,done,
+              active_requests,connection_limit,retry_attempt,retry_delay,http_issue],
     M = maps:from_list([{atom_to_binary(K),value(V)} || {K,V} <- maps:to_list(maps:with(Fields,D)),
                         V =/= undefined]),
     case maps:get(info_hash_v2,D,undefined) of

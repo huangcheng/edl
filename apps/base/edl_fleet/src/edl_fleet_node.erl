@@ -92,14 +92,15 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
     ok = edl_fleet_session:send(S,hello,H),
     case edl_fleet_session:receive_frame(S,10000) of
         {ok,admitted,_} when is_map_key(join_only,Opts) -> ok;
-        {ok,admitted,#{<<"heartbeat_timeout">> := T}} ->
+        {ok,admitted,#{<<"heartbeat_timeout">> := T} = Admission} ->
             ok = ssl:setopts(S,[{active,once}]),
             _ = edl_engine:subscribe(),
             edl_fleet_upgrade:admitted(),
             Managed = maps:get(managed,Opts,false),
             case Managed of true -> register(edl_fleet_channel,self()); false -> ok end,
             self() ! {refresh,S},
-            try loop(S,#{timeout => T*1000, last => now_ms(), capacity => Cap,
+            try loop(S,#{http_diagnostics => maps:get(<<"http_diagnostics">>,Admission,false),
+                         timeout => T*1000, last => now_ms(), capacity => Cap,
                          jobs => #{}, queries => #{}, shared => undefined, managed => Managed,
                          drained => false, buf => <<>>, recent => [], previous => undefined})
             after
@@ -169,7 +170,7 @@ loop(S,#{timeout := T,last := Last,jobs := Jobs,buf := Buf} = State) ->
                                     ok = edl_fleet_session:send(S,op_reply,Reply),
                                     loop(S,Next#{restarting => true});
                                 {reply,Reply} ->
-                                    ok = edl_fleet_session:send(S,op_reply,Reply),
+                                    ok = edl_fleet_session:send(S,op_reply,compatible(Reply,State)),
                                     loop(S,Next);
                                 _ ->
                                     failed(S,R,<<"node_unavailable">>),
@@ -243,8 +244,16 @@ dispatch(S,Type,#{<<"ref">> := R} = M,#{jobs := Jobs,capacity := Capacity,recent
 failed(S,R,E) ->
     ok = edl_fleet_session:send(S,op_reply,#{<<"ref">> => R,<<"error">> => E}).
 
+%% Earlier controllers strictly reject unknown snapshot fields.
+compatible(M,#{http_diagnostics := true}) -> M;
+compatible(#{<<"result">> := D} = M,State) -> M#{<<"result">> := compatible(D,State)};
+compatible(#{<<"protocol">> := _} = M,_) ->
+    maps:without([<<"retry_delay">>,<<"retry_attempt">>,<<"http_issue">>,
+                  <<"active_requests">>,<<"connection_limit">>],M);
+compatible(M,_) -> M.
+
 sync(S,#{previous := Previous} = State) ->
-    Rows = edl_fleet_ops:snapshots(),
+    Rows = maps:map(fun(_,D) -> compatible(D,State) end,edl_fleet_ops:snapshots()),
     Old = case Previous of undefined -> #{}; _ -> Previous end,
     case Previous =:= undefined orelse maps:keys(Old) =/= maps:keys(Rows) of
         true ->

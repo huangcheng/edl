@@ -68,6 +68,12 @@ reconcile_vector_test() ->
      end || Rows <- [[Row,Row],[Row#{<<"bytes">> := -1}],[Row#{<<"state">> := <<"unknown">>}],
                      [Row#{<<"spec_digest">> := <<"short">>}]]],
     ?assert(edl_fleet_wire:summary(Snapshot)),
+    Waiting = Snapshot#{<<"http_issue">> => <<"429">>,<<"retry_attempt">> => 1,
+                         <<"retry_delay">> => 30,<<"active_requests">> => 0,<<"connection_limit">> => 8},
+    ?assert(edl_fleet_wire:summary(Waiting)),
+    ?assertNot(edl_fleet_wire:summary(Waiting#{<<"http_issue">> := <<"raw message">>})),
+    ?assertNot(edl_fleet_wire:summary(Waiting#{<<"retry_delay">> := -1})),
+    ?assertNot(edl_fleet_wire:summary(Waiting#{<<"connection_limit">> := 17})),
     ?assertNot(edl_fleet_wire:summary(Snapshot#{<<"node">> => Id})),
     ?assertNot(edl_fleet_wire:summary(Snapshot#{<<"downloaded">> := <<"bad">>})).
 

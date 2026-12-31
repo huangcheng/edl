@@ -32,7 +32,7 @@ join(S,H,Cert,#{interval := Interval,timeout := Timeout} = Opts) ->
             {ok,{IP,_}} = ssl:peername(S),
             ok = edl_fleet_registry:call({frame,Id,address,IP}),
             ok = send(S,admitted,#{<<"session_id">> => binary:encode_hex(crypto:strong_rand_bytes(16)),
-                                  <<"heartbeat_interval">> => Interval,<<"heartbeat_timeout">> => Timeout}),
+                                  <<"http_diagnostics">> => true,<<"heartbeat_interval">> => Interval,<<"heartbeat_timeout">> => Timeout}),
             case Drained of true -> ok = send(S,drain,empty); false -> ok end,
             ok = ssl:setopts(S,[{active,once}]),
             erlang:send_after(Interval*1000,self(),beat),

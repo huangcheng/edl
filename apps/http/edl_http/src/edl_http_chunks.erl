@@ -16,6 +16,12 @@ strong(<<$",Tag/binary>>) when byte_size(Tag)>1,byte_size(Tag)=<4095 ->
               binary_to_list(binary:part(Tag,0,byte_size(Tag)-1)));
 strong(_) -> false.
 
+options(#{<<"connections">> := N} = Map) when is_integer(N), N >= 1, N =< 16 ->
+    add_option(connections,N,Map);
+options(#{<<"connections">> := _}) -> {error,invalid_http_options};
+options(#{<<"max_retries">> := N} = Map) when is_integer(N), N >= 0, N =< 10 ->
+    add_option(max_retries,N,Map);
+options(#{<<"max_retries">> := _}) -> {error,invalid_http_options};
 options(#{<<"seed_to_fleet">> := Seed} = Map) when is_boolean(Seed) ->
     case options(maps:remove(<<"seed_to_fleet">>,Map)) of
         {ok,M} -> {ok,M#{seed_to_fleet => Seed}};
@@ -39,6 +45,12 @@ options(Map) ->
             _ -> {error,invalid_checksum}
         end
     catch _:_ -> {error,bad_mirrors} end.
+
+add_option(Key,Value,Map) ->
+    case options(maps:remove(atom_to_binary(Key),Map)) of
+        {ok,Options} -> {ok,Options#{Key => Value}};
+        Error -> Error
+    end.
 
 valid_url(U) when is_binary(U),byte_size(U) =< 8192 ->
     case {edl_url:scheme(U),uri_string:parse(U)} of

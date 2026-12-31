@@ -223,6 +223,29 @@ use comma-separated `host:port` entries),
 See [docs/operations.md](docs/operations.md) for service installation and
 remote-console usage.
 
+### HTTP retries and connection limits
+
+The optional HTTP/HTTPS creation fields `connections` (1–16) and
+`max_retries` (0–10) override the worker defaults for one download.
+Zero retries disables automatic retries. The default is eight retries
+per range and three per probe or sequential stream. Only temporary
+network errors and HTTP 408, 425, 429, 500, 502, 503 and 504 responses
+trigger automatic retries against the origin. A failed mirror or peer
+can fall back to another source.
+
+Backoff starts at one second and doubles up to 30 seconds. A longer
+numeric `Retry-After` is honored up to a day. A longer wait stops the task.
+The worker defers new requests for this file, finishes outstanding writes
+and retries missing ranges first. It halves parallelism on a setback and
+adds one slot after every eight successful chunks until the configured
+limit is reached. Pause cancels a pending retry. Resume resets the retry
+budget and checks the source again.
+
+Status includes `active_requests` and `connection_limit`. During backoff,
+`retry_attempt` is one-based and `retry_delay` gives the scheduled interval
+in seconds. During backoff or failure, `http_issue` contains an HTTP status
+code or a short category. Fleet omits raw error messages.
+
 ### Slow HTTP downloads
 
 HTTP and HTTPS downloads allow 30 seconds of inactivity while waiting

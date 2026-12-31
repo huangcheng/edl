@@ -14,8 +14,10 @@
 -export([decode_json/1, download/1, error/1, max_body/0, read_body/2, reply/4,
          reply_error/3, status_for/1, utf8/1]).
 
-download(#{protocol := http, chunks := Chunks, done := Done, mirrors := Mirrors} = D) ->
-    (common_download(D))#{<<"chunks">> => Chunks, <<"done">> => Done, <<"mirrors">> => Mirrors};
+download(#{protocol := http, chunks := _} = D) ->
+    Fields = [chunks,done,mirrors,active_requests,connection_limit,retry_attempt,retry_delay,http_issue],
+    maps:fold(fun(K,V,Acc) -> Acc#{atom_to_binary(K) => V} end,
+              common_download(D),maps:with(Fields,D));
 download(#{protocol := ed2k, parts := Total, parts_have := Have, sources := Sources} = D) ->
     (common_download(D))#{<<"parts">> => Total, <<"parts_have">> => Have,
                           <<"sources">> => Sources,

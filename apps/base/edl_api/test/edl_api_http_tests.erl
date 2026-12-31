@@ -224,11 +224,16 @@ http_download(Port) ->
     {ServerPort, Listen, Server} = start_http_server(Data),
     try
         Url = <<"http://127.0.0.1:", (integer_to_binary(ServerPort))/binary, "/file.bin">>,
-        Body = json:encode(#{<<"url">> => Url}),
+        [begin
+            Bad = json:encode(Options#{url => Url}),
+            {400,#{<<"error">> := _}} = post(Port,"/api/downloads","application/json",Bad,[])
+        end || Options <- [#{max_retries => -1},#{max_retries => 11},#{connections => 17},#{connections => false}]],
+        Body = json:encode(#{<<"url">> => Url,connections => 2,max_retries => 1}),
         {201, #{<<"id">> := Id}} =
             post(Port, "/api/downloads", "application/json", Body, []),
         ok = wait_http_complete(Port, Id, 200),
         {200, #{<<"state">> := <<"completed">>, <<"downloaded">> := 2500000,
+                <<"connection_limit">> := 2, <<"active_requests">> := 0,
                 <<"dir">> := Dir, <<"name">> := Name}} =
             get(Port, "/api/downloads/" ++ binary_to_list(Id)),
         {ok, Data} = file:read_file(filename:join(Dir, Name)),

@@ -162,6 +162,14 @@ field(<<"name">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
 field(<<"info_hash">>,B) -> hex(B,40) orelse hex(B,64);
 field(<<"info_hash_v2">>,B) -> hex(B,64);
 field(<<"progress">>,N) -> is_number(N) andalso N >= 0 andalso N =< 1;
+field(<<"connection_limit">>,N) -> is_integer(N) andalso N >= 1 andalso N =< 16;
+field(<<"active_requests">>,N) -> bytes(N) andalso N =< 16;
+field(<<"retry_attempt">>,N) -> is_integer(N) andalso N >= 1 andalso N =< 10;
+field(<<"retry_delay">>,N) -> is_integer(N) andalso N >= 1 andalso N =< 86400;
+field(<<"http_issue">>,<<A,B,C>>) when A >= $1, A =< $5,B >= $0,B =< $9,C >= $0,C =< $9 -> true;
+field(<<"http_issue">>,B) ->
+    lists:member(B,[<<"timeout">>,<<"network">>,<<"storage">>,<<"checksum">>,
+                    <<"range">>,<<"worker">>,<<"failed">>]);
 field(<<"sources">>,M) when is_map(M) ->
     maps:without([<<"total">>,<<"connected">>,<<"dropped">>],M) =:= #{} andalso
     lists:all(fun bytes/1,maps:values(M));

@@ -22,6 +22,10 @@ http_test_() ->
           {"a worker crash retries its chunk",{timeout,30,fun() -> worker_retry(Dir) end}},
           {"killed coordinator resumes after restart",
            {timeout, 30, fun() -> kill_resume(Dir) end}},
+          {"transient failures recover across probe, stream and parallel ranges",
+           {timeout,30,fun() -> retry_recovery(Dir) end}},
+          {"backoff stops on pause, exhaustion and permanent errors",
+           {timeout,30,fun() -> retry_boundaries(Dir) end}},
           {"slow HTTP streams keep making progress while idle streams time out",
            {timeout,55,fun() -> stream_deadlines(Dir) end}},
           {"segmented download streams to disk before the body completes",
@@ -278,6 +282,49 @@ tls_accept_loop(LSock) ->
             ok
     end.
 
+retry_recovery(Dir) ->
+    [begin
+        Data = crypto:strong_rand_bytes(Size),
+        Server = edl_http_test_server:start(Data,<<"retry">>,Opts),
+        Url = edl_http_test_server:url(Server,"/" ++ Name),
+        {P,_} = start_download(Dir,Url,#{}),
+        try
+            #{retry_attempt := 1,retry_delay := Delay,http_issue := Code} =
+                wait_state(P,State,50,fun(M) -> maps:get(active_requests,M) =:= 0 andalso
+                                                maps:is_key(retry_attempt,M) end),
+            Hits = edl_http_test_server:hits(Server),
+            ?assertEqual(Count,length(Hits)),
+            edl_http_test_server:set(Server,Data,#{}),
+            timer:sleep(Delay*1000 - 400),
+            ?assertEqual(Hits,edl_http_test_server:hits(Server)),
+            Final = wait_state(P,completed,100),
+            ?assertNot(maps:is_key(retry_attempt,Final)),
+            ?assertEqual({ok,Data},file:read_file(filename:join(Dir,list_to_binary(Name))))
+        after gen_server:stop(P), edl_http_test_server:stop(Server) end
+    end || {Name,Size,Opts,State,Code,Count,Delay} <- [
+        {"probe-retry.bin",200,#{head_status => 503},connecting,<<"503">>,1,1},
+        {"stream-retry.bin",1000,#{get_status => 502},connecting,<<"502">>,1,1},
+        {"range-retry.bin",5*?MIB,#{get_status => 429,retry_after => 2},downloading,<<"429">>,2,2}]].
+
+retry_boundaries(Dir) ->
+    Data = crypto:strong_rand_bytes(?MIB),
+    Server = edl_http_test_server:start(Data,<<"busy">>,#{get_status => 503}),
+    {P,_} = start_download(Dir,edl_http_test_server:url(Server,"/stop-retry.bin"),#{max_retries => 1}),
+    try
+        wait_state(P,downloading,50,fun(M) -> maps:is_key(retry_delay,M) end),
+        ok = gen_server:call(P,pause),
+        timer:sleep(1200),
+        #{state := paused} = gen_server:call(P,status),
+        ?assertEqual([{status,503}],edl_http_test_server:hits(Server)),
+        ok = gen_server:call(P,resume),
+        #{error := {http_status,503}} = wait_state(P,error,50),
+        ?assertEqual(3,length(edl_http_test_server:hits(Server))),
+        edl_http_test_server:set(Server,Data,#{get_status => 403}),
+        ok = gen_server:call(P,resume),
+        #{http_issue := <<"403">>} = wait_state(P,error,50),
+        ?assertEqual(4,length(edl_http_test_server:hits(Server)))
+    after gen_server:stop(P), edl_http_test_server:stop(Server) end.
+
 %% Exercise the actual transport timer. A 1 MiB range takes over 30 s,
 %% but no two writes are more than 11 s apart. Start a stalled sequential
 %% transfer alongside it to check that the idle deadline is still enforced.
@@ -287,7 +334,7 @@ stream_deadlines(Dir) ->
     Idle = edl_http_test_server:start(Data,<<"idle">>,#{ranges => false,halves => 42000}),
     try
         {P,_} = start_download(Dir,edl_http_test_server:url(Steady,"/steady.bin"),#{}),
-        {Q,_} = start_download(Dir,edl_http_test_server:url(Idle,"/idle.bin"),#{}),
+        {Q,_} = start_download(Dir,edl_http_test_server:url(Idle,"/idle.bin"),#{max_retries => 0}),
         try
             #{done := 1,downloaded := ?MIB} = wait_state(P,completed,400),
             {ok,Data} = file:read_file(filename:join(Dir,<<"steady.bin">>)),
