@@ -839,6 +839,10 @@ Working design, message shapes and delivery order:
 [docs/FLEET.md](FLEET.md). Depends on M4 and M6 (both done); the ed2k
 fleet path uses M8.
 
+Worker 0.8.0 adds on-demand, anonymous peer diagnostics for BitTorrent
+and ed2k. The release test exercises the read-only operation across Fleet
+using both protocols. Peer wire behavior is unchanged.
+
 Worker 0.7.0 adds negotiated support for multipart torrent placement
 and private HTTPS request headers. The release test covers a large
 generated torrent, a retried range, same-origin redirects and removal

@@ -485,6 +485,8 @@ lifecycle(Port) ->
                                        "application/json", <<"{}">>, []),
     {200, #{<<"state">> := <<"paused">>}} =
         get(Port, "/api/downloads/" ++ binary_to_list(Id)),
+    PeerPath = "/api/downloads/" ++ binary_to_list(Id) ++ "/peers",
+    {200,#{<<"protocol">> := <<"bittorrent">>,<<"rows">> := [],<<"connected">> := 0}} = get(Port,PeerPath),
     {200, #{<<"ok">> := true}} = post(Port, "/api/downloads/" ++ binary_to_list(Id) ++ "/resume",
                                        "application/json", <<"{}">>, []),
     {200, #{<<"state">> := State}} = get(Port, "/api/downloads/" ++ binary_to_list(Id)),
@@ -530,6 +532,7 @@ status_codes(Port) ->
             post(Port, "/api/downloads", "application/json",
                  json:encode(#{<<"url">> => Url}), []),
         {404, _} = get(Port, "/api/downloads/" ++ binary_to_list(UrlId) ++ "/files"),
+        {404, #{<<"error">> := _}} = get(Port, "/api/downloads/" ++ binary_to_list(UrlId) ++ "/peers"),
         %% per-download limits apply to URL downloads too (download only)
         {200, #{<<"download_limit">> := 10}} =
             patch(Port, "/api/downloads/" ++ binary_to_list(UrlId),
@@ -970,6 +973,8 @@ ed2k_transfer(Port, Dir) ->
             Path = "/api/downloads/" ++ binary_to_list(Id),
             try
                 ok = wait_state(Port, Id, <<"seeding">>, 100),
+                {200,#{<<"protocol">> := <<"ed2k">>,<<"rows">> := Rows}} = get(Port,Path ++ "/peers"),
+                ?assert(lists:any(fun(R) -> maps:get(<<"received">>,R) =:= 3 end,Rows)),
                 {200, #{<<"parts_have">> := 1, <<"left">> := 0,
                         <<"downloaded">> := 3}} = get(Port, Path),
                 ?assertEqual({ok, <<"abc">>}, file:read_file(filename:join(Dir, <<"received.bin">>)))

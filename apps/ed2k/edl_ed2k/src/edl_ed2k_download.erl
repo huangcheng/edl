@@ -246,12 +246,15 @@ handle_call({adopt_callback,Via,Hash,Addr},{Peer,_},
          map_size(Sources)<maps:get(max_sources,Config) andalso not maps:is_key(Addr,Sources) of
         true ->
             Ref = monitor(process,Peer),
-            Src = #{state => connecting,peer => Peer,retry_at => undefined,
+            Src = #{number => erlang:unique_integer([positive,monotonic]),
+                    state => connecting,peer => Peer,retry_at => undefined,
                     fails => 0,bad_parts => 0,rank => undefined,callback => true},
             {reply,{ok,S#state.size},S#state{sources = Sources#{Addr => Src},
                                            peer_refs = Refs#{Ref => {Peer,Addr}}}};
         false -> {reply,full,S}
     end;
+handle_call(peer_network, _From, S) ->
+    {reply,{ok,peer_network(S)},S};
 handle_call(status, _From, S) ->
     {reply, build_status(S), S};
 handle_call(pause, _From, S = #state{state = State})
@@ -523,7 +526,9 @@ connect_loop([SrcKey | Rest], Room, S) ->
     case edl_ed2k_peer:start(Opts) of
         {ok, Peer} ->
             Ref = erlang:monitor(process, Peer),
-            Src = #{state => connecting, target_user => Target, peer => Peer, retry_at => undefined,
+            Old = maps:get(SrcKey,S#state.sources),
+            Src = #{number => maps:get(number,Old),received => maps:get(received,Old,0),
+                    state => connecting, target_user => Target, peer => Peer, retry_at => undefined,
                     fails => maps:get(fails, maps:get(SrcKey, S#state.sources)),
                     bad_parts => maps:get(bad_parts, maps:get(SrcKey, S#state.sources)),
                     rank => undefined},
@@ -763,7 +768,10 @@ block_arrived(SrcKey, Start, Data, S) ->
             S1 = S#state{pending = Pending1},
             case edl_ed2k_store:write(S1#state.store, Start, Data) of
                 ok ->
-                    S2 = sample(byte_size(Data), 0, mark_block(S1, Part, BlockIdx, QSrc, byte_size(Data))),
+                    Counted = update_source(QSrc,fun(Src) ->
+                        Src#{received => maps:get(received,Src,0)+byte_size(Data)}
+                    end,S1),
+                    S2 = sample(byte_size(Data), 0, mark_block(Counted, Part, BlockIdx, QSrc, byte_size(Data))),
                     case part_blocks_done(S2, Part) of
                         true -> verify_part(Part, S2);
                         false -> S2
@@ -1060,7 +1068,8 @@ add_source_key(SrcKey, S) ->
                        end,
             case map_size(Sources1) < Max of
                 true ->
-                    Src = #{state => new, peer => undefined, retry_at => undefined,
+                    Src = #{number => erlang:unique_integer([positive,monotonic]),
+                            state => new, peer => undefined, retry_at => undefined,
                             fails => 0, bad_parts => 0, rank => undefined},
                     S#state{sources = Sources1#{SrcKey => Src}};
                 false ->
@@ -1277,6 +1286,32 @@ publish(S = #state{id = Id, state = State, published = Previous}) ->
                 false -> Updated
             end
     end.
+
+%% Expose only source activity, never addresses, user hashes or callback data.
+peer_network(S) ->
+    Now = now_ms(),
+    Pending = maps:fold(fun(_,#{source := K},Acc) ->
+        maps:update_with(K,fun(N) -> N+1 end,1,Acc)
+    end,#{},S#state.pending),
+    Rows = [source_row(K,Src,maps:get(K,Pending,0),Now) || {K,Src} <- maps:to_list(S#state.sources)],
+    Connecting = count_in_state(connecting,S),
+    #{protocol => ed2k,total => length(Rows),connecting => Connecting,
+      connected => count_in_state(upload,S)+count_in_state(queued,S)+count_in_state(accepted,S),
+      queued => count_in_state(queued,S),retrying => count_in_state(failed,S),
+      dropped => count_in_state(dropped,S),kad => S#state.kad,
+      server => is_pid(S#state.server),rows => Rows}.
+
+source_row(Key,#{state := State} = Src,Pending,Now) ->
+    #{number => maps:get(number,Src),state => State,
+      transport => case Key of {fleet,_} -> fleet; _ -> tcp end,
+      incoming => maps:get(callback,Src,false),pending => Pending,
+      received => maps:get(received,Src,0),fails => maps:get(fails,Src,0),
+      bad_parts => maps:get(bad_parts,Src,0),
+      rank => case Src of #{state := queued,rank := R} when is_integer(R),R>0 -> R; _ -> null end,
+      retry_in => case maps:get(retry_at,Src,undefined) of
+          At when is_integer(At) -> max(0,At-Now+999) div 1000;
+          _ -> null
+      end}.
 
 build_status(S = #state{state = State}) ->
     Bytes = downloaded_bytes(S),

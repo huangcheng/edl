@@ -128,6 +128,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
                      map_get(remove_files,N) =/= true ->
             {reply,{error,delete_failed},S};
+        [{_,N}] when map_get(<<"action">>,Msg) =:= <<"peer_network">>,
+                     not is_map_key(peer_network,N) orelse map_get(peer_network,N) =/= true ->
+            {reply,{error,peer_network_unavailable},S};
         [{_,N}] when is_map_key(parts,Msg),
                      not is_map_key(torrent_parts,N) orelse map_get(torrent_parts,N) =/= true ->
             {reply,{error,torrent_parts_unavailable},S};

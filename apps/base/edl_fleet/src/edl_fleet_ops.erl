@@ -137,6 +137,7 @@ run(Action,#{<<"id">> := Id} = M,_) ->
                 ok -> {ok,#{<<"removed">> => Id}};
                 Error -> Error
             end;
+        <<"peer_network">> when map_size(M) =:= 1 -> edl_engine:peer_network(Id);
         <<"files">> -> files(edl_engine:get_files(Id));
         <<"set_files">> ->
             Changes = lists:map(fun([I,P]) when is_integer(I),I >= 0 ->
@@ -220,6 +221,8 @@ unpack(_,#{<<"error">> := E}) ->
         [A] -> {error,A};
         [] -> {error,node_unavailable}
     end;
+unpack(#{<<"action">> := <<"peer_network">>},#{<<"result">> := View}) ->
+    case valid_network(View) of true -> {ok,View}; false -> {error,node_unavailable} end;
 unpack(#{<<"action">> := <<"update">>},#{<<"result">> := #{<<"status">> := Status} = Reply})
   when map_size(Reply) =:= 1, (Status =:= <<"receiving">> orelse Status =:= <<"restarting">>) ->
     {ok,Reply};
@@ -261,3 +264,50 @@ unpack(#{<<"args">> := Args} = M,#{<<"result">> := #{<<"id">> := Id} = D}) ->
         false -> {error,node_unavailable}
     end;
 unpack(_,_) -> {error,node_unavailable}.
+
+%% Peer data is ephemeral. Accept only the documented numeric counters,
+%% booleans and enums so a member cannot forward addresses or wire data.
+valid_network(#{<<"protocol">> := Proto,<<"rows">> := Rows,<<"total">> := Total,
+                <<"connected">> := Connected,<<"connecting">> := Connecting} = View)
+  when is_list(Rows),length(Rows)=<100 ->
+    Counts = [<<"total">>,<<"connected">>,<<"connecting">>],
+    Fields = case Proto of
+        <<"bittorrent">> -> Counts ++ [<<"seeds">>,<<"trackers">>,<<"tracker">>,
+                                      <<"next_announce">>,<<"dht">>,<<"pex">>,<<"private">>];
+        <<"ed2k">> -> Counts ++ [<<"queued">>,<<"retrying">>,<<"dropped">>,<<"kad">>,<<"server">>];
+        _ -> []
+    end,
+    valid_metrics(maps:remove(<<"rows">>,maps:remove(<<"protocol">>,View)),Fields)
+        andalso Connected+Connecting =< Total andalso length(Rows) =:= min(100,Total)
+        andalso lists:all(fun(Row) -> valid_peer(Proto,Row) end,Rows)
+        andalso length(lists:usort([maps:get(<<"number">>,R) || R <- Rows])) =:= length(Rows);
+valid_network(_) -> false.
+
+valid_peer(Proto,#{<<"state">> := State,<<"transport">> := Transport} = Row) ->
+    Common = [<<"number">>,<<"received">>,<<"pending">>,<<"incoming">>],
+    {States,Transports,Extra} = case Proto of
+        <<"bittorrent">> ->
+            {[<<"connecting">>,<<"connected">>],[<<"unknown">>,<<"tcp">>,<<"utp">>,<<"fleet">>],
+             [<<"sent">>,<<"seed">>,<<"choking">>,<<"interested">>,<<"am_choking">>,<<"am_interested">>]};
+        <<"ed2k">> ->
+            {[<<"new">>,<<"connecting">>,<<"queued">>,<<"upload">>,<<"accepted">>,<<"failed">>,<<"dropped">>],
+             [<<"tcp">>,<<"fleet">>],[<<"fails">>,<<"bad_parts">>,<<"rank">>,<<"retry_in">>]}
+    end,
+    lists:member(State,States) andalso lists:member(Transport,Transports) andalso
+        valid_metrics(maps:without([<<"state">>,<<"transport">>],Row),Common++Extra);
+valid_peer(_,_) -> false.
+
+valid_metrics(M,Fields) ->
+    map_size(M) =:= length(Fields) andalso
+        lists:all(fun(K) -> metric(K,maps:get(K,M,missing)) end,Fields).
+
+metric(<<"tracker">>,V) ->
+    lists:member(V,[<<"none">>,<<"off">>,<<"announcing">>,<<"waiting">>,<<"failed">>,<<"ok">>]);
+metric(K,null) -> lists:member(K,[<<"private">>,<<"rank">>,<<"retry_in">>,<<"next_announce">>]);
+metric(K,V) ->
+    case lists:member(K,[<<"incoming">>,<<"choking">>,<<"am_choking">>,<<"interested">>,
+                         <<"am_interested">>,<<"seed">>,<<"dht">>,<<"pex">>,<<"private">>,
+                         <<"kad">>,<<"server">>]) of
+        true -> is_boolean(V);
+        false -> is_integer(V) andalso V>=0 andalso V<(1 bsl 53)
+    end.

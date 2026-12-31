@@ -223,6 +223,34 @@ use comma-separated `host:port` entries),
 See [docs/operations.md](docs/operations.md) for service installation and
 remote-console usage.
 
+### Peer networks
+
+Open **Download details → Peer network** for BitTorrent or ed2k.
+The read-only endpoint is `GET /api/downloads/{id}/peers`.
+Use `?node=<owner-id>` when the same task exists on several workers.
+During delegated fetch-back the controller asks the executor for its peers.
+
+The response includes `protocol`, `total`, `connected`, `connecting` and `rows`.
+Counts describe the whole snapshot. Up to 100 rows are returned, prioritizing
+pending blocks and connected peers. Each row includes an anonymous number,
+connection state, transport, direction, pending block count and received
+bytes. These counters measure traffic and can include data later discarded
+by verification. Peer numbers are temporary labels.
+
+* BitTorrent reports seed count, tracker count and status, seconds until
+  the next announce when scheduled, DHT, PEX and the private flag (unknown
+  while fetching metadata). Rows also show sent bytes, whether the peer
+  has all pieces and both sides’ interest and choke flags.
+* ed2k reports download sources, including queued, retrying and dropped
+  counts, Kad configuration and server attachment. Rows include queue
+  rank when known, seconds until a retry or slot timeout, failure count
+  and bad parts. Upload traffic is accounted for at task level.
+
+A missing or unsupported task returns 404. A connected worker without
+the `peer_network` capability returns 409. An unavailable worker returns
+503. Addresses, client identifiers, tracker URLs and raw errors are
+excluded. Checkpoints and the event stream omit peer lists.
+
 ### Private HTTPS downloads
 
 For a GET that requires login, send `http_headers` as a JSON object in

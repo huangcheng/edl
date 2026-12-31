@@ -689,6 +689,14 @@ Assigned exchange frames include `peers` 15, `authorize` 16,
 `manifest` 22, `data_error` 23, `relay_open`/`relay_ready` 24–25,
 `chunk_request` 26 and `manifest_request` 27 (M11.3b).
 
+Workers from 0.8.0 optionally advertise `peer_network` in hello. The
+controller issues a read-only `op` with action `peer_network` and `{id}`
+only to a supporting member. The reply is a typed snapshot of anonymous
+connections and discovery counters, capped at 100 rows inside one
+control frame. The controller checks every returned field and discards
+the response after serving the request. No additional peer discovery or
+external connections are initiated. See the [REST API](../README.md#peer-networks).
+
 Workers from 0.7.0 advertise the optional boolean fields `http_headers`
 and `torrent_parts` in hello. Missing flags mean unsupported. Private
 HTTPS starts carry the validated header map only to the chosen worker.

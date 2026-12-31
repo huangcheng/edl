@@ -2,7 +2,7 @@
 -module(edl_engine).
 
 -export([add/2, add_magnet/2, add_url/2, list/0, status/1, pause/1, resume/1, remove/1, remove_files/1,
-         get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1, allow_folders/1,
+         peer_network/1, get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1, allow_folders/1,
          subscribe/0, unsubscribe/0]).
 
 %% Add a torrent from raw .torrent bytes.
@@ -47,6 +47,38 @@ remove(Id) ->
 
 remove_files(Id) ->
     call({remove_files,Id}).
+
+%% The API or Fleet job waits for the owner directly. A busy transfer
+%% cannot stall the shared engine session or queue status calls.
+peer_network(Id) ->
+    try ets:lookup(edl_downloads,Id) of
+        [{_,Pid,Protocol,_}] when Protocol =:= bittorrent; Protocol =:= ed2k ->
+            try gen_server:call(Pid,peer_network,1500) of
+                {ok,#{protocol := Protocol,rows := Rows} = Network} ->
+                    Sorted = lists:sort(fun(A,B) -> peer_order(A) =< peer_order(B) end,Rows),
+                    {ok,Network#{rows := lists:sublist(Sorted,100)}};
+                _ -> {error,unsupported}
+            catch
+                exit:{noproc,_} -> {error,not_found};
+                exit:_ -> {error,node_unavailable}
+            end;
+        [] -> {error,not_found};
+        _ -> {error,unsupported}
+    catch error:badarg -> {error,{engine_unavailable,registry}} end.
+
+peer_order(#{state := State,pending := Pending,number := Number}) ->
+    Order = case State of
+        _ when Pending>0 -> 0;
+        accepted -> 1;
+        connected -> 1;
+        queued -> 2;
+        upload -> 3;
+        connecting -> 4;
+        new -> 5;
+        failed -> 6;
+        dropped -> 7
+    end,
+    {Order,Number}.
 
 get_files(Id) ->
     call({get_files, Id}).

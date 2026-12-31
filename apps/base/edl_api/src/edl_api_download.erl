@@ -8,6 +8,8 @@
 init(Req, Opts) ->
     {cowboy_rest, Req, Opts}.
 
+allowed_methods(Req, #{view := peers} = State) ->
+    {[<<"GET">>], Req, State};
 allowed_methods(Req, State) ->
     {[<<"GET">>, <<"PATCH">>, <<"DELETE">>], Req, State}.
 
@@ -28,6 +30,12 @@ content_types_provided(Req, State) ->
 content_types_accepted(Req, State) ->
     {[{{<<"application">>, <<"json">>, '*'}, from_json}], Req, State}.
 
+to_json(Req, #{view := peers,owner := Owner} = State) ->
+    Id = cowboy_req:binding(id,Req),
+    case edl_api_tasks:run(Owner,Id,peer_network) of
+        {ok,View} -> {json:encode(View),cowboy_req:set_resp_header(<<"cache-control">>,<<"no-store">>,Req),State};
+        {error,Reason} -> edl_api_json:reply_error(Req,State,Reason)
+    end;
 to_json(Req, #{torrent := T} = State) ->
     {json:encode(T), Req, State}.
 

@@ -543,6 +543,10 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                     until(lambda: request(src, item)["state"] == "seeding", "ed2k source")
                     request(dst, "downloads", plain)
                     until(lambda: request(dst, item)["state"] == "seeding", "ed2k exchange")
+                    owner = other["id"] if dst == reader else node_id
+                    view = until(lambda: request(control, item + "/peers?node=" + owner), "ed2k peer view")
+                    if view["protocol"] != "ed2k" or not any(row["received"] == 3 for row in view["rows"]):
+                        raise RuntimeError("release ed2k peer view failed")
                     if Path(work, dest, name).read_bytes() != b"abc":
                         raise RuntimeError("release ed2k exchange content failed")
                     request(dst, item, method="DELETE")
@@ -587,6 +591,12 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                         if Path(work, "reader", name).read_bytes() != payload:
                             raise RuntimeError("release BT verification failed")
                         until(lambda: request(member, bt)["fleet_peers"] == 1, "BT connection")
+                        view = request(control, bt + "/peers?node=" + node_id)
+                        if (view["protocol"] != "bittorrent" or view["connected"] != 1 or
+                                view["rows"][0]["transport"] != "fleet" or
+                                view["rows"][0]["sent"] < len(payload)):
+                            raise RuntimeError("release torrent peer view failed")
+                        print("release torrent and ed2k peer views passed", flush=True)
                 # The reader advertises its IPv4 control address, while
                 # its data listener is IPv6-only. Reverse the direction
                 # and force the two independent control relay legs.

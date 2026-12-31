@@ -651,6 +651,8 @@ stream_hash(Storage, Index, Offset, Size, Ctx) ->
 %% Calls
 %%-----------------------------------------------------------------------------
 
+handle_call(peer_network, _From, S) ->
+    {reply,{ok,peer_network(S)},S};
 handle_call(status, _From, S) ->
     {reply, status_map(S), S};
 handle_call(peer_spec, _From, S) ->
@@ -1201,7 +1203,8 @@ peer_dht_port(_) -> edl_bt_dht_node:port().
 new_peer({fleet,_,_,_,_} = Addr,Ref) ->
     (new_peer(undefined,Ref))#{addr => Addr,transport => fleet};
 new_peer(Addr, Ref) ->
-    #{addr => Addr, ref => Ref, choking => true, interested => false,
+    #{number => erlang:unique_integer([positive,monotonic]),
+      addr => Addr, ref => Ref, choking => true, interested => false,
       bitfield => 0, am_choking => true, am_interested => false,
       down => 0, up => 0, last_down => 0, last_up => 0, bad => 0}.
 
@@ -2434,6 +2437,47 @@ notify_state(S) ->
     edl_events:notify(state_event(S)),
     S.
 
+%% Build a bounded snapshot only on demand. Count requests in one pass,
+%% including duplicate endgame requests. No socket process is queried.
+peer_network(#state{peers = Peers,piece_count = Count,active = Active} = S) ->
+    Pending = maps:fold(fun(_,{_,Blocks},Counts) ->
+        maps:fold(fun(_,Requests,Acc) ->
+            lists:foldl(fun({Pid,_},A) -> maps:update_with(Pid,fun(N) -> N+1 end,1,A) end,
+                        Acc,Requests)
+        end,Counts,Blocks)
+    end,#{},Active),
+    Full = case Count of N when is_integer(N),N>0 -> (1 bsl N)-1; _ -> undefined end,
+    Rows = [peer_row(P,maps:get(Pid,Pending,0),Full) || {Pid,P} <- maps:to_list(Peers)],
+    Ready = length([ok || #{state := connected} <- Rows]),
+    Tracker = case S of
+        #state{announce_enabled = false} -> off;
+        #state{announce_urls = []} -> none;
+        #state{announce_in_flight = true} -> announcing;
+        #state{announce_error = Error} when Error =/= undefined -> failed;
+        #state{announce_idx = 0} -> waiting;
+        _ -> ok
+    end,
+    Next = case S#state.announce_timer of
+        Ref when is_reference(Ref) ->
+            case erlang:read_timer(Ref) of false -> null; Ms -> (Ms+999) div 1000 end;
+        _ -> null
+    end,
+    #{protocol => bittorrent,total => length(Rows),connected => Ready,
+      connecting => length(Rows)-Ready,seeds => length([ok || #{seed := true} <- Rows]),
+      trackers => length(S#state.announce_urls),tracker => Tracker,next_announce => Next,
+      dht => S#state.dht,pex => S#state.pex,
+      private => case S#state.metainfo of undefined -> null; M -> maps:get(private,M,false) end,
+      rows => Rows}.
+
+peer_row(P,Pending,Full) ->
+    Ready = maps:get(ready,P,false),
+    #{number => maps:get(number,P),state => case Ready of true -> connected; false -> connecting end,
+      transport => maps:get(transport,P,unknown),incoming => maps:get(incoming,P,false),
+      pending => Pending,received => maps:get(down,P),sent => maps:get(up,P),
+      seed => Ready andalso Full =/= undefined andalso maps:get(bitfield,P) =:= Full,
+      choking => maps:get(choking,P),interested => maps:get(interested,P),
+      am_choking => maps:get(am_choking,P),am_interested => maps:get(am_interested,P)}.
+
 status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
                   verified = Verified, piece_count = Count, downloaded = D,
                   uploaded = U, left = Left, peers = Peers, error = Error,
@@ -2747,6 +2791,18 @@ stop_web(#state{web_jobs = Jobs, writing = Writing, web_timer = Timer} = S) ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+peer_network_test() ->
+    P = (new_peer(undefined,undefined))#{ready => true,transport => utp,
+           bitfield => 7,down => 12,up => 4,choking => false,am_interested => true},
+    S = #state{peers = #{pid => P},piece_count = 3,metainfo = #{private => true},
+               active = #{0 => {#{},#{0 => [{pid,0}]}}},announce_enabled = false},
+    #{total := 1,connected := 1,seeds := 1,private := true,tracker := off,
+      rows := [#{pending := 1,transport := utp,received := 12,sent := 4} = Row]} = peer_network(S),
+    ?assertNot(maps:is_key(addr,Row)),
+    ?assertNot(maps:is_key(ref,Row)),
+    ?assertMatch(#{connecting := 1,seeds := 0,private := null},
+        peer_network(S#state{metainfo = undefined,piece_count = undefined,peers = #{pid => P#{ready := false}}})).
 
 choke_slots_test() ->
     P = (new_peer(undefined,undefined))#{interested => true},

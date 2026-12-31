@@ -87,7 +87,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"host_filesystem">> => edl_fleet_fs:host_enabled(),
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
-          <<"torrent_parts">> => true, <<"http_headers">> => true,
+          <<"peer_network">> => true, <<"torrent_parts">> => true, <<"http_headers">> => true,
            <<"remove_files">> => true, <<"version">> => list_to_binary(V)},
     {ok,_} = edl_fleet_wire:hello(H),
     ok = edl_fleet_session:send(S,hello,H),

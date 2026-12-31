@@ -87,6 +87,8 @@ run({delegated,Owner,Exec},Id,Action) when Action =:= remove; Action =:= pause; 
             run(Owner,Id,Action);
         Error -> Error
     end;
+%% External peers belong to the executor during fetch-back.
+run({delegated,_,Exec},Id,peer_network) -> run(Exec,Id,peer_network);
 run({delegated,Owner,_},Id,Action) -> run(Owner,Id,Action);
 run(local,Id,Action) ->
     case Action of
@@ -94,6 +96,7 @@ run(local,Id,Action) ->
         resume -> edl_engine:resume(Id);
         remove -> edl_engine:remove(Id);
         remove_files -> edl_engine:remove_files(Id);
+        peer_network -> edl_engine:peer_network(Id);
         files -> edl_engine:get_files(Id);
         {set_files,Changes} -> edl_engine:set_files(Id,Changes);
         {limits,Limits} ->

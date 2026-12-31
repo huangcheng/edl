@@ -582,7 +582,17 @@ pause_resume_downloading_check() ->
     try
         ?assertMatch(#{sources := #{connected := _}},
                      wait_status(D, fun(St) -> maps:get(connected, maps:get(sources, St)) >= 1 end, 5000)),
+        _ = wait_status(D,fun(_) ->
+            {ok,Snapshot} = gen_server:call(D,peer_network),
+            maps:get(queued,Snapshot) =:= 1
+        end,5000),
+        {ok,#{connected := 1,queued := 1,rows := [#{number := Number,rank := 100,
+            state := queued,transport := tcp,retry_in := Retry} = Row]}} = gen_server:call(D,peer_network),
+        ?assert(is_integer(Retry)),
+        ?assertNot(maps:is_key(user_hash,Row)),
         ?assertEqual(ok, edl_ed2k_download:pause(D)),
+        {ok,#{connected := 0,queued := 0,rows := [#{number := Number,rank := null}]}} =
+            gen_server:call(D,peer_network),
         St1 = wait_state(D, paused, 3000),
         ?assertEqual(0, maps:get(connected, maps:get(sources, St1))),
         %% pause is idempotent

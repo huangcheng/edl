@@ -390,3 +390,34 @@ migration_confirmation_test() ->
             ?assertEqual({ok,[]},file:list_dir(Root))
         after gen_server:stop(edl_fleet_upgrade) end
     after file:del_dir_r(Dir) end.
+
+peer_network_reply_test() ->
+    Op = #{<<"action">> => <<"peer_network">>},
+    Row = #{number => 2,state => queued,transport => tcp,incoming => false,received => 42,
+            pending => 0,fails => 1,bad_parts => 0,rank => 9,retry_in => 15},
+    View = #{protocol => ed2k,connected => 1,connecting => 0,total => 1,queued => 1,retrying => 0,
+             dropped => 0,kad => true,server => false,rows => [Row]},
+    Unpack = fun(V) -> edl_fleet_ops:unpack(Op,json:decode(iolist_to_binary(json:encode(#{result => V})))) end,
+    ?assertMatch({ok,#{<<"rows">> := [#{<<"rank">> := 9}]}},Unpack(View)),
+    [?assertEqual({error,node_unavailable},Unpack(Invalid))
+     || Invalid <- [View#{rows => [Row#{addr => <<"hidden">>}]},View#{total => 0},
+                    View#{rows => [Row#{rank => -1}]},View#{rows => [Row#{state => invalid}]},
+                    View#{rows => [Row,Row],total => 2},View#{rows => [],connected => false},
+                    View#{rows => lists:duplicate(101,Row),total => 101}]].
+
+legacy_peer_network_test() ->
+    Id = binary:copy(<<"a">>,32),
+    Task = binary:copy(<<"b">>,40),
+    Op = #{<<"ref">> => Id,<<"action">> => <<"peer_network">>,<<"args">> => #{<<"id">> => Task}},
+    {ok,Frame} = edl_fleet_wire:encode(op,Op),
+    ?assertMatch(<<8:16,0:16,_:32,_/binary>>,Frame),
+    ?assertEqual({ok,op,Op,<<>>},edl_fleet_wire:decode(Frame)),
+    ?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,Op#{<<"args">> := #{}})),
+    ets:new(edl_fleet_nodes,[named_table]),
+    try
+        ets:insert(edl_fleet_nodes,{Id,#{connected => true,pid => self()}}),
+        State = #{requests => #{}},
+        ?assertEqual({reply,{error,peer_network_unavailable},State},
+            edl_fleet_registry:handle_call({request,Id,op,Op,2000},self(),State)),
+        receive {request,op,Op} -> error(sent_to_old_worker) after 0 -> ok end
+    after ets:delete(edl_fleet_nodes) end.

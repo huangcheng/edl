@@ -112,6 +112,15 @@
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "post": {"summary": "Remove the task and its exclusively created files on the owner", "responses": {"200": {"description": "Removed"}, "404": {"$ref": "#/components/responses/NotFound"}, "409":{"description":"Deletion refused or failed"}, "503":{"description":"Worker unavailable"}}}
     },
+    "/api/downloads/{id}/peers": {
+      "parameters": [{"$ref":"#/components/parameters/Id"},{"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
+      "get": {"summary":"Anonymous BitTorrent peers or ed2k download sources","responses":{
+        "200":{"description":"Current counts and up to 100 peers, active requests first","content":{"application/json":{"schema":{"$ref":"#/components/schemas/PeerNetwork"}}}},
+        "404":{"description":"Missing task or unsupported protocol"},
+        "409":{"description":"Worker upgrade required, missing assignment or ambiguous owner"},
+        "503":{"description":"Worker unavailable"}
+      }}
+    },
     "/api/downloads/{id}/files": {
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "get": {"summary": "BitTorrent file selection", "responses": {"200": {"description": "Files", "content": {"application/json": {"schema": {"type": "object", "properties": {"files": {"type": "array", "items": {"$ref": "#/components/schemas/File"}}}}}}}, "404": {"$ref": "#/components/responses/NotFound"}}},
@@ -168,6 +177,35 @@
         "properties": {
           "download_limit": {"type": "integer", "minimum": 0},
           "upload_limit": {"type": "integer", "minimum": 0}
+        }
+      },
+      "PeerNetwork": {
+        "type":"object",
+        "required":["protocol","total","connected","connecting","rows"],
+        "properties":{
+          "protocol":{"enum":["bittorrent","ed2k"]},
+          "total":{"type":"integer"},"connected":{"type":"integer"},"connecting":{"type":"integer"},
+          "seeds":{"type":"integer"},"trackers":{"type":"integer"},
+          "tracker":{"enum":["none","off","waiting","announcing","ok","failed"]},
+          "next_announce":{"type":["integer","null"],"description":"Seconds until next scheduled announce"},
+          "dht":{"type":"boolean"},"pex":{"type":"boolean"},"private":{"type":["boolean","null"]},
+          "queued":{"type":"integer"},"retrying":{"type":"integer"},"dropped":{"type":"integer"},
+          "kad":{"type":"boolean"},"server":{"type":"boolean"},
+          "rows":{"type":"array","maxItems":100,"items":{"$ref":"#/components/schemas/PeerRow"}}
+        }
+      },
+      "PeerRow": {
+        "type":"object",
+        "required":["number","state","transport","incoming","received","pending"],
+        "properties":{
+          "number":{"type":"integer","description":"Anonymous label for this connection or source"},
+          "state":{"enum":["new","connecting","connected","upload","queued","accepted","failed","dropped"]},
+          "transport":{"enum":["unknown","tcp","utp","fleet"]},"incoming":{"type":"boolean"},
+          "received":{"type":"integer"},"sent":{"type":"integer"},"pending":{"type":"integer"},
+          "seed":{"type":"boolean"},"choking":{"type":"boolean"},"am_choking":{"type":"boolean"},
+          "interested":{"type":"boolean"},"am_interested":{"type":"boolean"},
+          "rank":{"type":["integer","null"]},"retry_in":{"type":["integer","null"]},
+          "fails":{"type":"integer"},"bad_parts":{"type":"integer"}
         }
       },
       "AddDownload": {

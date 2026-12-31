@@ -37,6 +37,7 @@ init([]) ->
             {"/api/config", edl_api_config, #{}},
             {"/api/downloads", edl_api_downloads, #{}},
             {"/api/downloads/:id", edl_api_download, #{}},
+            {"/api/downloads/:id/peers", edl_api_download, #{view => peers}},
             {"/api/downloads/:id/files", edl_api_download_files, #{}},
             {"/api/downloads/:id/:action", edl_api_download_action, #{}},
             {"/api/events", edl_api_events, #{}},
