@@ -227,11 +227,17 @@ remote-console usage.
 
 Every download accepts an optional `dir` (`POST /api/downloads` JSON or the
 engine `dir` option), so a client can let the user choose a folder for each
-task. When `dir` is omitted, the current `download_dir` is used. If
+task. For local downloads without `dir`, the current `download_dir` is used. If
 `edl_engine.remember_last_dir` is `true` (the default), an explicitly chosen
 folder becomes the new default for the next task; set it to `false` to keep
 using the configured default. `GET`/`PATCH /api/config` reads and updates
 `download_dir` and `remember_last_dir` at runtime.
+
+For a Fleet worker, choose **Browse → Set as default** to save the current
+folder for future downloads on that worker. Fleet remembers the choice
+across restarts. **Use this folder** overrides a saved default for just the
+current download. To change the default, open another folder and select
+**Set as default** again. Active downloads keep their original destination.
 
 > ⚠️ The API runs **without authentication by default** — keep it on
 > loopback, set `edl_api.auth_token`, or put it behind a trusted reverse
@@ -253,6 +259,7 @@ which handler owns it.
 | GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported `version`, `install_method` and `platform`, capacity, protocols and labels |
 | POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on an idle, connected member advertising `auto_update`. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
 | GET | `/api/fleet/nodes/:id/fs` | Browse configured roots or supply `?path=`. Add `host=true` on a native member advertising `host_filesystem` to list volumes and browse directories under the worker account. |
+| POST | `/api/fleet/nodes/:id/default_folder` | Send `{"path":"<absolute-folder>"}` to save a per-worker default. Returns `default_dir` and `default_pinned: true`. Subsequent roots requests include both fields. |
 | POST | `/api/fleet/nodes/:id/folders` | Create one directory on a connected `host_filesystem` worker. Send `path` (absolute parent) and `name` (one component). Returns 201 with `created` or 409 on conflict. |
 | POST | `/api/fleet/nodes/:id/choose_folder` | Send `{}` to a connected native Windows worker advertising `choose_folder`. The local user approves folders. Returns `{"path":null}` on cancel or the first approved path. Refresh roots to see all grants. See [download locations](docs/operations.md#additional-download-locations). |
 | GET/PATCH | `/api/fleet/nodes/:id` | Inspect a member, change `drained` or `labels`, or permanently set `revoked` |

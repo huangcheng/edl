@@ -4,7 +4,7 @@
 %% become visible only after the atomic rename.
 -module(edl_fleet_registry).
 -behaviour(gen_server).
--export([start_link/1,call/1,nodes/0,request/3,rules/0,local_id/0,tasks/0]).
+-export([start_link/1,call/1,nodes/0,set_default_folder/2,request/3,rules/0,local_id/0,tasks/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,format_status/1]).
 
 start_link(Opts) -> gen_server:start_link({local,?MODULE},?MODULE,Opts,[]).
@@ -17,7 +17,7 @@ nodes() ->
     try [public(N) || {_,N} <- ets:tab2list(edl_fleet_nodes)]
     catch error:badarg -> [] end.
 
-public(N) -> maps:without([pid,cert,monitor],N).
+public(N) -> maps:without([pid,cert,monitor,default_folder],N).
 
 rules() ->
     try ets:lookup_element(edl_fleet_meta,rules,2) catch error:badarg -> [] end.
@@ -156,6 +156,12 @@ handle_call({admit,Hello,Cert},From,S) ->
         {ok,N} -> admit(N,maps:get(<<"token">>,Hello),Cert,From,S);
         Error -> {reply,Error,S}
     end;
+handle_call({default_folder,Id,Path},From,S) ->
+    case ets:lookup(edl_fleet_nodes,Id) of
+        [{_,#{connected := true,revoked := false} = N}] ->
+            persist(N#{default_folder => Path},default_folder,From,S);
+        _ -> {reply,{error,node_unavailable},S}
+    end;
 handle_call({patch,Id,Changes},From,S) ->
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
@@ -205,7 +211,9 @@ patch(N,Changes,From,S) when is_map(Changes), map_size(Changes) > 0 ->
     Extra = maps:without([<<"labels">>,<<"drained">>,<<"revoked">>],Changes),
     case map_size(Extra) =:= 0 andalso is_boolean(Drained) andalso is_boolean(Revoked)
         andalso (Revoked orelse not maps:get(revoked,N)) andalso edl_fleet_wire:labels(Labels) of
-        true -> persist(N#{drained := Drained,labels := Labels,revoked := Revoked},patch,From,S);
+        true ->
+            Next = case Revoked of true -> maps:remove(default_folder,N); false -> N end,
+            persist(Next#{drained := Drained,labels := Labels,revoked := Revoked},patch,From,S);
         false -> {reply,{error,invalid_patch},S}
     end;
 patch(_,_,_,S) -> {reply,{error,invalid_patch},S}.
@@ -214,7 +222,7 @@ persist(#{id := Id} = New,Op,From,#{file := File} = S) ->
     Nodes = [New|[Node || {I,Node} <- ets:tab2list(edl_fleet_nodes), I =/= Id]],
     {_,Ref} = spawn_monitor(fun() ->
         Data = [maps:with([id,name,protocols,version,install_method,platform,auto_update,
-                           capacity,labels,cert,drained,revoked],N) || N <- Nodes],
+                           capacity,labels,cert,drained,revoked,default_folder],N) || N <- Nodes],
         ok = filelib:ensure_dir(File),
         Tmp = <<File/binary,".tmp">>,
         Bytes = json:encode(Data),
@@ -275,6 +283,12 @@ commit({join,Key},N,{Pid,_} = From,#{tokens := Tokens} = S) ->
     event(<<"node_joined">>,N),
     gen_server:reply(From,{ok,maps:get(drained,N)}),
     S#{tokens := Updated};
+commit(default_folder,#{id := Id,default_folder := Path},From,S) ->
+    %% Preserve any heartbeat or disconnect received while the writer ran.
+    [{_,Current}] = ets:lookup(edl_fleet_nodes,Id),
+    store(Current#{default_folder => Path}),
+    gen_server:reply(From,{ok,#{default_dir => Path,default_pinned => true}}),
+    S;
 commit(patch,#{id := Id} = N,From,S) ->
     [{_,Current}] = ets:lookup(edl_fleet_nodes,Id),
     New = maps:merge(Current,maps:with([drained,labels,revoked],N)),
@@ -284,7 +298,7 @@ commit(patch,#{id := Id} = N,From,S) ->
         _ -> undrain
     end,
     case maps:find(pid,New) of {ok,P} -> P ! Action; _ -> ok end,
-    Final = case Action of revoke -> offline(New); _ -> New end,
+    Final = case Action of revoke -> offline(maps:remove(default_folder,New)); _ -> New end,
     store(Final),
     case Action of
         revoke ->
@@ -367,7 +381,12 @@ restore(#{<<"id">> := Id,<<"cert">> := Cert,<<"drained">> := D,<<"revoked">> := 
   when is_boolean(D),is_boolean(R) ->
     true = edl_fleet_wire:hex(Cert,64),
     {ok,N} = edl_fleet_wire:hello(M#{<<"proto">> => 1,<<"token">> => Cert,<<"node_id">> => Id}),
-    N#{cert => Cert,connected => false,drained => D,revoked => R,tasks => 0}.
+    Node = N#{cert => Cert,connected => false,drained => D,revoked => R,tasks => 0},
+    case maps:find(<<"default_folder">>,M) of
+        {ok,P} when not R,is_binary(P),byte_size(P) > 0,byte_size(P) =< 4096 ->
+            Node#{default_folder => P};
+        _ -> Node
+    end.
 
 %% A fresh CA can provision one first-boot join. Import the digest once.
 %% A restart invalidates unspent joins just like API-issued tokens.
@@ -407,7 +426,54 @@ visible(Node,Row,Online) ->
         _ -> D
     end.
 
-request(Id,Action,Args) ->
+%% Run folder checks in the caller, outside the registry. The worker is
+%% authoritative for its own paths, including mounts and configured roots.
+set_default_folder(Id,Path) when is_binary(Path),byte_size(Path) > 0,byte_size(Path) =< 4096 ->
+    case check_folder(Id,Path) of
+        ok -> call({default_folder,Id,Path});
+        Error -> Error
+    end;
+set_default_folder(_,_) -> {error,invalid_path}.
+
+check_folder(Id,Path) ->
+    case request(Id,fs_list,#{<<"host">> => true,<<"path">> => Path}) of
+        {ok,#{<<"path">> := Path}} -> ok;
+        Error -> Error
+    end.
+
+pinned(Id) ->
+    try maps:get(default_folder,ets:lookup_element(edl_fleet_nodes,Id,2),undefined)
+    catch error:badarg -> undefined end.
+
+request(Id,Action,#{<<"dir">> := null} = Args) when Action =:= task_start; Action =:= delegated_start ->
+    %% Apply preferences only to new assignments. Recovery must retain the
+    %% original destination even after a different default is selected.
+    case pinned(Id) of
+        undefined -> send_request(Id,Action,Args);
+        Path ->
+            case check_folder(Id,Path) of
+                ok -> send_request(Id,Action,Args#{<<"dir">> := Path});
+                Error -> Error
+            end
+    end;
+request(Id,fs_list,Args) when not is_map_key(<<"path">>,Args) ->
+    case send_request(Id,fs_list,Args) of
+        {ok,Roots} ->
+            case pinned(Id) of
+                undefined -> {ok,Roots};
+                Path ->
+                    %% Do not disclose a path outside the advertised roots.
+                    Updated = Roots#{<<"default_dir">> := Path},
+                    case edl_fleet_fs:validate_reply(undefined,Updated) of
+                        {ok,_} -> {ok,Updated#{<<"default_pinned">> => true}};
+                        _ -> {ok,Roots#{<<"default_dir">> := null,<<"default_pinned">> => true}}
+                    end
+            end;
+        Error -> Error
+    end;
+request(Id,Action,Args) -> send_request(Id,Action,Args).
+
+send_request(Id,Action,Args) ->
     Base = #{<<"ref">> => hex(16),<<"args">> => Args},
     {Type,Msg,Timeout} = case Action of
         task_start -> {task_start,Base,2000};

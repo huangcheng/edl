@@ -275,6 +275,13 @@ symbolic links. Refresh after connecting a drive. Windows shows ready
 drives visible to the worker account. An offline volume or a mapping in
 a different sign-in session may be unavailable.
 
+To make the open folder the destination for future downloads, click
+**Set as default**. This also selects it for the current download. Fleet
+stores one default per worker on the controller. All dashboard sessions
+share that choice. Choose **Use this folder** for a one-time change or
+**Reset to default** to discard the change. If the saved folder becomes
+unavailable, reconnect the drive or select a different folder.
+
 **Fleet → Delete worker** permanently revokes the enrolled identity.
 It closes the connection and stops new requests. Existing files, software
 and running downloads can remain on the worker. To reconnect, enroll

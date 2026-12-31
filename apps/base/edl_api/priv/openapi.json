@@ -26,6 +26,12 @@
         "requestBody":{"content":{"application/json":{"schema":{"type":"object","additionalProperties":false}}}},
         "responses":{"200":{"description":"Locally selected path or null on cancel"},"400":{"description":"Invalid request"},"403":{"description":"Folder unavailable"},"404":{"description":"Unsupported worker"},"429":{"description":"Picker busy"},"503":{"description":"Worker unavailable"}}}
     },
+    "/api/fleet/nodes/{id}/default_folder": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+      "post": {"summary":"Save the default directory for new Fleet downloads on this worker",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1,"maxLength":4096}}}}}},
+        "responses":{"200":{"description":"Saved default","content":{"application/json":{"schema":{"type":"object","required":["default_dir","default_pinned"],"properties":{"default_dir":{"type":"string"},"default_pinned":{"const":true}}}}}},"400":{"description":"Invalid request or path"},"403":{"description":"Outside roots"},"404":{"description":"Missing node or directory"},"503":{"description":"Worker unavailable"}}}
+    },
     "/api/fleet/nodes/{id}/folders": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
       "post": {"summary":"Create a directory on a native worker advertising host_filesystem",

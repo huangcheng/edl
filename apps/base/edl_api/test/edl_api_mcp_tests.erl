@@ -254,7 +254,8 @@ control(TLS) ->
         #{<<"drained">> := false} = tool(<<"drain_fleet_node">>,Args),
         #{<<"contents">> := [_]} = result(<<"resources/read">>,#{uri => <<"edl://fleet/nodes">>}),
         federation(Id,Path,Url),
-        {200,#{<<"revoked">> := true}} = rest(patch,Path,#{revoked => true})
+        {200,#{<<"revoked">> := true}} = rest(patch,Path,#{revoked => true}),
+        {503,_} = rest(post,Path++"/default_folder",#{path => TLS})
     after unlink(N),exit(N,shutdown) end.
 
 rest(Method,Path,Body) -> api(Method,"/fleet" ++ Path,Body).
@@ -288,6 +289,25 @@ federation(Id,Path,Url) ->
     ?assert(length(Entries) > 0),
     {403,_} = Browse(filename:dirname(Root)),
     {400,_} = Browse(filename:join(Root,<<"..">>)),
+    Default = Path++"/default_folder",
+    First = filename:join(Root,<<"first">>),
+    Second = filename:join(Root,<<"second">>),
+    ok = file:make_dir(First),
+    ok = file:make_dir(Second),
+    {400,_} = rest(post,Default,#{path => <<>>}),
+    {400,_} = rest(post,Default,#{path => First,extra => true}),
+    {403,_} = rest(post,Default,#{path => filename:dirname(Root)}),
+    {200,#{<<"default_dir">> := First}} = rest(post,Default,#{path => First}),
+    {200,#{<<"default_dir">> := First,<<"default_pinned">> := true}} = rest(get,Path++"/fs",#{}),
+    {200,#{<<"default_dir">> := Second}} = rest(post,Default,#{path => Second}),
+    ok = file:del_dir(Second),
+    {404,_} = api(post,"/downloads",#{url => Url,node => Id}),
+    {404,_} = rest(post,Default,#{path => Second}),
+    ok = file:make_dir(Second),
+    {201,#{<<"id">> := Explicit}} = api(post,"/downloads",#{url => Url,node => Id,dir => Root}),
+    {200,#{<<"dir">> := Root}} = api(get,"/downloads/"++binary_to_list(Explicit)++"?node="++binary_to_list(Id),#{}),
+    {204,_} = api(delete,"/downloads/"++binary_to_list(Explicit)++"?node="++binary_to_list(Id),#{}),
+    {200,#{<<"default_dir">> := Second}} = rest(get,Path++"/fs",#{}),
     {404,_} = rest(get,"/nodes/unknown/fs",#{}),
     {404,_} = api(post,"/downloads",#{url => Url,node => <<"unknown">>}),
     {409,_} = api(post,"/downloads",#{url => Url,node_labels => #{role => <<"other">>}}),
@@ -300,7 +320,7 @@ federation(Id,Path,Url) ->
     ?assert(lists:any(fun(#{<<"node">> := N}) -> N =:= Id end,Downloads)),
     %% Control and member intentionally share the engine in this fixture.
     {409,#{<<"error">> := <<"ambiguous_id">>}} = api(get,Resource,#{}),
-    {200,#{<<"node">> := Id}} = api(get,Resource++Node,#{}),
+    {200,#{<<"node">> := Id,<<"dir">> := Second}} = api(get,Resource++Node,#{}),
     {200,_} = api(post,Resource++"/pause"++Node,#{}),
     {200,#{<<"state">> := <<"paused">>}} = api(get,Resource++Node,#{}),
     #{<<"node">> := Id,<<"state">> := <<"paused">>} = tool(<<"get_download">>,#{id => Task,node => Id}),

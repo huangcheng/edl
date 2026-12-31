@@ -260,6 +260,13 @@ that node's directories without exposing arbitrary filesystem access.
   `{roots, default_dir}`; with `path` they return
   `{path, parent, entries, truncated}` where an entry is
   `{name, path, dir, size?, mtime?}`, directories first.
+- **Worker defaults.** `POST /api/fleet/nodes/:id/default_folder` accepts
+  one `path`. The controller checks it with `fs_list` and saves it in the
+  member registry. Roots responses include `default_pinned: true` and
+  `default_dir`, which is null if the folder is outside the advertised
+  roots. The controller checks the saved folder before assigning a new
+  task without an explicit `dir`. Existing and recovered tasks keep their
+  destinations. Revocation clears the stored preference.
 - **Native workers.** On portable workers from v0.6.0 without explicit
   roots, the hello capability `host_filesystem` lets a paired controller
   request `fs_list` with `host=true`. Roots include ready volumes and

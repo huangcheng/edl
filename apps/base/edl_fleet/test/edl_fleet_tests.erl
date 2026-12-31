@@ -38,6 +38,11 @@ mesh() ->
             ?assertEqual([Version,Version],[maps:get(version,N) || N <- edl_fleet_registry:nodes()]),
             [#{id := Id,install_method := Method,platform := Platform}] =
                 [N || #{name := <<"a">>} = N <- edl_fleet_registry:nodes()],
+            [Other] = [I || #{id := I} <- edl_fleet_registry:nodes(),I =/= Id],
+            Folder = filename:absname(Dir),
+            {ok,_} = edl_fleet_registry:call({default_folder,Other,Folder}),
+            {ok,_} = edl_fleet_registry:call({default_folder,Id,Folder}),
+            ?assertNot(lists:any(fun(M) -> maps:is_key(default_folder,M) end,edl_fleet_registry:nodes())),
             ?assertEqual(<<"native">>,Method),
             ?assertEqual({error,unsupported},edl_fleet_registry:request(Id,choose_folder,#{})),
             ?assert(lists:member(Platform,[<<"windows">>,<<"macos">>,<<"linux">>,null])),
@@ -71,6 +76,8 @@ mesh() ->
                 try
                     ?assertMatch({ok,#{revoked := true,version := Version,
                                         install_method := Method,platform := Platform}},edl_fleet_registry:call({get,Id})),
+                    #{default_folder := Folder} = ets:lookup_element(edl_fleet_nodes,Other,2),
+                    ?assertNot(maps:is_key(default_folder,ets:lookup_element(edl_fleet_nodes,Id,2))),
                     NewPort = ranch:get_port(edl_fleet_ctl),
                     rejected(A#{address := {"localhost",NewPort}},<<"invalid_token">>),
                     {ok,#{token := Expiring}} = edl_fleet_registry:call(mint),
