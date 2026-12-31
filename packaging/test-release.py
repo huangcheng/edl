@@ -212,13 +212,17 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         processes.append(proc)
         return proc
 
-    def request(port, path, body=None, method=None):
+    def request(port, path, body=None, method=None, expected=None):
         conn = http.client.HTTPConnection(host, port, timeout=6)
         try:
             headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
             conn.request(method or ("GET" if body is None else "POST"), "/api/" + path,
                          None if body is None else json.dumps(body), headers)
             response = conn.getresponse()
+            if expected is not None:
+                if response.status != expected:
+                    raise RuntimeError(f"expected {expected}, received {response.status}")
+                return
             if response.status == 204:
                 return None
             if response.status not in (200, 201):
@@ -588,7 +592,18 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         until(lambda: request(control, active_path)["state"] == "metadata", "active recovery")
         if request(member, active_path)["state"] != "metadata" or "replay" in request(control, active_path):
             raise RuntimeError("release replay visibility failed")
+        owner = "?node=" + node_id
+        request(control, active_path + "/forget" + owner, {}, expected=409)
+        request(control, target + "/remove_files" + owner, {}, expected=409)
+        request(control, target + "/resume" + owner, {}, expected=409)
+        request(control, target + "/forget" + owner, {}, expected=200)
+        request(control, target + owner, expected=404)
+        if Path(work, "node", "sample.bin").read_bytes() != data:
+            raise RuntimeError("forget changed the worker file")
+        if request(member, active_path)["state"] != "metadata":
+            raise RuntimeError("forget affected a recovered download")
         request(control, active_path, method="DELETE")
+        print("release missing task cleanup passed", flush=True)
         print("release fleet encrypted replay passed", flush=True)
         print("release fleet placement and isolation passed", flush=True)
         print("release fleet restart and reconciliation passed", flush=True)

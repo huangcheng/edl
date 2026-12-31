@@ -59,6 +59,8 @@ resolve_control(Id,Filter) ->
     end,
     case {Here,Remote} of
         {_,[]} -> Here;
+        {{error,not_found},[{Owner,#{<<"error">> := <<"node_task_lost">>} = D}]} ->
+            {ok,{missing,Owner},placed(Owner,D)};
         {{error,not_found},[{Owner,#{placement := #{<<"fetch_back">> := true,
                                                      <<"delegated_to">> := Exec}} = D}]} ->
             {ok,{delegated,Owner,Exec},placed(Owner,D)};
@@ -66,6 +68,10 @@ resolve_control(Id,Filter) ->
         _ -> {error,ambiguous_id}
     end.
 
+run({missing,Owner},Id,Action) when Action =:= remove; Action =:= forget ->
+    edl_fleet_registry:call({forget_missing,Owner,Id});
+run({missing,_},_,_) -> {error,node_task_lost};
+run(_,_,forget) -> {error,task_changed};
 run({delegated,Owner,Exec},Id,remove_files) ->
     %% Delete only the copy on the selected owner. The executor keeps its data.
     case run(Owner,Id,remove_files) of

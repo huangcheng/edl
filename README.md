@@ -302,7 +302,8 @@ which handler owns it.
 | POST | `/api/downloads` | add a download (JSON below, raw `.torrent` body, or a magnet link); 409 when it already exists |
 | GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` applies to BitTorrent and ed2k) |
 | POST | `/api/downloads/:id/remove_files` | Remove the task and files created by it on the owning worker. Supply `?node=` for a particular owner. Returns 409 for unsupported workers or unsafe deletion. |
-| DELETE | `/api/downloads/:id` | remove download (files are kept; URL resume state is dropped) |
+| DELETE | `/api/downloads/:id` | Remove a live download and its URL resume state, keeping files. For a confirmed missing Fleet task only the queue record is removed. |
+| POST | `/api/downloads/:id/forget` | Clear a missing Fleet entry. Supply `?node=` to identify its owner. Returns 409 if the task is present or its absence cannot be confirmed. No worker or file operations are performed. |
 | GET/PATCH | `/api/downloads/:id/files` | BitTorrent file priorities (`skip`/`low`/`normal`/`high`) |
 | POST | `/api/downloads/:id/pause` | pause |
 | POST | `/api/downloads/:id/resume` | resume |

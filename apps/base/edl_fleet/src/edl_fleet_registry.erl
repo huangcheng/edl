@@ -94,6 +94,24 @@ handle_call({placement,Node,Task,Plan},_,S) ->
             {reply,ok,S};
         _ -> {reply,{error,node_unavailable},S}
     end;
+%% Forget only a confirmed absence in the current session. A stale dialog
+%% must never dispatch a removal to a re-added task or a different destination.
+handle_call({forget_missing,Id,Task},_,#{requests := Requests} = S) ->
+    Key = {Id,Task},
+    Result = case {ets:lookup(edl_fleet_tasks,Key),ets:lookup(edl_fleet_nodes,Id),
+                   ets:lookup(edl_fleet_meta,{expected,Id})} of
+        {[],_,_} -> {error,not_found};
+        {[{_,#{<<"error">> := <<"node_task_lost">>}}],
+         [{_,#{connected := true,pid := Pid} = N}],[{_,Present}]} when not is_map_key(Task,Present) ->
+            %% A start or replay can be in flight before the next inventory.
+            case lists:any(fun({P,_,_,M}) -> P =:= Pid andalso not is_map_key(<<"action">>,M) end,
+                           maps:values(Requests)) of
+                true -> {error,task_changed};
+                false -> drop_task(N,Task)
+            end;
+        _ -> {error,task_changed}
+    end,
+    {reply,Result,S};
 handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
@@ -417,6 +435,7 @@ tasks() ->
 visible(Node,Row,Online) ->
     D = maps:without([digest,delegate_lost,replay],Row),
     case {maps:is_key(Node,Online),Row} of
+        {true,#{<<"error">> := <<"node_task_lost">>}} -> D;
         {_,#{delegate_lost := true}} -> D#{<<"state">> := <<"error">>,<<"error">> => <<"delegate_lost">>};
         {false,#{placement := #{<<"fetch_back">> := false}}} ->
             D#{<<"state">> := <<"error">>,<<"error">> => <<"delegate_lost">>};
@@ -533,9 +552,7 @@ frame(op_reply,#{<<"ref">> := R} = Reply,#{pid := Pid,id := Id} = N,#{requests :
                     end;
                 ok ->
                     Task = maps:get(<<"id">>,maps:get(<<"args">>,Msg)),
-                    withdraw(Id,Task),
-                    ets:delete(edl_fleet_tasks,{Id,Task}),
-                    recount(N);
+                    drop_task(N,Task);
                 _ -> ok
             end,
             {reply,ok,finish(R,Result,S)};
@@ -569,6 +586,11 @@ frame(event,#{<<"type">> := Type,<<"id">> := Task} = E,#{id := Id},S) ->
     end,
     edl_events:notify(State#{<<"type">> => Type,<<"id">> => Task,<<"node">> => Node}),
     {reply,ok,S}.
+
+drop_task(#{id := Id} = N,Task) ->
+    withdraw(Id,Task),
+    ets:delete(edl_fleet_tasks,{Id,Task}),
+    recount(N).
 
 mark_lost({Owner,Task} = Key,D) ->
     withdraw(Owner,Task),

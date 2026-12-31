@@ -1,3 +1,4 @@
+%% POST /api/downloads/:id/forget
 %% POST /api/downloads/:id/remove_files
 %% POST /api/downloads/:id/pause
 %% POST /api/downloads/:id/resume
@@ -14,7 +15,7 @@ allowed_methods(Req, State) ->
 resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
     Action = cowboy_req:binding(action, Req),
-    Valid = lists:member(Action, [<<"pause">>, <<"resume">>, <<"remove_files">>]),
+    Valid = lists:member(Action, [<<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>]),
     case Valid andalso edl_api_tasks:resolve(Req,Id) of
         {ok,Owner,_} ->
             {true, Req, State#{owner => Owner,id => Id, action => Action}};
@@ -35,6 +36,7 @@ from_json(Req, State) ->
     case State of
         #{id := Id, action := Action} ->
             Result = case Action of
+                <<"forget">> -> edl_api_tasks:run(maps:get(owner,State),Id,forget);
                 <<"remove_files">> -> edl_api_tasks:run(maps:get(owner,State),Id,remove_files);
                 <<"pause">> -> edl_api_tasks:run(maps:get(owner,State),Id,pause);
                 <<"resume">> -> edl_api_tasks:run(maps:get(owner,State),Id,resume)

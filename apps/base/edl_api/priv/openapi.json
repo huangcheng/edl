@@ -102,7 +102,11 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Limits"}}}},
         "responses": {"200": {"description": "Updated status", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Download"}}}}, "400": {"$ref": "#/components/responses/BadRequest"}, "404": {"$ref": "#/components/responses/NotFound"}}
       },
-      "delete": {"summary": "Remove download (files are kept)", "responses": {"204": {"description": "Removed"}, "404": {"$ref": "#/components/responses/NotFound"}}}
+      "delete": {"summary": "Remove download (files are kept)", "responses": {"204": {"description": "Removed"}, "409": {"description": "Task changed or owner is ambiguous"}, "404": {"$ref": "#/components/responses/NotFound"}}}
+    },
+    "/api/downloads/{id}/forget": {
+      "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
+      "post": {"summary": "Forget a missing Fleet task without contacting the worker or deleting files", "responses": {"200": {"description": "Forgotten"}, "404": {"$ref": "#/components/responses/NotFound"}, "409":{"description":"Task is present or absence cannot be confirmed"}, "503":{"description":"Controller unavailable"}}}
     },
     "/api/downloads/{id}/remove_files": {
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],

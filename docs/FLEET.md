@@ -161,6 +161,10 @@ missing destination. The ID already binds the content hash or canonical URL.
 Changes to rates and progress preserve the digest. Unknown tasks are
 adopted only after the snapshot matches the announced digest. A mismatch
 or missing task remains an error until explicit re-add or matching recovery.
+For a missing task, the operator can also forget the stale entry. The
+registry requires a connected member, its current inventory without that
+ID and no pending start on that connection. This operation never dispatches
+a command to the member. The next checkpoint omits the forgotten entry.
 
 Remove an adopted task through the control API. A deletion made only on
 the member can appear as `node_task_lost` when the controller receives

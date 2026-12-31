@@ -202,6 +202,8 @@ delete_files(Port,Dir) ->
             "/api/downloads/" ++ binary_to_list(Id)
         end,
         Path = Start(),
+        {409,#{<<"error">> := <<"task_changed">>}} =
+            post(Port,Path ++ "/forget","application/json",<<"{}">>,[]),
         {200,_} = post(Port,Path ++ "/remove_files","application/json",<<"{}">>,[]),
         ?assertNot(filelib:is_regular(File)),
         {404,_} = get(Port,Path),

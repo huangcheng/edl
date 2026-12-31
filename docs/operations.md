@@ -633,7 +633,13 @@ Both roles checkpoint compact ownership and progress records to
 `fleet-tasks.json` every half second when changed. A restarted control
 shows offline tasks and reconciles them when the member returns.
 If the member has lost the task, the control reports `node_task_lost`.
-Re-add the original request to that member to resume from verified data.
+Re-add the original request to that member and destination to resume
+from verified data. To discard only the stale queue entry, use
+`POST /api/downloads/:id/forget?node=<owner>`. The controller checks
+the current inventory again. A re-added task, conflicting destination
+or incomplete reconciliation returns 409. Removing the entry leaves
+files and resume data alone. The worker cannot verify file ownership
+for a missing task, so remote deletion is unavailable.
 By default the control stores no source data.
 
 For automatic recovery set `EDL_FLEET_REPLAY_KEY_FILE` on the control
