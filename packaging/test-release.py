@@ -1057,8 +1057,11 @@ def run(enrollment_only=False):
         if not token_file.is_file():
             raise RuntimeError("release fleet init did not create an identity")
         initial = token_file.read_bytes()
-        if not subprocess.run(init, timeout=15, **options).returncode:
+        repeated = subprocess.run(init, timeout=15, **options)
+        if token_file.read_bytes() != initial:
             raise RuntimeError("release overwrote a fleet identity")
+        if not repeated.returncode:
+            raise RuntimeError("release fleet duplicate init returned success")
         issue = [command, "fleet", "issue", "--name", "worker", "--dir", tls]
         if subprocess.run(issue, timeout=45, **options).returncode:
             raise RuntimeError("release fleet issue failed")
