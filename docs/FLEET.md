@@ -166,6 +166,17 @@ registry requires a connected member, its current inventory without that
 ID and no pending start on that connection. This operation never dispatches
 a command to the member. The next checkpoint omits the forgotten entry.
 
+The **Delete local files** option in History requires a connected worker
+advertising `delete_history` (v0.8.4 or later). The controller supplies
+the original folder and filename of a fully received direct HTTP task.
+The worker deletes the regular file at that exact location, including
+any replacement or resized file. A missing file or folder counts as
+success. Links, directories, live claims and access failures keep the
+entry. The controller clears the entry only on worker acknowledgement.
+
+The older two-step API remains available for clients requiring a
+size and metadata check.
+
 For a single missing direct HTTP task with all bytes received, a worker
 advertising `history_files` can also delete the file. The operator
 selects the original node and task. The controller supplies the recorded

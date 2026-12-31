@@ -664,6 +664,16 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                 archive = "downloads/" + extra["id"]
                 until(lambda: request(control, archive)["state"] == "completed", "archive transfer")
                 request(control, archive + "/check_history?node=" + node_id, {}, expected=409)
+                cleanup = []
+                for filename in ("remove.bin", "missing.bin"):
+                    requests.clear()
+                    item = request(control, "downloads", {
+                        "node": node_id, "url": url.replace("sample.bin", filename),
+                    })
+                    path = "downloads/" + item["id"]
+                    until(lambda: request(control, path)["state"] == "completed", "cleanup fixture")
+                    request(control, path + "/delete_history?node=" + node_id, {}, expected=409)
+                    cleanup.append((path, Path(work, "node", filename)))
             finally:
                 server.shutdown()
                 thread.join()
@@ -735,6 +745,18 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         request(control, archive + owner, expected=404)
         if archived.exists():
             raise RuntimeError("release history deletion failed")
+        for path, file in cleanup:
+            if file.read_bytes() != data:
+                raise RuntimeError("release history fixture mismatch")
+            request(control, path + "/delete_history", {}, expected=409)
+            if file.name == "missing.bin":
+                file.unlink()
+            else:
+                file.write_bytes(data[:1])
+            request(control, path + "/delete_history" + owner, {}, expected=200)
+            request(control, path + owner, expected=404)
+            if file.exists():
+                raise RuntimeError("release worker local file cleanup failed")
         print("release worker history deletion passed", flush=True)
         request(control, target + "/forget" + owner, {}, expected=200)
         request(control, target + owner, expected=404)

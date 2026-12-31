@@ -123,9 +123,10 @@ run(<<"start">>,#{<<"type">> := Type, <<"data">> := Data, <<"peers">> := Peers,
             end
     end;
 run(Action,#{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,<<"size">> := Size} = M,_)
-  when Action =:= <<"check_history">>; Action =:= <<"remove_history">> ->
+  when Action =:= <<"check_history">>; Action =:= <<"remove_history">>; Action =:= <<"delete_history">> ->
     Proof = case Action of
         <<"check_history">> when map_size(M) =:= 4 -> inspect;
+        <<"delete_history">> when map_size(M) =:= 4 -> delete;
         <<"remove_history">> when map_size(M) =:= 5 -> maps:get(<<"proof">>,M)
     end,
     case edl_fleet_fs:history_dir(Dir) of
@@ -273,8 +274,9 @@ unpack(#{<<"action">> := <<"check_history">>,<<"args">> := A},
         true -> {ok,maps:merge(M,maps:with([<<"dir">>,<<"name">>,<<"size">>],A))};
         false -> {error,delete_failed}
     end;
-unpack(#{<<"action">> := <<"remove_history">>,<<"args">> := #{<<"id">> := Id}},
-       #{<<"result">> := #{<<"history_removed">> := Id} = M}) when map_size(M) =:= 1 -> ok;
+unpack(#{<<"action">> := Action,<<"args">> := #{<<"id">> := Id}},
+       #{<<"result">> := #{<<"history_removed">> := Id} = M})
+  when map_size(M) =:= 1, (Action =:= <<"remove_history">> orelse Action =:= <<"delete_history">>) -> ok;
 unpack(#{<<"action">> := <<"remove_files">>, <<"args">> := #{<<"id">> := Id}},
        #{<<"result">> := #{<<"files_removed">> := Id}}) -> ok;
 unpack(#{<<"action">> := <<"remove">>, <<"args">> := #{<<"id">> := Id}},

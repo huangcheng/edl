@@ -49,6 +49,8 @@ history_file_test() ->
     try
         ok = file:make_dir(Root),
         ?assertEqual(Error,Run(inspect)),
+        ?assertEqual(ok,Run(delete)),
+        ?assertEqual(ok,edl_output:history_file(<<"test">>,filename:join(Root,<<"absent">>),Name,4,delete)),
         ok = file:write_file(File,<<"data">>),
         ?assertEqual(Error,edl_output:history_file(<<"test">>,Root,Name,3,inspect)),
         ?assertEqual(Error,edl_output:history_file(<<"test">>,Root,<<"../sample.bin">>,4,inspect)),
@@ -58,14 +60,21 @@ history_file_test() ->
         {ok,F} = edl_output:open(self(),File,[read,raw,binary]),
         ok = file:close(F),
         ?assertEqual(Error,Run(Tag)),
+        ?assertEqual(Error,Run(delete)),
         edl_output:forget(self()),
         ok = file:rename(File,Other),
         case file:make_symlink(Other,File) of
-            ok -> ?assertEqual(Error,Run(inspect)), ok = file:delete(File);
+            ok ->
+                ?assertEqual(Error,Run(inspect)),
+                ?assertEqual(Error,Run(delete)),
+                ok = file:delete(File);
             {error,_} -> ok
         end,
         case file:make_link(Other,File) of
-            ok -> ?assertEqual(Error,Run(inspect)), ok = file:delete(File);
+            ok ->
+                ?assertEqual(Error,Run(inspect)),
+                ?assertEqual(Error,Run(delete)),
+                ok = file:delete(File);
             {error,_} -> ok
         end,
         ok = file:write_file(File,<<"next">>),
@@ -75,6 +84,13 @@ history_file_test() ->
         {ok,NewTag} = Run(inspect),
         ?assertEqual(ok,Run(NewTag)),
         ?assertEqual({error,enoent},file:read_file(File)),
+        ok = file:make_dir(File),
+        ?assertEqual(Error,Run(delete)),
+        ok = file:del_dir(File),
+        ok = file:write_file(File,<<"shortened">>),
+        ?assertEqual(ok,Run(delete)),
+        ?assertEqual({error,enoent},file:read_file(File)),
+        ?assertEqual(ok,Run(delete)),
         ?assertEqual({ok,<<"data">>},file:read_file(Other))
     after
         ets:delete(Table),

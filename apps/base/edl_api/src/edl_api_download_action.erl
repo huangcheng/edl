@@ -16,7 +16,7 @@ resource_exists(Req, State) ->
     Id = cowboy_req:binding(id, Req),
     Action = cowboy_req:binding(action, Req),
     Valid = lists:member(Action, [<<"pause">>, <<"resume">>, <<"remove_files">>, <<"forget">>,
-                                  <<"check_history">>, <<"remove_history">>]),
+                                  <<"check_history">>, <<"remove_history">>, <<"delete_history">>]),
     case Valid andalso edl_api_tasks:resolve(Req,Id) of
         {ok,Owner,_} ->
             {true, Req, State#{owner => Owner,id => Id, action => Action}};
@@ -37,6 +37,7 @@ from_json(Req, State) ->
     case State of
         #{id := Id, action := Action} ->
             Result = case Action of
+                <<"delete_history">> -> history(Req,State,Id,delete_history);
                 <<"check_history">> -> history(Req,State,Id,check_history);
                 <<"remove_history">> -> history(Req,State,Id,remove_history);
                 <<"forget">> -> edl_api_tasks:run(maps:get(owner,State),Id,forget);
@@ -61,7 +62,7 @@ from_json(Req, State) ->
 history(Req,#{owner := {missing,Node} = Owner},Id,Op) ->
     Proof = cowboy_req:header(<<"x-edl-file-check">>,Req),
     case [V || {<<"node">>,V} <- cowboy_req:parse_qs(Req)] of
-        [Node] when Op =:= check_history; byte_size(Proof) =:= 64 ->
+        [Node] when Op =:= check_history; Op =:= delete_history; byte_size(Proof) =:= 64 ->
             edl_api_tasks:run(Owner,Id,{history,Op,Proof});
         _ -> {error,task_changed}
     end;

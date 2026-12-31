@@ -97,18 +97,19 @@ handle_call({placement,Node,Task,Plan},_,S) ->
 %% Take the path only from this worker's saved snapshot. Dispatch inside
 %% the registry so no start or forget can race the inventory check.
 handle_call({history,Node,Task,Op,Proof},From,#{requests := Requests} = S) ->
+    Capability = case Op of delete_history -> delete_history; _ -> history_files end,
     case {ets:lookup(edl_fleet_tasks,{Node,Task}),ets:lookup(edl_fleet_nodes,Node),
           ets:lookup(edl_fleet_meta,{expected,Node})} of
         {[{_,#{<<"error">> := <<"node_task_lost">>} = D}],
-         [{_,#{connected := true,history_files := true,pid := Pid}}],
+         [{_,#{connected := true,Capability := true,pid := Pid}}],
          [{_,Present}]} when not is_map_key(Task,Present) ->
             Args = edl_fleet_history:receipt(D),
             Busy = lists:any(fun({P,_,_,M}) -> P =:= Pid andalso
-                (not is_map_key(<<"action">>,M) orelse maps:get(<<"action">>,M) =:= <<"remove_history">>)
+                (not is_map_key(<<"action">>,M) orelse history_removal(M))
             end,maps:values(Requests)),
             case not Busy andalso is_map(Args) andalso not shared_entry(Node,Task,D) of
                 true ->
-                    A = case Op of check_history -> Args; remove_history -> Args#{<<"proof">> => Proof} end,
+                    A = case Op of remove_history -> Args#{<<"proof">> => Proof}; _ -> Args end,
                     Msg = #{<<"ref">> => hex(16),<<"action">> => atom_to_binary(Op),<<"args">> => A},
                     case edl_fleet_wire:encode(op,Msg) of
                         {ok,_} -> handle_call({request,Node,op,Msg,10000},From,S);
@@ -129,7 +130,7 @@ handle_call({forget_missing,Id,Task},_,#{requests := Requests} = S) ->
          [{_,#{connected := true,pid := Pid} = N}],[{_,Present}]} when not is_map_key(Task,Present) ->
             %% A start or replay can be in flight before the next inventory.
             case lists:any(fun({P,_,_,M}) -> P =:= Pid andalso
-                (not is_map_key(<<"action">>,M) orelse maps:get(<<"action">>,M) =:= <<"remove_history">>) end,
+                (not is_map_key(<<"action">>,M) orelse history_removal(M)) end,
                            maps:values(Requests)) of
                 true -> {error,task_changed};
                 false -> drop_task(N,Task)
@@ -168,7 +169,7 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
             Transferring = is_map_key(parts,Msg) andalso
                 lists:any(fun({P,_,_,M}) -> P =:= Pid andalso is_map_key(parts,M) end,maps:values(Requests)),
             Removing = Type =:= task_start andalso lists:any(fun({P,_,_,M}) ->
-                P =:= Pid andalso maps:get(<<"action">>,M,none) =:= <<"remove_history">>
+                P =:= Pid andalso history_removal(M)
             end,maps:values(Requests)),
             case Removing orelse Transferring orelse length(Busy) >= 8 orelse map_size(Requests) >= 128 of
                 true -> {reply,{error,node_unavailable},S};
@@ -520,7 +521,7 @@ request(Id,Action,#{<<"dir">> := null} = Args) when Action =:= task_start; Actio
                 Error -> Error
             end
     end;
-request(Id,Action,{Task,Proof}) when Action =:= check_history; Action =:= remove_history ->
+request(Id,Action,{Task,Proof}) when Action =:= check_history; Action =:= remove_history; Action =:= delete_history ->
     try gen_server:call(?MODULE,{history,Id,Task,Action,Proof},10500)
     catch exit:_ -> {error,node_unavailable} end;
 request(Id,fs_list,Args) when not is_map_key(<<"path">>,Args) ->
@@ -704,6 +705,9 @@ remember(K,D,_,{command,#{<<"args">> := Args} = Msg,Key})
         false -> D
     end;
 remember(_,D,_,_) -> D.
+
+history_removal(M) ->
+    lists:member(maps:get(<<"action">>,M,none),[<<"delete_history">>,<<"remove_history">>]).
 
 shared_entry(Node,Id,#{<<"dir">> := Dir,<<"name">> := Name}) ->
     lists:any(fun

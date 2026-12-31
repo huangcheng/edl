@@ -102,23 +102,33 @@ walk(Parent,[Name|Rest],Id) ->
         {ok,#file_info{type=directory}} -> walk(P,Rest,Id)
     end.
 
-%% A receipt records a location, not a durable inode. Inspect on the worker
-%% and bind confirmation to the actual entry seen when the dialog opens.
+%% Direct cleanup uses the recorded location. The two-step API also
+%% binds confirmation to the size and identity seen during inspection.
 history_file(Id,Dir,Name,Size,Proof) ->
     try
         true = edl_path:host_directory(Dir) andalso edl_path:valid_component(Name),
         true = is_integer(Size) andalso Size > 0,
         Path = filename:join(Dir,Name),
-        Fingerprint = fingerprint(Id,Dir,Path,Size),
+        Info = history_target(Dir,Path),
         case Proof of
-            inspect -> {ok,Fingerprint};
-            Fingerprint ->
-                Fingerprint = fingerprint(Id,Dir,Path,Size),
+            delete ->
+                %% Explicit path-based cleanup. Only absence is idempotent.
+                case file:delete(Path) of
+                    {error,enoent} -> ok;
+                    ok -> ok
+                end;
+            inspect -> {ok,fingerprint(Id,Path,Size,Info)};
+            _ ->
+                Proof = fingerprint(Id,Path,Size,Info),
+                Proof = fingerprint(Id,Path,Size,history_target(Dir,Path)),
                 ok = file:delete(Path)
         end
-    catch _:_ -> {error,delete_failed} end.
+    catch
+        error:{badmatch,{error,enoent}} when Proof =:= delete -> ok;
+        _:_ -> {error,delete_failed}
+    end.
 
-fingerprint(Id,Dir,Path,Size) ->
+history_target(Dir,Path) ->
     [Root|Parts] = filename:split(Dir),
     _ = lists:foldl(fun(Part,Parent) ->
         Child = filename:join(Parent,Part),
@@ -127,8 +137,9 @@ fingerprint(Id,Dir,Path,Size) ->
     end,Root,Parts),
     Target = key(Path),
     false = ets:foldl(fun({{_,P},_},Busy) -> Busy orelse key(P) =:= Target end,false,edl_outputs),
-    {ok,#file_info{type=regular,links=1,size=Size,major_device=Dev,
-                   inode=Inode,mtime=Modified,ctime=Changed}} =
-        file:read_link_info(Path,[raw,{time,posix}]),
+    {ok,#file_info{type=regular,links=1} = Info} = file:read_link_info(Path,[raw,{time,posix}]),
+    Info.
+
+fingerprint(Id,Path,Size,#file_info{size=Size,major_device=Dev,inode=Inode,mtime=Modified,ctime=Changed}) ->
     %% The file handle and its metadata never leave the worker.
     edl_hex:encode(crypto:hash(sha256,term_to_binary({Id,Path,Size,Dev,Inode,Modified,Changed}))).
