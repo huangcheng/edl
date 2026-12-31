@@ -202,6 +202,18 @@
           "seeds":{"type":"integer"},"trackers":{"type":"integer"},
           "tracker":{"enum":["none","off","waiting","announcing","ok","failed"]},
           "next_announce":{"type":["integer","null"],"description":"Seconds until next scheduled announce"},
+          "discovery":{
+            "type":"object","additionalProperties":false,
+            "description":"BitTorrent discovery counters for the current run. Missing on older workers.",
+            "required":["tracker_peers","dht_peers","attempts","handshake_failures","next_retry"],
+            "properties":{
+              "tracker_peers":{"type":["integer","null"],"minimum":0,"description":"Addresses in the last successful tracker reply"},
+              "dht_peers":{"type":["integer","null"],"minimum":0,"description":"Addresses returned in the latest DHT lookup across both address families"},
+              "attempts":{"type":"integer","minimum":0,"description":"Outbound connection attempts"},
+              "handshake_failures":{"type":"integer","minimum":0,"description":"Outbound attempts ending before handshake completion"},
+              "next_retry":{"type":["integer","null"],"minimum":0,"description":"Seconds before an early peer discovery retry is eligible"}
+            }
+          },
           "dht":{"type":"boolean"},"pex":{"type":"boolean"},"private":{"type":["boolean","null"]},
           "queued":{"type":"integer"},"retrying":{"type":"integer"},"dropped":{"type":"integer"},
           "kad":{"type":"boolean"},"server":{"type":"boolean"},

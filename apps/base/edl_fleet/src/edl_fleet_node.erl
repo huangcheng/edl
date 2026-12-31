@@ -89,6 +89,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"host_filesystem">> => edl_fleet_fs:host_enabled(),
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
           <<"collision">> => true, <<"paused_torrents">> => true,
+          <<"peer_discovery">> => true,
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
           <<"peer_details">> => true, <<"peer_network">> => true, <<"torrent_parts">> => true, <<"http_headers">> => true,
           <<"delete_history">> => true, <<"history_files">> => true,

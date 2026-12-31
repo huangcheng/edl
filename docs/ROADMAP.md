@@ -523,6 +523,13 @@ protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
 
 **DHT (BEP-5 + BEP-42)**
 
+- Worker v0.8.9 retries discovery for a public download with no peers.
+  BEP-3 permits a request for more peers between regular tracker announces.
+  The worker observes the minimum interval, backs off, and uses BEP-5
+  `get_peers` without extra `announce_peer` publications. It keeps a bounded
+  DHT reserve when connection slots fill. The retry excludes private torrents
+  and unknown metadata under BEP-27. Loopback tests exercise tracker recovery,
+  minimum intervals and peer limits.
 - Worker v0.8.7 enables DHT by default for public torrents on native
   installs, Fleet upgrades and Docker. Packaged worker tests cover the
   previous native launcher's forced disable and local opt-out. The BEP-27

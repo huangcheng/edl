@@ -14,6 +14,18 @@ vector_test() ->
     ?assertEqual({error,invalid_hello},edl_fleet_wire:hello(#{})),
     ?assertNot(edl_fleet_wire:labels(#{<<"invalid">> => <<0>>})).
 
+peer_discovery_test() ->
+    Id = binary:copy(<<"a">>,40),
+    Base = #{<<"ref">> => binary:copy(<<"b">>,32),<<"action">> => <<"peer_details">>},
+    Args = #{<<"id">> => Id,<<"discovery">> => true},
+    M = Base#{<<"args">> => Args},
+    {ok,<<8:16,0:16,N:32,Data:N/binary>> = Frame} = edl_fleet_wire:encode(op,M),
+    ?assertEqual(M,json:decode(Data)),
+    ?assertEqual({ok,op,M,<<>>},edl_fleet_wire:decode(Frame)),
+    ?assertMatch({ok,_},edl_fleet_wire:encode(op,Base#{<<"args">> => #{<<"id">> => Id}})),
+    [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,M#{<<"args">> := Bad})) ||
+        Bad <- [Args#{<<"discovery">> := 1},Args#{<<"other">> => true}]].
+
 placement_test() ->
     P = <<"http">>,
     A = #{id => <<"a">>,name => <<"first">>,tasks => 2,capacity => 4,connected => true,

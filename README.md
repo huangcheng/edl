@@ -228,9 +228,20 @@ remote-console usage.
 ### Peer networks
 
 Open **Download details → Peer network** for BitTorrent or ed2k.
-On public torrents, worker 0.8.2 keeps up to 50 unused peers from the
-latest tracker response. It tries them when connections drop, within the
-existing peer limit. No additional trackers or announces are involved.
+On public torrents, worker v0.8.9 keeps up to 50 unused tracker addresses
+and 50 DHT addresses. If no peers remain, it looks again after about
+one minute, then backs off to five minutes. It respects tracker minimum
+intervals and uses the torrent's existing trackers. Extra DHT lookups
+do not publish extra announcements. Private torrents keep their existing
+tracker policy.
+
+The optional BitTorrent `discovery` object includes `tracker_peers` and
+`dht_peers` (addresses returned by each source, null before a response),
+`attempts` and `handshake_failures` (outbound attempts and failures before
+handshake completion since start or resume), and `next_retry` (seconds
+until the next early search is eligible, null when inactive). The worker
+checks eligibility every 15 seconds. An address may appear in both sources.
+
 The read-only endpoint is `GET /api/downloads/{id}/peers`.
 Use `?node=<owner-id>` when the same task exists on several workers.
 During delegated fetch-back the controller asks the executor for its peers.

@@ -25,7 +25,7 @@
 
 -export([start_link/0, start_link/1]).
 -export([add_node/2, add_node/3, announce/2, announce/3, announce/4, port/0, port/1, serving/2, serving/3,
-         status/0, status/1]).
+         status/0, status/1, lookup_async/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(ALPHA, 3).
@@ -142,6 +142,13 @@ announce(InfoHash, Port) ->
 announce(InfoHash, Port, Client) ->
     also_v6({announce, InfoHash, Port, Client}),
     announce(edl_bt_dht_node, InfoHash, Port, Client).
+
+%% Torrents must remain responsive when the node is busy. Passing no
+%% port performs get_peers without a second announce_peer publication.
+lookup_async(InfoHash,Port,Client) ->
+    Msg = {announce,InfoHash,Port,Client},
+    also_v6(Msg),
+    gen_server:cast(edl_bt_dht_node,Msg).
 
 -spec announce(gen_server:server_ref(), binary(), pos_integer() | undefined, pid() | undefined) ->
           ok | {error, term()}.

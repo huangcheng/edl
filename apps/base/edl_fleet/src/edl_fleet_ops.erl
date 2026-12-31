@@ -158,8 +158,8 @@ run(Action,#{<<"id">> := Id} = M,_) ->
                 ok -> {ok,#{<<"removed">> => Id}};
                 Error -> Error
             end;
-        <<"peer_network">> when map_size(M) =:= 1 -> edl_engine:peer_network(Id);
-        <<"peer_details">> when map_size(M) =:= 1 -> edl_engine:peer_details(Id);
+        <<"peer_network">> -> network_reply(M,edl_engine:peer_network(Id));
+        <<"peer_details">> -> network_reply(M,edl_engine:peer_details(Id));
         <<"files">> -> files(edl_engine:get_files(Id));
         <<"set_files">> ->
             Changes = lists:map(fun([I,P]) when is_integer(I),I >= 0 ->
@@ -188,6 +188,11 @@ peer([Host,Port]) when is_binary(Host),is_integer(Port),Port>0,Port=<65535 ->
 start(<<"url">>,Data,Opts) -> edl_engine:add_url(Data,Opts);
 start(<<"magnet">>,Data,Opts) -> edl_engine:add_magnet(Data,Opts);
 start(<<"torrent">>,Data,Opts) -> edl_engine:add(base64:decode(Data),Opts).
+
+%% Older controllers require an exact set of response keys.
+network_reply(#{<<"discovery">> := true},Result) -> Result;
+network_reply(_,{ok,View}) -> {ok,maps:remove(discovery,View)};
+network_reply(_,Error) -> Error.
 
 changed(ok,Id) -> status(Id);
 changed(Error,_) -> Error.
@@ -310,11 +315,18 @@ valid_network(#{<<"protocol">> := Proto,<<"rows">> := Rows,<<"total">> := Total,
         <<"ed2k">> -> Counts ++ [<<"queued">>,<<"retrying">>,<<"dropped">>,<<"kad">>,<<"server">>];
         _ -> []
     end,
-    valid_metrics(maps:remove(<<"rows">>,maps:remove(<<"protocol">>,View)),Fields)
+    valid_discovery(Proto,View) andalso
+        valid_metrics(maps:without([<<"rows">>,<<"protocol">>,<<"discovery">>],View),Fields)
         andalso Connected+Connecting =< Total andalso length(Rows) =:= min(100,Total)
         andalso lists:all(fun(Row) -> valid_peer(Proto,Row,Action) end,Rows)
         andalso length(lists:usort([maps:get(<<"number">>,R) || R <- Rows])) =:= length(Rows);
 valid_network(_,_) -> false.
+
+valid_discovery(<<"bittorrent">>,#{<<"discovery">> := D}) when is_map(D) ->
+    valid_metrics(D,[<<"tracker_peers">>,<<"dht_peers">>,<<"attempts">>,
+                     <<"handshake_failures">>,<<"next_retry">>]) andalso
+        maps:get(<<"handshake_failures">>,D) =< maps:get(<<"attempts">>,D);
+valid_discovery(_,View) -> not maps:is_key(<<"discovery">>,View).
 
 valid_peer(Proto,#{<<"ip">> := IP,<<"client">> := Client,
                    <<"available">> := Have,<<"units">> := Total,<<"transport">> := Transport} = Row,
@@ -346,7 +358,8 @@ valid_metrics(M,Fields) ->
 
 metric(<<"tracker">>,V) ->
     lists:member(V,[<<"none">>,<<"off">>,<<"announcing">>,<<"waiting">>,<<"failed">>,<<"ok">>]);
-metric(K,null) -> lists:member(K,[<<"private">>,<<"rank">>,<<"retry_in">>,<<"next_announce">>]);
+metric(K,null) -> lists:member(K,[<<"private">>,<<"rank">>,<<"retry_in">>,<<"next_announce">>,
+                                  <<"tracker_peers">>,<<"dht_peers">>,<<"next_retry">>]);
 metric(K,V) ->
     case lists:member(K,[<<"incoming">>,<<"choking">>,<<"am_choking">>,<<"interested">>,
                          <<"am_interested">>,<<"seed">>,<<"dht">>,<<"pex">>,<<"private">>,

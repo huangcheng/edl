@@ -1,6 +1,6 @@
 {application, edl_fleet, [
     {description, "edl fleet control and local folder browser"},
-    {vsn, "0.8.8"},
+    {vsn, "0.8.9"},
     {applications, [kernel,stdlib,ssl,crypto,public_key,ranch,edl_fleet_core,edl_engine]},
     {modules, []}
 ]}.
