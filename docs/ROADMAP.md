@@ -523,6 +523,10 @@ protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
 
 **DHT (BEP-5 + BEP-42)**
 
+- Worker v0.8.7 enables DHT by default for public torrents on native
+  installs, Fleet upgrades and Docker. Packaged worker tests cover the
+  previous native launcher's forced disable and local opt-out. The BEP-27
+  private-torrent exclusion and control-only server isolation still apply.
 - App `edl_bt_dht` under `edl_engine_sup`; config `edl_dht.enabled`
   (default true), `edl_dht.port` (default: the BT listen port), bootstrap
   nodes (default `router.bittorrent.com:6881`, `router.utorrent.com:6881`,

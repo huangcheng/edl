@@ -13,10 +13,12 @@ ownership_test() ->
         ok = file:close(F),
         {ok,G} = edl_output:open(Peer,File,[read,write,binary,raw]),
         ok = file:close(G),
+        ?assertEqual({error,delete_shared},edl_output:delete_checked(self(),Root)),
         ?assertEqual({error,delete_failed},edl_output:delete(self(),Root)),
         edl_output:forget(Peer),
         ok = file:rename(File,Other),
         ok = file:write_file(File,<<"replacement">>),
+        ?assertEqual({error,delete_changed},edl_output:delete_checked(self(),Root)),
         ?assertEqual({error,delete_failed},edl_output:delete(self(),Root)),
         ?assertEqual({ok,<<"replacement">>},file:read_file(File)),
         ok = file:delete(File),
@@ -34,6 +36,32 @@ ownership_test() ->
         ?assertEqual(0,ets:info(Table,size))
     after
         Peer ! stop,
+        ets:delete(Table),
+        file:del_dir_r(Root)
+    end.
+
+restored_identity_test() ->
+    Table = edl_output:init(),
+    Root = filename:absname(<<"output-",(integer_to_binary(erlang:unique_integer([positive])))/binary>>),
+    Path = filename:join(Root,<<"data">>),
+    Open = fun() ->
+        {ok,Fd} = edl_output:open(self(),Path,[append,binary,raw]),
+        ok = file:close(Fd)
+    end,
+    try
+        ok = file:make_dir(Root),
+        Open(),
+        [Tag] = edl_output:claims(self(),owned),
+        edl_output:forget(self()),
+        ok = file:rename(Path,filename:join(Root,<<"original">>)),
+        ok = file:write_file(Path,<<"replacement">>),
+        Open(),
+        edl_output:restore(self(),[Tag]),
+        ?assertEqual({error,delete_unowned},edl_output:delete_checked(self(),Root)),
+        ?assertEqual({ok,<<"replacement">>},file:read_file(Path)),
+        ok = file:del_dir_r(Root),
+        ?assertEqual(ok,edl_output:delete_checked(self(),Root))
+    after
         ets:delete(Table),
         file:del_dir_r(Root)
     end.

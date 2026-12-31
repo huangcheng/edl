@@ -26,8 +26,7 @@ start() ->
                      {state_dir,<<"state">>},{listen_port,0}]},
         {edl_fleet,[{enabled,true},{role,node},{tls_dir,<<"fleet">>}]},
         {edl_api,[{ip,{127,0,0,1}},{port,0},
-                  {auth_token,binary:encode_hex(crypto:strong_rand_bytes(32))}]},
-        {edl_dht,[{enabled,false}]}
+                  {auth_token,binary:encode_hex(crypto:strong_rand_bytes(32))}]}
     ],[{persistent,true}]),
     launch(Phase).
 

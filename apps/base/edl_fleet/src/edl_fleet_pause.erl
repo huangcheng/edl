@@ -49,6 +49,7 @@ collect([Id|Ids],Left,Acc) ->
     true = byte_size(Raw) =< Left,
     Args = edl_fleet_ops:start_args(atom_to_binary(Kind),Raw,#{dir => Dir,seed_peers => Peers}),
     Row = Args#{<<"id">> => Id,<<"announce">> => Announce,<<"uploaded">> => Uploaded,
+                 <<"outputs">> => edl_output:claims(Pid,owned),
                  <<"priorities">> => [[N,atom_to_binary(V)] || {N,V} <- maps:to_list(P)],
                  <<"limits">> => Limits},
     Size = iolist_size(json:encode(Row)),
@@ -92,8 +93,9 @@ retire(Dir,N) ->
 
 restore_row(#{<<"id">> := Id,<<"type">> := Kind,<<"data">> := Data,<<"dir">> := Dir,
               <<"peers">> := Peers,<<"priorities">> := Files,<<"announce">> := Announce,
-              <<"limits">> := #{<<"up">> := Up,<<"down">> := Down},<<"uploaded">> := Uploaded}) ->
+              <<"limits">> := #{<<"up">> := Up,<<"down">> := Down},<<"uploaded">> := Uploaded} = Row) ->
     Settings = #{limits => #{up => Up,down => Down},uploaded => Uploaded,
+                 outputs => maps:get(<<"outputs">>,Row,legacy),
                  priorities => maps:from_list([{N,priority(V)} || [N,V] <- Files])},
     Seeds = lists:map(fun([Address,Port]) ->
         {ok,IP} = inet:parse_address(binary_to_list(Address)),
@@ -163,15 +165,54 @@ paused_restart() ->
         wait_verified(Id,100),
         ok = edl_engine:resume(Magnet),
         ?assertMatch(#{state := metadata},edl_engine:status(Magnet)),
+        %% New checkpoints never adopt a file that predated the download.
+        ?assertEqual({error,delete_unowned},edl_engine:remove_files(Id)),
         ok = edl_engine:remove(Id),
         ok = edl_engine:remove(Magnet),
         ok = restore(State,Node),
-        ?assertEqual({ok,[]},edl_engine:list())
+        ?assertEqual({ok,[]},edl_engine:list()),
+        Sample = filename:join(Dir,<<"sample">>),
+        {ok,Piece} = file:read_file(Sample),
+        ok = file:delete(Sample),
+        {ok,Id} = edl_engine:add(Torrent,Opts),
+        wait_ready(Id,100),
+        ok = edl_engine:pause(Id),
+        ok = file:write_file(Sample,Piece),
+        ok = prepare(State),
+        [Row] = edl_fleet_checkpoint:load(State,?NAME,aad(Node),?MAX),
+        ?assertMatch(#{<<"outputs">> := [_]},Row),
+        ok = edl_engine:remove(Id),
+        ok = restore(State,Node),
+        ok = edl_engine:resume(Id),
+        wait_verified(Id,100),
+        ok = edl_engine:remove_files(Id),
+        ?assertNot(filelib:is_file(Sample)),
+        %% An older checkpoint has no claims. A sparse partial is recoverable,
+        %% but an unrelated nonzero tail must block deletion.
+        Legacy = [maps:remove(<<"outputs">>,Row)],
+        [begin
+             ok = file:write_file(Sample,<<Piece/binary,Tail/binary>>),
+             ok = edl_fleet_checkpoint:save(State,?NAME,aad(Node),?MAX,Legacy),
+             ok = restore(State,Node),
+             ok = edl_engine:resume(Id),
+             wait_verified(Id,100),
+             ?assertEqual(Expected,edl_engine:remove_files(Id)),
+             case Expected of
+                 ok -> ?assertNot(filelib:is_file(Sample));
+                 _ -> ?assert(filelib:is_file(Sample)),ok = edl_engine:remove(Id)
+             end
+         end || {Tail,Expected} <- [{<<"other">>,{error,delete_unowned}}, {<<0:1024>>,ok}]]
     after
         application:stop(edl_engine),
         [case V of undefined -> application:unset_env(A,K); {ok,Val} -> application:set_env(A,K,Val) end
          || {A,K,V} <- Prior],
         file:del_dir_r(Dir)
+    end.
+
+wait_ready(Id,N) ->
+    case edl_engine:status(Id) of
+        #{state := checking} when N > 0 -> timer:sleep(20), wait_ready(Id,N-1);
+        Status -> ?assertMatch(#{state := downloading},Status)
     end.
 
 wait_verified(Id,N) ->

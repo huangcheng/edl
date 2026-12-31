@@ -55,20 +55,29 @@ handle_call({history_file,Id,Dir,Name,Size,Proof},From,#{config := Config} = S) 
             {noreply,S#{history_job => {Ref,From,Pid,Timer}}};
         false -> {reply,{error,delete_failed},S}
     end;
-handle_call({remove_files,_},_,#{removing := _} = S) ->
-    {reply,{error,delete_failed},S};
+handle_call(Op,_,#{removing := _} = S) when element(1,Op) =:= remove_files;
+        element(1,Op) =:= add; element(1,Op) =:= add_url; element(1,Op) =:= add_magnet ->
+    {reply,{error,delete_busy},S};
 handle_call({Op,Id},_,#{removing := {Id,_,_,_}} = S) when Op =:= resume; Op =:= remove ->
     {reply,{error,delete_failed},S};
 handle_call({remove_files,Id},From,S) ->
     case {ets:lookup(?TABLE,Id),ets:lookup(?TABLE,{status,Id})} of
-        {[{Id,Pid,_,_}],[{_,#{dir := Dir,state := State}}]} when State =/= checking ->
+        {[{Id,Pid,Protocol,_}],[{_,#{dir := Dir,state := State}}]} when State =/= checking ->
             {_,Ref} = spawn_monitor(fun() ->
                 ok = gen_server:call(Pid,pause,10000),
-                exit(edl_output:delete(Pid,Dir))
+                Ready = case Protocol of
+                    bittorrent -> edl_bt_torrent:prepare_delete(Pid);
+                    _ -> ok
+                end,
+                Result = case Ready of
+                    ok -> edl_output:delete_checked(Pid,Dir);
+                    Error -> Error
+                end,
+                exit({delete_result,Result})
             end),
             {noreply,S#{removing => {Id,Pid,Ref,From}}};
         {[],_} -> {reply,{error,not_found},S};
-        _ -> {reply,{error,delete_failed},S}
+        _ -> {reply,{error,delete_busy},S}
     end;
 handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Config} = S) ->
     case parse_magnet(Magnet) of
@@ -310,7 +319,8 @@ handle_info({'DOWN',Ref,process,_,Reason},#{history_job := {Ref,From,_,Timer}} =
 handle_info({'DOWN',Ref,process,_,Result},#{removing := {Id,Pid,Ref,From}} = S) ->
     Ready = maps:remove(removing,S),
     {reply,Reply,Next} = case {Result,ets:lookup(?TABLE,Id)} of
-        {ok,[{Id,Pid,_,_}]} -> handle_call({remove,Id},From,Ready);
+        {{delete_result,ok},[{Id,Pid,_,_}]} -> handle_call({remove,Id},From,Ready);
+        {{delete_result,{error,_} = Error},_} -> {reply,Error,Ready};
         _ -> {reply,{error,delete_failed},Ready}
     end,
     gen_server:reply(From,Reply),

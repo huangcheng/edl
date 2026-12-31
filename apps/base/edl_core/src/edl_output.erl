@@ -1,8 +1,9 @@
-%% Live deletion requires the original exclusive create. Retired HTTP
-%% downloads have a separate, explicitly confirmed single-file operation.
+%% Live deletion requires a claim on the same file. Retired HTTP downloads
+%% have a separate, explicitly confirmed single-file operation.
 -module(edl_output).
 -include_lib("kernel/include/file.hrl").
--export([init/0,open/3,renamed/3,forget/1,delete/2,history_file/5]).
+-export([init/0,open/3,renamed/3,forget/1,delete/2,delete_checked/2,history_file/5,
+         claims/2,restore/2]).
 
 init() ->
     ets:new(edl_outputs,[named_table,public,ordered_set,{write_concurrency,true}]).
@@ -52,31 +53,72 @@ renamed(Owner,Old,New) ->
 forget(Owner) ->
     ets:match_delete(edl_outputs,{{Owner,'_'},'_'}).
 
+%% Only fingerprints enter the encrypted update checkpoint. Rebuild paths
+%% from parsed metainfo on the next boot, never from the checkpoint.
+claims(Owner,Mode) ->
+    [Tag || {{_,Path},Id} <- ets:match_object(edl_outputs,{{Owner,'_'},'_'}),
+            {ok,_,Tag} <- [claim(Path,Id,Mode)]].
+
+claim(Path,Id,Mode) ->
+    case file:read_link_info(Path,[raw]) of
+        {ok,#file_info{size=Size} = Info} ->
+            Current = identity(Info),
+            Eligible = case Mode of
+                owned -> Current =:= Id;
+                restored -> Id =:= existing;
+                Limits -> Id =:= existing andalso Size =< maps:get(Path,Limits,-1)
+            end,
+            case Eligible andalso Current =/= existing of
+                true -> {ok,Current,fingerprint(<<>>,Path,Size,Info)};
+                false -> skip
+            end;
+        _ -> skip
+    end.
+
+restore(_,[]) -> ok;
+restore(Owner,Tags) ->
+    Known = maps:from_keys(Tags,true),
+    [ets:insert(edl_outputs,{Key,Id}) ||
+        {{_,Path} = Key,existing} <- ets:match_object(edl_outputs,{{Owner,'_'},existing}),
+        {ok,Id,Tag} <- [claim(Path,existing,restored)], maps:is_key(Tag,Known)],
+    ok.
+
 delete(Owner,Dir) ->
+    case delete_checked(Owner,Dir) of
+        ok -> ok;
+        {error,_} -> {error,delete_failed}
+    end.
+
+delete_checked(Owner,Dir) ->
     try
         Entries = ets:match_object(edl_outputs,{{Owner,'_'},'_'}),
-        true = Entries =/= [],
+        Entries =/= [] orelse throw(delete_unowned),
         Root = filename:split(Dir),
-        true = filename:pathtype(Dir) =:= absolute,
-        false = lists:member(<<"..">>,Root),
+        true = edl_path:host_directory(Dir),
         Others = ets:select(edl_outputs,[{{{'$1','$2'},'_'},[{'=/=','$1',Owner}],['$2']}]),
         Shared = maps:from_keys([key(P) || P <- Others],true),
         Files = [{Path,Id} || {{_,Path},Id} <- Entries],
         %% Check the entire set before deleting even one file.
         lists:foreach(fun({Path,Id}) ->
-            false = maps:is_key(key(Path),Shared),
+            maps:is_key(key(Path),Shared) andalso throw(delete_shared),
             check(Dir,Root,Path,Id)
         end,Files),
         lists:foreach(fun({Path,Id}) ->
-            check(Dir,Root,Path,Id),
-            case file:delete(Path) of
-                ok -> ok;
-                {error,enoent} -> ok;
-                _ -> throw(delete_failed)
+            case check(Dir,Root,Path,Id) of
+                missing -> ok;
+                ok ->
+                    case file:delete(Path) of
+                        ok -> ok;
+                        {error,enoent} -> ok;
+                        _ -> throw(delete_denied)
+                    end
             end
         end,Files),
         ok
-    catch _:_ -> {error,delete_failed} end.
+    catch
+        throw:Reason -> {error,Reason};
+        _:_ -> {error,delete_changed}
+    end.
 
 key(Path) ->
     case os:type() of
@@ -86,18 +128,22 @@ key(Path) ->
     end.
 
 check(Dir,Root,Path,Id) ->
-    true = Id =/= existing,
     Parts = filename:split(Path),
     true = lists:prefix(Root,Parts),
     [_|_] = Relative = lists:nthtail(length(Root),Parts),
     true = lists:all(fun edl_path:valid_component/1,Relative),
-    {ok,#file_info{type=directory}} = file:read_link_info(Dir,[raw]),
-    walk(Dir,Relative,Id).
+    case file:read_link_info(Dir,[raw]) of
+        {ok,#file_info{type=directory}} -> walk(Dir,Relative,Id);
+        {error,enoent} -> missing;
+        {error,_} -> throw(delete_denied)
+    end.
 
 walk(Parent,[Name|Rest],Id) ->
     P = filename:join(Parent,Name),
     case file:read_link_info(P,[raw]) of
-        {error,enoent} -> ok;
+        {error,enoent} -> missing;
+        {error,_} -> throw(delete_denied);
+        {ok,_} when Rest =:= [], Id =:= existing -> throw(delete_unowned);
         {ok,Info} when Rest =:= [] -> Id = identity(Info), ok;
         {ok,#file_info{type=directory}} -> walk(P,Rest,Id)
     end.

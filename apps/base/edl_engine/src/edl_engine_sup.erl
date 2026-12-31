@@ -39,11 +39,20 @@ download_children() ->
           shutdown => 1000}
     ].
 
+%% Fleet upgrades keep the installed native launcher. Launchers before
+%% 0.8.7 force edl_dht.enabled to false on every boot. Use the worker's
+%% own setting for both address families, even after an in-place update.
+dht_enabled() ->
+    case edl_config:native_worker() of
+        true -> application:get_env(edl_engine, native_dht, true);
+        false -> application:get_env(edl_dht, enabled, true)
+    end.
+
 %% The DHT node (BEP-5) reads edl_dht.port / edl_dht.bootstrap /
 %% edl_dht.external_ip and persists its ID under edl_engine.state_dir. The
 %% enabled flag is read again on child restart.
 start_dht_node() ->
-    case application:get_env(edl_dht, enabled, true) of
+    case dht_enabled() of
         true ->
             Port = application:get_env(edl_dht, port,
                                        application:get_env(edl_engine, listen_port, 6881)),
@@ -60,7 +69,7 @@ start_dht_node() ->
 %% BEP-32 requires a stable global source address. Do not publish a port
 %% when only a link-local or loopback address is available.
 start_dht6_node() ->
-    case application:get_env(edl_dht, enabled, true) andalso
+    case dht_enabled() andalso
          application:get_env(edl_dht, ipv6, true) andalso
          application:get_env(edl_bt, listen_ipv6, true) andalso inet:getifaddrs() of
         {ok, Interfaces} ->

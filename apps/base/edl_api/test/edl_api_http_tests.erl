@@ -58,6 +58,7 @@ api_test_() ->
           {"download folder choice and remembered default",
            {timeout, 30, fun() -> folder_behavior(Port) end}},
           {"explicit file removal and protected existing files", {timeout,40,fun() -> delete_files(Port,Dir) end}},
+          {"multi-file torrent cleanup and retry",fun() -> delete_torrent(Port,Dir) end},
           {"HTTP segmented download", {timeout, 60, fun() -> http_download(Port) end}},
           {"FTP download", {timeout, 60, fun() -> ftp_download(Port) end}}]
      end}.
@@ -220,6 +221,26 @@ delete_files(Port,Dir) ->
         gen_tcp:close(Listen),
         exit(Server,kill)
     end.
+
+delete_torrent(Port,Dir) ->
+    Folder = filename:join(Dir,<<"remove-pack">>),
+    A = filename:join([Folder,<<"pack">>,<<"a.bin">>]),
+    B = filename:join([Folder,<<"pack">>,<<"b.bin">>]),
+    ok = filelib:ensure_dir(A),
+    ok = file:write_file(A,<<"unrelated">>),
+    Body = json:encode(#{dir => Folder,torrent => base64:encode(multi_torrent())}),
+    {201,#{<<"id">> := Id}} = post(Port,"/api/downloads","application/json",Body,[]),
+    ok = wait_state(Port,Id,<<"downloading">>,50),
+    Path = "/api/downloads/" ++ binary_to_list(Id),
+    Remove = fun() -> post(Port,Path ++ "/remove_files","application/json",<<"{}">>,[]) end,
+    {409,#{<<"error">> := <<"delete_unowned">>}} = Remove(),
+    {ok,<<"unrelated">>} = file:read_file(A),
+    ?assert(filelib:is_regular(B)),
+    {200,#{<<"state">> := <<"paused">>}} = get(Port,Path),
+    ok = file:delete(A),
+    {200,_} = Remove(),
+    ?assertNot(filelib:is_regular(B)),
+    {404,_} = get(Port,Path).
 
 http_download(Port) ->
     Data = crypto:strong_rand_bytes(2500000),

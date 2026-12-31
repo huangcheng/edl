@@ -16,7 +16,7 @@
 -module(edl_bt_torrent).
 -behaviour(gen_server).
 
--export([start_link/1, peer_spec/1]).
+-export([start_link/1, peer_spec/1, prepare_delete/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3, format_status/1]).
 
 -define(SWEEP_INTERVAL, 15000).
@@ -56,6 +56,7 @@
     web_cursor = 0,
     fallback_from = undefined,
     source = undefined,
+    restore_outputs = [],
     proof_jobs = #{},
     metainfo :: map(),
     dir :: binary(),
@@ -151,6 +152,19 @@ start_link(Spec) ->
 peer_spec(Pid) ->
     gen_server:call(Pid, peer_spec, 5000).
 
+%% Called in the session's removal worker, after pause. Long-lived readers
+%% own raw descriptors, which can prevent unlinking on Windows.
+prepare_delete(Pid) ->
+    case gen_server:call(Pid,delete_readers,2000) of
+        {ok,Readers} ->
+            Ref = make_ref(),
+            [R ! {close_files,self(),Ref} || R <- Readers],
+            lists:foreach(fun(R) ->
+                receive {closed,Ref,R} -> ok after 2000 -> exit(reader_busy) end
+            end,Readers);
+        Result -> Result
+    end.
+
 %%-----------------------------------------------------------------------------
 %% init
 %%-----------------------------------------------------------------------------
@@ -180,7 +194,8 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
     {Base,ChokeTimer} = case Restore of
         undefined -> {Base0,erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)};
         #{priorities := Priorities, limits := Limits, uploaded := Uploaded} ->
-            {Base0#state{status = paused,priorities = Priorities,limits = Limits,uploaded = Uploaded},undefined}
+            {Base0#state{status = paused,priorities = Priorities,limits = Limits,uploaded = Uploaded,
+                         restore_outputs = maps:get(outputs,Restore,[])},undefined}
     end,
     SweepTimer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep),
     case MI of
@@ -326,7 +341,8 @@ start_metadata(#state{metadata = #{size := Size, pieces := Pieces}} = S) ->
     end.
 
 %% Spawn the resume hash-check worker and remember its monitor.
-start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount} = S) ->
+start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
+                   restore_outputs = Outputs} = S) ->
     Parent = self(),
     Cache = case S#state.metadata of
         undefined -> none;
@@ -336,13 +352,43 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount}
     {Worker, Ref} = erlang:spawn_monitor(fun() ->
         cache_metadata(Cache),
         Result = case edl_bt_storage:create_layout(Storage) of
-            ok -> hash_check(Storage, Hashes, PieceCount);
+            ok -> check_outputs(Storage, Hashes, PieceCount, Outputs);
             {error, _Reason} = Err -> Err
         end,
         Parent ! {hash_check_result, Result}
     end),
     _ = Worker,
-    S#state{check_ref = Ref, checking = true, status = checking, error = undefined}.
+    S#state{check_ref = Ref, checking = true, status = checking, error = undefined,
+            restore_outputs = []}.
+
+%% Only the authenticated 0.8.6 update checkpoint lacks ownership records.
+%% For that migration require verified data, with only zero-filled gaps in
+%% missing pieces. A fresh add never adopts a pre-existing file this way.
+check_outputs(#{owner := Owner,files := Files} = Storage, Hashes, Count, legacy) ->
+    Limits = maps:from_list([{Path,Len} || {_,Path,Len,_} <- tuple_to_list(Files)]),
+    Tags = edl_output:claims(Owner,Limits),
+    {ok,{Have,Verified,_}} = Done = hash_check(Storage,Hashes,Count),
+    case Tags =/= [] andalso Verified > 0 andalso clean_gaps(Storage,Have,Count-1) of
+        true -> edl_output:restore(Owner,Tags);
+        false -> ok
+    end,
+    Done;
+check_outputs(#{owner := Owner} = Storage, Hashes, Count, Tags) ->
+    edl_output:restore(Owner,Tags),
+    hash_check(Storage,Hashes,Count).
+
+clean_gaps(_,_,N) when N < 0 -> true;
+clean_gaps(Storage,Have,N) ->
+    (edl_bt_piece:get(Have,N) orelse zero_gap(Storage,N,0,piece_size(Storage,N)))
+        andalso clean_gaps(Storage,Have,N-1).
+
+zero_gap(_,_,End,End) -> true;
+zero_gap(Storage,N,Pos,End) ->
+    Len = min(?HASH_CHUNK,End-Pos),
+    case edl_bt_storage:read_block_zero_fill(Storage,N,Pos,Len) of
+        {ok,<<0:(Len*8)>>} -> zero_gap(Storage,N,Pos+Len,End);
+        _ -> false
+    end.
 
 %% Every metadata piece is here: the assembled bytes must hash to the
 %% info_hash, then the metainfo is built from exactly those bytes and the
@@ -680,6 +726,11 @@ handle_call(paused_source, _From, #state{status = paused, fleet_role = undefined
     {reply,{ok,Source,#{dir => S#state.dir,announce => S#state.announce_enabled,
                           priorities => S#state.priorities,limits => S#state.limits,
                           uploaded => S#state.uploaded}},S};
+handle_call(delete_readers, _From, #state{status = paused, checking = false, writing = W} = S)
+  when map_size(W) =:= 0 ->
+    {reply,{ok,maps:keys(S#state.readers)},S};
+handle_call(delete_readers, _From, S) ->
+    {reply,{error,delete_busy},S};
 handle_call(peer_network, _From, S) ->
     {reply,{ok,peer_network(S)},S};
 handle_call(status, _From, S) ->
@@ -1090,6 +1141,10 @@ reader_loop(Storage, Parent) ->
                                  end,
             Parent ! {serve_result, self(), Ticket, Index, Begin, Length, Result},
             reader_loop(Storage2, Parent);
+        {close_files,From,Ref} ->
+            ok = edl_bt_storage:close(Storage),
+            From ! {closed,Ref,self()},
+            reader_loop(Storage#{fds => #{}, fd_order => []}, Parent);
         stop ->
             _ = edl_bt_storage:close(Storage);
         {'DOWN', _, process, Parent, _} ->

@@ -144,8 +144,9 @@ docker run --rm -p 127.0.0.1:37878:37878 edl:live
 ```
 
 Inside the container the daemon binds the API on all interfaces so that
-the published port reaches it, runs with the DHT node disabled (no
-outbound traffic), and sets `edl_api.host_check = loopback` so the
+the published port reaches it. DHT is enabled for public torrents by
+default. Set `EDL_DHT_ENABLED=false` to disable it. The image sets
+`edl_api.host_check = loopback` so the
 DNS-rebinding `Host` check stays in force on a non-loopback bind: a
 browser request whose `Host` is not a loopback name (or in
 `edl_api.allowed_hosts`) is refused. Publish the port on the host's
@@ -190,6 +191,7 @@ exposed.
 | `edl_ed2k.kad_keywords` | `false` | also publish completed filenames to Kad for keyword lookup |
 | `edl_ed2k.kad_bootstrap` | `[]` | list of `{Host, Port}` pairs for Kad bootstrap |
 | `edl_dht.enabled` | `true` | run a BitTorrent DHT node (BEP-5/42): trackerless peer discovery for non-private torrents |
+| `edl_engine.native_dht` | `true` | portable native worker DHT setting since v0.8.7, including workers updated through Fleet |
 | `edl_dht.ipv6` | `true` | Run a second BEP-32 node when IPv6 listening is enabled and a global IPv6 address is available. Separate BEP-42 IDs persist in `dht.id` and `dht6.id`. |
 | `edl_dht.port` | `edl_engine.listen_port` | UDP port of the DHT node (0 = ephemeral; falls back to an ephemeral port when busy) |
 | `edl_dht.bootstrap` | `router.bittorrent.com:6881`, `router.utorrent.com:6881`, `dht.transmissionbt.com:6881` | routers contacted when the routing table is thin |
@@ -375,7 +377,7 @@ which handler owns it.
 | GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
 | POST | `/api/downloads` | add a download (JSON below, raw `.torrent` body, or a magnet link); 409 when it already exists |
 | GET/PATCH | `/api/downloads/:id` | status / per-download limits (`download_limit`, `upload_limit`; omitted keys keep their value; `upload_limit` applies to BitTorrent and ed2k) |
-| POST | `/api/downloads/:id/remove_files` | Remove the task and files created by it on the owning worker. Supply `?node=` for a particular owner. Returns 409 for unsupported workers or unsafe deletion. |
+| POST | `/api/downloads/:id/remove_files` | Remove the task and its files on the owning worker, skipping missing files. Supply `?node=` for a particular owner. A 409 keeps the entry. Worker v0.8.7 reports `delete_busy`, `delete_unowned`, `delete_shared`, `delete_changed` or `delete_denied` when known. Other failures use `delete_failed`. |
 | DELETE | `/api/downloads/:id` | Remove a live download and its URL resume state, keeping files. For a confirmed missing Fleet task only the queue record is removed. |
 | POST | `/api/downloads/:id/recover?node=<owner>` | Submit only `{"torrent":"<base64>"}` for a missing direct torrent. Checks the info hash and reuses the saved worker and folder. Returns 400 for a mismatch or 409 for a changed assignment. |
 | POST | `/api/downloads/:id/forget` | Clear a missing Fleet entry. Supply `?node=` to identify its owner. Returns 409 if the task is present or its absence cannot be confirmed. No worker or file operations are performed. |

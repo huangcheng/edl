@@ -162,11 +162,22 @@ Changing setup options does not move data from an existing worker.
 Removing a download keeps files by default. For one download or a batch,
 select **Delete files on the worker** to also remove the data. This requires
 a worker with the `remove_files` capability (v0.3.0 or later). The worker
-pauses the job and checks the files it created during the current session.
-It refuses pre-existing files, shared files, links and unverified paths.
+pauses the job, closes torrent readers and checks its file records.
+Missing files are skipped. Shared files, links, replacements and files
+that predate a fresh download are protected.
 Folders and unrelated files stay in place. If a filesystem operation fails,
 some files may already be gone. The task remains for inspection or retry.
 For delegated transfers the option affects the owner's copy only.
+
+Starting in v0.8.7, Fleet updates carry file identity fingerprints for
+paused torrents in the encrypted worker checkpoint. The worker rebuilds
+the file list from the torrent and compares each fingerprint. For a
+v0.8.6 checkpoint without fingerprints, the worker only recovers matching
+files after verifying at least one piece and checking that missing pieces
+contain only zero-filled gaps. This can extend the first check after an
+update. Re-adding a torrent does not grant ownership of existing files.
+If the worker cannot verify ownership, uncheck file deletion to remove
+only the queue entry.
 
 Use the trash button on a Fleet worker and confirm **Delete worker** to
 revoke access permanently. The controller retains a denial record and frees
@@ -184,6 +195,20 @@ values are returned as null. Fleet retains the last report while offline.
 The supplied Docker images set `EDL_WORKER_INSTALL_METHOD=docker`. The
 installers set `EDL_WORKER_PLATFORM` to the host family. Set it explicitly
 with a manual Docker deployment. Without it the host family is unknown.
+
+### BitTorrent peer discovery
+
+From v0.8.7, native workers enable DHT by default for public torrents.
+This also applies when Fleet updates an older native installation. Open a
+public torrent's **Peer network** view to check DHT. Discovery uses UDP
+and may take time to find peers. Known private torrents keep DHT and peer
+exchange off. A control-only server never starts the peer network.
+
+To opt out on a native worker, set `{native_dht, false}` in the
+`edl_engine` section of its local `worker.config` before startup.
+Native launchers clear inherited daemon environment variables. Docker
+and standalone daemons use `EDL_DHT_ENABLED=false` to opt out. Existing
+containers keep their environment until recreated.
 
 ### Install from Fleet
 

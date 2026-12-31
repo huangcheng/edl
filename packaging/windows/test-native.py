@@ -76,6 +76,50 @@ if ((Get-EdlJoinFailure 'bad') -notlike 'Enrollment failed.*') { throw 'Invalid 
     assert result.returncode == 0, "Runtime cache or connection diagnostic failed"
 
 
+def check_dht(erl, package, work):
+    """Check fresh and upgraded native workers without contacting public routers."""
+    runtime = work / "discovery"
+    with zipfile.ZipFile(package) as archive:
+        archive.extractall(runtime)
+    probe = """
+    {module,edl_windows_worker} = code:ensure_loaded(edl_windows_worker),
+    ready = edl_fleet_upgrade:boot("state"),
+    ok = application:set_env(edl_fleet,enabled,true),
+    ok = application:set_env(edl_fleet,role,node),
+    ok = application:set_env(edl_engine,state_dir,<<"state">>),
+    ok = application:set_env(edl_engine,listen_port,0),
+    ok = application:set_env(edl_dht,bootstrap,[]),
+    true = edl_config:native_worker(),
+    Start = fun() ->
+        {ok,Pid} = edl_engine_sup:start_dht_node(),
+        #{port := Port,bootstrap := []} = edl_bt_dht_node:status(Pid),
+        true = Port > 0,
+        ok = gen_server:stop(Pid)
+    end,
+    ok = Start(),
+    %% Launchers installed before 0.8.7 set this on every restart.
+    ok = application:set_env(edl_dht,enabled,false),
+    ok = Start(),
+    ok = application:set_env(edl_engine,native_dht,false),
+    ignore = edl_engine_sup:start_dht_node(),
+    ignore = edl_engine_sup:start_dht6_node(),
+    ok = application:unset_env(edl_engine,native_dht),
+    true = os:putenv("EDL_WORKER_INSTALL_METHOD","docker"),
+    false = edl_config:native_worker(),
+    ignore = edl_engine_sup:start_dht_node(),
+    ok = application:unset_env(edl_dht,enabled),
+    ok = Start(),
+    halt(0).
+    """
+    (runtime / "probe").write_text(probe, encoding="ascii")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EDL_")}
+    result = subprocess.run(
+        [erl, "-noshell", "-pa", "ebin", "-eval", "file:script(atom_to_list(probe)),halt(1)."],
+        cwd=runtime, env=env, capture_output=True, timeout=30,
+    )
+    assert not result.returncode, "Worker DHT defaults or opt-out failed"
+
+
 def check_volumes(erl, package, work):
     """A second volume must be reachable without a configured shortcut."""
     import ctypes
@@ -197,6 +241,7 @@ def check(shell, package):
             refused = subprocess.run(args, capture_output=True, timeout=20)
             assert refused.returncode and (root / "keep").exists()
             check_retry(shell, Path(temp), server.server_port)
+            check_dht(erl, package, Path(temp))
             if os.name == "nt":
                 check_volumes(erl, package, Path(temp))
         finally:

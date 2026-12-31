@@ -57,6 +57,7 @@ execute(#{<<"ref">> := Ref, <<"args">> := Args} = Request,Capacity) ->
     end.
 
 errors() -> [update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
+             delete_busy,delete_unowned,delete_shared,delete_changed,delete_denied,
              already_exists,unsupported,invalid_limits,invalid_url,node_drained,
              node_unavailable,no_node_match,invalid_torrent,invalid_magnet].
 

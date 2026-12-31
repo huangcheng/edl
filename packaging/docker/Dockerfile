@@ -29,7 +29,6 @@ COPY packaging/docker/live-test.escript /opt/edl-live/live-test.escript
 # Host is not a loopback name (or listed in EDL_API_ALLOWED_HOSTS, the env
 # form of edl_api.allowed_hosts) is refused. Override EDL_API_HOST_CHECK=
 # auto or off to restore the old behaviour.
-# The DHT node is off: a container here is a daemon, not a peer.
 COPY --from=build /src/worker.ez /edl-worker.ez
 COPY --from=build /src/apps/base/edl_daemon/config/sys.config /edl-worker.config
 ENV EDL_WORKER_INSTALL_METHOD=docker EDL_WORKER_PACKAGE=/edl-worker.ez
@@ -37,8 +36,7 @@ ENV EDL_DOWNLOAD_DIR=/var/lib/edl/downloads \
     EDL_LOG_DIR=/var/lib/edl/log \
     EDL_STATE_DIR=/var/lib/edl/state \
     EDL_API_IP=0.0.0.0 \
-    EDL_API_HOST_CHECK=loopback \
-    EDL_DHT_ENABLED=false
+    EDL_API_HOST_CHECK=loopback
 USER edl
 WORKDIR /var/lib/edl
 ENTRYPOINT ["/opt/edl/bin/edl"]
