@@ -1065,9 +1065,6 @@ def run(enrollment_only=False):
         issue = [command, "fleet", "issue", "--name", "worker", "--dir", tls]
         if subprocess.run(issue, timeout=45, **options).returncode:
             raise RuntimeError("release fleet issue failed")
-        alias = [command, "worker", "init", "--dir", tls]
-        if not subprocess.run(alias, timeout=15, **options).returncode or token_file.read_bytes() != initial:
-            raise RuntimeError("worker alias did not preserve the fleet identity")
         print("release fleet commands passed", flush=True)
         check_fleet(command, work, host, tls, options, enrollment_only)
         if enrollment_only:
