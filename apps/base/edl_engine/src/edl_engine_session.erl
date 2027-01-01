@@ -41,6 +41,18 @@ init([]) ->
 
 %% Keep the session responsive during filesystem checks. Serialize destructive
 %% operations and pin the download process so a re-add cannot be removed.
+%% Serialize the final update with local API mutations. The queue writer
+%% owns the lock only while it is staging a restart.
+handle_call(freeze,{Pid,_},S) when not is_map_key(frozen,S),not is_map_key(history_job,S),
+                                   not is_map_key(removing,S) ->
+    {reply,ok,S#{frozen => {Pid,monitor(process,Pid)}}};
+handle_call(freeze,_,S) -> {reply,{error,busy},S};
+handle_call(thaw,{Pid,_},#{frozen := {Pid,Ref}} = S) ->
+    demonitor(Ref,[flush]),
+    {reply,ok,maps:remove(frozen,S)};
+handle_call(Op,_,#{frozen := _} = S) when Op =/= list,element(1,Op) =/= status,
+                                           element(1,Op) =/= get_config,element(1,Op) =/= get_files ->
+    {reply,{error,{engine_unavailable,updating}},S};
 handle_call(Op,_,#{history_job := _} = S)
   when element(1,Op) =:= history_file; element(1,Op) =:= remove_files;
        element(1,Op) =:= add; element(1,Op) =:= add_url; element(1,Op) =:= add_magnet ->
@@ -173,7 +185,7 @@ handle_call({add_url, Url, Opts}, _From, #{config := Config} = S) ->
                                     Torrents2 = maps:put(Id, {Pid, Ref},
                                                          maps:get(torrents, S)),
                                     S1 = S#{torrents := Torrents2},
-                                    S2 = case maps:is_key(dir, Opts) andalso
+                                    S2 = case not maps:is_key(restore_paused, Opts) andalso maps:is_key(dir, Opts) andalso
                                                  maps:get(remember_last_dir, Config) of
                                         true ->
                                             Config2 = maps:put(download_dir, Dir, Config),
@@ -310,6 +322,8 @@ handle_info({history_timeout,Ref},#{history_job := {Ref,_,Pid,_}} = S) ->
     exit(Pid,kill),
     {noreply,S};
 handle_info({history_timeout,_},S) -> {noreply,S};
+handle_info({'DOWN',Ref,process,Pid,_},#{frozen := {Pid,Ref}} = S) ->
+    {noreply,maps:remove(frozen,S)};
 handle_info({'DOWN',Ref,process,_,Reason},#{history_job := {Ref,From,_,Timer}} = S) ->
     erlang:cancel_timer(Timer),
     Result = case Reason of

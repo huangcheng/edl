@@ -30,6 +30,62 @@ ftp_test_() ->
            {timeout, 30, fun() -> limits_unsupported_redaction(Dir) end}}]
      end}.
 
+queue_restart_test_() -> {timeout,45,fun queue_restart/0}.
+
+queue_restart() ->
+    Dir = edl_ftp_test_support:mk_tmp_dir(),
+    Prior = [{A,K,application:get_env(A,K)} || {A,K} <-
+          [{edl_dht,enabled},{edl_engine,listen_port},{edl_engine,state_dir},{edl_engine,download_dir}]],
+    Data = crypto:strong_rand_bytes(500000),
+    Server = edl_ftp_test_server:start(Data, #{chunk => 4096,pause => 8}),
+    try
+        application:set_env(edl_dht,enabled,false),
+        application:set_env(edl_engine,listen_port,0),
+        application:set_env(edl_engine,state_dir,filename:join(Dir,<<"state">>)),
+        {ok,_} = application:ensure_all_started(edl_engine),
+        WithLogin = edl_ftp_test_server:url(Server,"/queue.bin"),
+        ?assertEqual(undefined,edl_url:queue_options(WithLogin,#{})),
+        Url = uri_string:recompose(maps:remove(userinfo,uri_string:parse(WithLogin))),
+        {ok,Id} = edl_engine:add_url(Url,#{dir => Dir,collision => <<"keep_both">>}),
+        #{downloaded := Mid} = queue_wait(Id,downloading,150),
+        ?assert(Mid < byte_size(Data)),
+        ok = edl_engine:pause(Id),
+        ok = edl_engine:set_limits(Id,#{down => 2048}),
+        File = filename:join(Dir,<<"queue.bin">>),
+        ok = application:stop(edl_engine),
+        Offset = filelib:file_size(File),
+        {ok,_} = application:ensure_all_started(edl_engine),
+        ?assertMatch(#{state := paused,name := <<"queue.bin">>,download_limit := 2048},
+                     edl_engine:status(Id)),
+        ok = edl_engine:resume(Id),
+        %% Stop again with running intent. No second resume or re-add.
+        ok = application:stop(edl_engine),
+        {ok,_} = application:ensure_all_started(edl_engine),
+        _ = queue_wait(Id,completed,300),
+        ?assertEqual({ok,Data},file:read_file(File)),
+        Commands = edl_ftp_test_server:commands(Server),
+        ?assert(lists:member("REST " ++ integer_to_list(Offset),Commands)),
+        ok = edl_engine_queue:sync(Id),
+        ok = application:stop(edl_engine),
+        {ok,_} = application:ensure_all_started(edl_engine),
+        ?assertMatch(#{state := completed},edl_engine:status(Id)),
+        ok = edl_engine:remove_files(Id),
+        ?assertNot(filelib:is_file(File))
+    after
+        application:stop(edl_engine),
+        edl_ftp_test_server:stop(Server),
+        [case V of undefined -> application:unset_env(A,K);
+                   {ok,X} -> application:set_env(A,K,X) end || {A,K,V} <- Prior],
+        edl_ftp_test_support:rm_rf(Dir)
+    end.
+
+queue_wait(Id,State,N) ->
+    case edl_engine:status(Id) of
+        #{state := State,downloaded := D} = M when D > 0 -> M;
+        _ when N > 0 -> timer:sleep(50), queue_wait(Id,State,N-1);
+        M -> error({queue_timeout,maps:get(state,M,missing)})
+    end.
+
 start_download(Dir, Url, ConfigExtra) ->
     Id = edl_hex:encode(crypto:hash(sha, Url)),
     Config = maps:merge(#{state_dir => filename:join(Dir, <<"state">>),
@@ -215,6 +271,24 @@ kill_download(P) ->
     exit(P, kill),
     [receive {'DOWN', Ref, process, _, _} -> ok after 2000 -> error(worker_survived) end
      || Ref <- Refs].
+
+rest_rejected_test() ->
+    Dir = edl_ftp_test_support:mk_tmp_dir(),
+    Data = crypto:strong_rand_bytes(8192),
+    Server = edl_ftp_test_server:start(Data,#{rest => false}),
+    try
+        Path = filename:join(Dir,<<"fallback.bin">>),
+        ok = file:write_file(Path,binary:part(Data,0,1024)),
+        {P,_} = start_download(Dir,edl_ftp_test_server:url(Server,"/fallback.bin"),#{}),
+        try
+            #{downloaded := 8192} = wait_state(P,completed,30),
+            ?assertEqual({ok,Data},file:read_file(Path)),
+            ?assert(lists:member("REST 1024",edl_ftp_test_server:commands(Server)))
+        after gen_server:stop(P) end
+    after
+        edl_ftp_test_server:stop(Server),
+        edl_ftp_test_support:rm_rf(Dir)
+    end.
 
 kill_resume(Dir) ->
     Data = crypto:strong_rand_bytes(500000),

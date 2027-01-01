@@ -52,7 +52,15 @@ open(Key,Assignment,Digest,Encoded) when is_binary(Key) ->
     catch _:_ -> error end;
 open(_,_,_,_) -> error.
 
-fits(Args) ->
+fits(#{<<"remember_credentials">> := _}) -> false;
+fits(#{<<"type">> := <<"url">>,<<"data">> := Url} = Args) ->
+    case uri_string:parse(Url) of
+        #{userinfo := _} -> false;
+        _ -> fits_frame(Args)
+    end;
+fits(Args) -> fits_frame(Args).
+
+fits_frame(Args) ->
     Frame = #{<<"ref">> => binary:copy(<<"0">>,32),<<"args">> => Args},
     case edl_fleet_wire:encode(task_start,Frame) of
         {ok,_} -> true;

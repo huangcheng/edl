@@ -36,7 +36,8 @@ download_children() ->
           shutdown => 1000},
         #{id => edl_bt_dht_node6,
           start => {?MODULE, start_dht6_node, []},
-          shutdown => 1000}
+          shutdown => 1000},
+        #{id => edl_engine_queue,start => {edl_engine_queue,start_link,[]}}
     ].
 
 %% Fleet upgrades keep the installed native launcher. Launchers before

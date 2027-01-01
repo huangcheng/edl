@@ -54,6 +54,9 @@
     dir :: binary(),
     name :: binary(),
     original = undefined,
+    source = undefined,
+    explicit = [],
+    final = false,
     size :: non_neg_integer(),
     hash :: binary(),
     aich :: binary() | undefined,
@@ -117,7 +120,7 @@
 %%         block_timeout_ms}
 -spec start_link(map()) -> {ok, pid()} | {error, term()}.
 start_link(#{config := _} = Spec) ->
-    gen_server:start_link(?MODULE, edl_ed2k:options(Spec), []);
+    gen_server:start_link(?MODULE, restore_spec(edl_ed2k:options(Spec)), []);
 start_link(Opts) when is_map(Opts) ->
     gen_server:start_link(?MODULE, Opts, []).
 
@@ -145,6 +148,20 @@ add_sources(Pid, List) ->
 %%-----------------------------------------------------------------------------
 %% gen_server
 %%-----------------------------------------------------------------------------
+
+restore_spec(#{opts := #{restore_paused := Settings} = Options,name := Original} = Spec) ->
+    Limits = maps:get(limits,Settings,#{}),
+    Base = Spec#{down => maps:get(down,Limits,maps:get(down,Spec)),
+                 up => maps:get(up,Limits,maps:get(up,Spec)),
+                 uploaded => maps:get(uploaded,Settings,0),
+                 hashset => maps:get(hashset,Settings,maps:get(hashset,Spec,undefined)),
+                 aich => maps:get(aich,Settings,maps:get(aich,Spec,undefined)),
+                 final => maps:get(final,Settings,false)},
+    case maps:get(output_name,Settings,undefined) of
+        undefined -> Base#{opts => maps:remove(restore_paused,Options)};
+        Local -> Base#{original => Original,name => Local,opts => maps:remove(collision,Options)}
+    end;
+restore_spec(Spec) -> Spec.
 
 init(Opts) ->
     process_flag(trap_exit, true),
@@ -187,10 +204,12 @@ init(Opts) ->
                                part_count = edl_ed2k_hash:part_count(Size),engine = true,
                                selecting = {Ref,Opts},state = checking})};
         [] ->
-            {ok, Store} = edl_ed2k_store:start_link(#{dir => Dir, name => Name, size => Size, aich => Aich}),
+            Final = maps:get(final,Opts,false),
+            {ok, Store} = edl_ed2k_store:start_link(#{dir => Dir, name => Name, size => Size,
+                                                      finalized => Final,aich => Aich}),
             StoreRef = erlang:monitor(process, Store),
             {PartPath, _FinalPath} = edl_ed2k_store:paths(Store),
-            Existed = filelib:file_size(PartPath) > 0,
+            Existed = Final orelse filelib:file_size(PartPath) > 0,
             %% A sub-part file uses its root directly, so a local import
             %% can be checked even when no peer is online.
             Expected = case {Existed,edl_ed2k_hash:hashset_count(Size),maps:get(hashset,Opts,undefined)} of
@@ -236,6 +255,8 @@ init(Opts) ->
                 hashset = Expected,
                 id = Id, dir = Dir, name = Name, size = Size, hash = Hash,
                 original = maps:get(original,Opts,Name),
+                final = Final,uploaded = maps:get(uploaded,Opts,0),
+                source = maps:get(url,Opts,undefined),explicit = maps:get(peers,Opts,[]),
                 aich = Aich,
                 share = maps:get(share, Opts, undefined),
                 state_dir = StateDir,
@@ -247,14 +268,27 @@ init(Opts) ->
             },
             S1 = validate_resume(S),
             S2 = add_sources_list(S1, maps:get(peers, Opts, [])),
-            S3 = attach_server(S2, maps:get(server, Opts, undefined)),
-            S4 = case S3#state.hashset of
-                     undefined -> S3;
-                     _ -> maybe_start_hashing(S3)
-                 end,
-            {ok, publish(schedule_tick(S4))}
+            case maps:is_key(restore_paused,maps:get(opts,Opts,#{})) of
+                true -> {ok,publish(S2#state{state = paused,paused_state = S2#state.state})};
+                false ->
+                    S3 = attach_server(S2, maps:get(server, Opts, undefined)),
+                    {ok, publish(schedule_tick(check_existing(S3)))}
+            end
     end.
 
+check_existing(#state{hashset = undefined} = S) -> S;
+check_existing(S) -> maybe_start_hashing(S).
+
+handle_call(queue_source,_,#state{selecting = {_,#{url := Url,opts := Options,peers := Peers}}} = S)
+  when not is_map_key(offer,Options) ->
+    {reply,{ok,{url,Url,Peers},#{state => checking,dir => S#state.dir,
+             options => maps:with([collision],Options)}},S};
+handle_call(queue_source,_,#state{source = Url,offer = undefined} = S) when is_binary(Url) ->
+    {reply,{ok,{url,Url,S#state.explicit},#{state => S#state.state,dir => S#state.dir,
+            uploaded => S#state.uploaded,output_name => S#state.name,final => S#state.final,
+            hashset => S#state.hashset,aich => S#state.aich,
+            limits => #{down => S#state.down,up => S#state.up}}},S};
+handle_call(queue_source,_,S) -> {reply,{error,unsupported},S};
 handle_call({adopt_callback,Via,Hash,Addr},{Peer,_},
             #state{state = Phase,server = Server,hash = Hash,sources = Sources,
                    config = Config,peer_refs = Refs,kad = Kad} = S)
@@ -277,6 +311,9 @@ handle_call(status, _From, S) ->
     {reply, build_status(S), S};
 handle_call(pause, _From, #state{selecting = Pending} = S) when Pending =/= undefined ->
     {reply,{error,task_changed},S};
+handle_call(pause,_,#state{engine = true,state = seeding,offer = undefined} = S) ->
+    withdraw_partial(S),
+    {reply,ok,publish(cancel_tick(S#state{state = paused,paused_state = checking}))};
 handle_call(pause, _From, S = #state{state = State})
   when State =:= checking; State =:= downloading ->
     withdraw_partial(S),
@@ -286,7 +323,11 @@ handle_call(pause, _From, S) ->
     {reply, ok, S};
 handle_call(resume, _From, S = #state{state = paused, paused_state = PS}) ->
     S1 = S#state{state = PS, paused_state = undefined},
-    {reply, ok, publish(schedule_tick(share_partial(S1)))};
+    S2 = case S1#state.engine andalso S1#state.server =:= undefined andalso not S1#state.final of
+        true -> attach_server(S1,whereis(edl_ed2k_server));
+        false -> S1
+    end,
+    {reply, ok, publish(schedule_tick(share_partial(check_existing(S2))))};
 handle_call(resume, _From, S) ->
     {reply, ok, S};
 handle_call({manual_sources,Peers},_From,#state{state = State,selecting = undefined} = S)
@@ -298,7 +339,8 @@ handle_call({manual_sources,Peers},_From,#state{state = State,selecting = undefi
             Slots = maps:get(max_sources,S#state.config)-map_size(Known)+count_in_state(dropped,S),
             case length(New) =< Slots of
                 true ->
-                    Next = add_sources_list(S,New),
+                    Explicit = lists:sublist(lists:uniq(S#state.explicit ++ Valid),500),
+                    Next = add_sources_list(S#state{explicit = Explicit},New),
                     {reply,{ok,#{<<"added">> => length(New)}},publish(Next)};
                 false -> {reply,{error,source_limit},S}
             end;
@@ -348,6 +390,7 @@ handle_info({'DOWN',Ref,process,_,{destination,{ok,Name}}},#state{selecting = {R
     Options = maps:remove(collision,maps:get(opts,Opts)),
     Fresh = case maps:get(engine,Opts,false) of true -> edl_ed2k:options(Opts); false -> Opts end,
     {ok,S} = init(Fresh#{name => Name,original => maps:get(name,Opts),opts => Options}),
+    gen_server:cast(edl_engine_queue,{refresh,S#state.id,self()}),
     {noreply,S};
 handle_info({'DOWN',Ref,process,_,_},#state{selecting = {Ref,_}} = S) ->
     {noreply,publish(S#state{selecting = undefined,state = error,last_error = invalid_destination})};
@@ -768,6 +811,7 @@ handle_peer_event(SrcKey, Peer, {hashset, Hashes}, S) ->
             case S#state.hashset of
                 undefined ->
                     S1 = S#state{hashset = ExpectedT},
+                    gen_server:cast(edl_engine_queue,{refresh,S#state.id,self()}),
                     _ = write_resume(S1),
                     S2 = maybe_start_hashing(S1),
                     proceed_peer(SrcKey, Peer, S2);
@@ -989,6 +1033,7 @@ apply_hashed(Hashes, S = #state{hashset = Expected}) when Expected =/= undefined
     case map_size(Have) =:= S1#state.part_count of
         true ->
             complete(S1);
+        false when S1#state.final -> error_state(S1,invalid_content);
         false ->
             case S1#state.state of
                 checking -> share_partial(S1#state{state = downloading});
@@ -1000,6 +1045,7 @@ apply_hashed(Hashes, S = #state{hashset = Expected}) when Expected =/= undefined
 apply_hashed(_Hashes, S) ->
     S.
 
+complete(#state{state = paused} = S) -> S#state{paused_state = checking};
 complete(S = #state{state = State}) when State =/= error ->
     case edl_ed2k_store:finalize(S#state.store) of
         ok ->
@@ -1010,7 +1056,7 @@ complete(S = #state{state = State}) when State =/= error ->
                  end,
             _ = maybe_add_to_share(S2),
             _ = write_resume(S2),
-            offer(S2#state{state = seeding, paused_state = undefined, last_error = undefined});
+            offer(S2#state{state = seeding, final = true, paused_state = undefined, last_error = undefined});
         {error, Reason} ->
             error_state(S, {finalize, Reason})
     end;
@@ -1357,6 +1403,7 @@ publish(S = #state{id = Id, state = State, published = Previous}) ->
                 undefined -> ok;
                 _ when element(1, Previous) =:= State -> ok;
                 _ ->
+                    gen_server:cast(edl_engine_queue,{refresh,Id,self()}),
                     Type = case State of
                                seeding -> <<"download_completed">>;
                                _ -> <<"state_changed">>

@@ -778,11 +778,11 @@ stream_hash(Storage, Index, Offset, Size, Ctx) ->
 %% Calls
 %%-----------------------------------------------------------------------------
 
-%% Only a direct, paused job can cross the update boundary. Never put the
-%% source in status snapshots, events or the public download registry.
-handle_call(paused_source, _From, #state{status = paused, fleet_role = undefined,
-            source = {_,_,_} = Source} = S) ->
+%% Keep sources out of status snapshots and the public registry.
+handle_call(Query, _From, #state{fleet_role = undefined,source = {_,_,_} = Source} = S)
+  when Query =:= queue_source; Query =:= paused_source, S#state.status =:= paused ->
     {reply,{ok,Source,#{dir => S#state.dir,announce => S#state.announce_enabled,
+                          state => S#state.status,outputs => S#state.restore_outputs,
                           priorities => S#state.priorities,limits => S#state.limits,
                           output_name => S#state.output_name,collision => S#state.collision,
                           uploaded => S#state.uploaded}},S};
@@ -928,6 +928,7 @@ handle_info(connect_seeds, S) ->
         _ -> retry_seeds(S)
     end};
 handle_info({output_layout,Name,Storage}, S) ->
+    gen_server:cast(edl_engine_queue,{refresh,S#state.id,self()}),
     Readers = case map_size(S#state.readers) of
         0 -> start_readers(Storage);
         _ -> S#state.readers
@@ -939,6 +940,7 @@ handle_info({resume_stamps,Stamps},S) ->
 handle_info({'DOWN',Ref,process,_,_},#state{resume_ref = Ref} = S) when is_reference(Ref) ->
     {noreply,S#state{resume_ref = undefined}};
 handle_info({hash_check_result, {ok, {Have, Verified, Bytes}}}, S) ->
+    gen_server:cast(edl_engine_queue,{refresh,S#state.id,self()}),
     {noreply, handle_hash_check_result(Have, Verified, Bytes, S)};
 handle_info({hash_check_result, {error, Reason}}, #state{id = Id} = S) ->
     logger:warning("edl[~s] resume hash check failed: ~0p", [Id, Reason]),

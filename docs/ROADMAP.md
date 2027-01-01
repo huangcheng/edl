@@ -1130,12 +1130,18 @@ for the frame limits and restart behavior.
 - [x] [Operator-triggered application updates](operations.md#worker-updates)
       for portable and Docker workers over Fleet with version checks, SHA-256
       verification, restart, reconnect and rollback tests.
-- [x] Preserve paused direct torrents and magnets during Fleet application
-      updates, recheck existing pieces, and block unsafe updates while
-      the worker is syncing, seeding or has unsupported paused jobs.
+- [x] Preserve direct torrent, magnet, ed2k, HTTP and FTP queues across
+      restarts. Use the same recovery for Fleet updates, resume previously
+      running transfers, preserve manual pauses and block unsafe updates.
+      Verify FTP restart ordering and unsupported-command fallback against
+      RFC 3659 section 5.3 and RFC 959 section 4.2.
 - [ ] Confirm the portable runtime, per-user permissions, sign-in task
       and reconnect on an actual Windows x64 host.
-- [x] With recovery enabled, restarting both roles replays a missing active
+- [x] Worker-owned updates and offline recovery. Preserve running intent
+      through installation and rollback, reconcile local deletions and
+      destination changes on reconnect, and offer per-download encrypted
+      recovery for direct authenticated HTTPS and FTPS transfers.
+- [x] On legacy workers with recovery enabled, restarting both roles replays a missing active
       direct task. The completed task stays lost. The member checkpoint
       excludes replay data. Changed keys and altered entries fail closed.
 - [x] A task targeted at node B from the control API executes on B;

@@ -22,6 +22,7 @@
 -record(state, {
     id :: binary(),
     url :: binary(),
+    queue_options = undefined,
     headers = #{},
     dir :: binary(),
     file :: binary(),
@@ -101,8 +102,10 @@ init_download(#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts
         {ok, Name} ->
             File = filename:join(Dir, Name),
             StateFile = filename:join(StateDir, <<Id/binary, ".json">>),
-            Down = maps:get(max_download_rate, Config, 0),
-            S0 = #state{id = Id, url = Url, dir = Dir, file = File,headers = Headers,
+            Saved = maps:get(restore_paused,Opts,#{}),
+            Down = maps:get(down,maps:get(limits,Saved,#{}),maps:get(max_download_rate, Config, 0)),
+            S0 = #state{id = Id, url = Url, dir = Dir, file = File,
+                       queue_options = edl_url:queue_options(Url,Opts),headers = Headers,
                         origin_only = map_size(Headers) > 0,
                         state_file = StateFile,
                         tunnel = maps:get(tunnel,Opts,undefined),
@@ -121,7 +124,10 @@ init_download(#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts
                         limits = #{down => Down},
                         down_limiter = edl_rate_limit:new(Down * 1024)},
             S1 = load_state(S0#state{window = S0#state.connections}),
-            {ok, start_probe(S1)};
+            case Saved of
+                #{state := _} -> {ok,publish(restored(S1,Saved))};
+                _ -> {ok, start_probe(S1)}
+            end;
         {error, Reason} ->
             {stop, Reason}
     end.
@@ -130,6 +136,19 @@ init_download(#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts
 %% Calls
 %%-----------------------------------------------------------------------------
 
+restored(S,#{state := completed,downloaded := D,size := Size,output_name := Name}) ->
+    true = edl_path:valid_component(Name),
+    S#state{status = completed,file = filename:join(S#state.dir,Name),downloaded = D,size = Size};
+restored(S,_) -> S#state{status = paused}.
+
+handle_call(queue_source,_,#state{queue_options = undefined} = S) ->
+    {reply,{error,unsupported},S};
+handle_call(queue_source,_,S) ->
+    Name = filename:basename(S#state.file),
+    Options = S#state.queue_options,
+    {reply,{ok,{url,S#state.url,[]},#{state => S#state.status,dir => S#state.dir,
+            limits => S#state.limits,options => Options,output_name => Name,
+            downloaded => S#state.downloaded,size => S#state.size}},S};
 handle_call(status, _From, S) ->
     {reply, status_map(S), S};
 handle_call(pause, _From, #state{status = Status} = S) when Status =:= completed;
@@ -1162,6 +1181,10 @@ summarize(Term) ->
 
 %% Publish the snapshot; every status transition also reaches the event bus.
 publish(#state{status = Status, last_status = Last} = S) ->
+    case Status =/= Last andalso (Status =:= completed orelse Status =:= error) of
+        true -> gen_server:cast(edl_engine_queue,{refresh,S#state.id,self()});
+        false -> ok
+    end,
     case Last =:= undefined orelse Status =:= Last of
         true ->
             publish_only(S);
@@ -1209,6 +1232,7 @@ status_map(#state{id = Id, url = Url, protocol = Protocol,file = File, dir = Dir
         connection_limit => S#state.connections,
         id => Id,
         protocol => Protocol,
+        restartable => S#state.queue_options =/= undefined,
         name => filename:basename(File),
         dir => Dir,
         state => Status,

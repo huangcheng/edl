@@ -107,6 +107,9 @@ handle(S, "CWD " ++ _, Data, Opts, Server, Off, L) ->
 handle(S, "SIZE " ++ _, Data, Opts, Server, Off, L) ->
     reply(S, "213 " ++ integer_to_list(byte_size(Data))),
     session_loop(S, Data, Opts, Server, Off, L);
+handle(S, "REST " ++ _, Data, #{rest := false} = Opts, Server, _Off, L) ->
+    reply(S, "502 REST not supported"),
+    session_loop(S, Data, Opts, Server, 0, L);
 handle(S, "REST " ++ N, Data, Opts, Server, _Off, L) ->
     reply(S, "350 restart accepted"),
     session_loop(S, Data, Opts, Server, list_to_integer(string:trim(N)), L);

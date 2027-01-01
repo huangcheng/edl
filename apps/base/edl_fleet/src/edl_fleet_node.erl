@@ -88,6 +88,8 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
           <<"host_filesystem">> => edl_fleet_fs:host_enabled(),
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
+          <<"local_queue">> => true,
+          <<"update_handoff">> => true,
           <<"collision">> => true, <<"paused_torrents">> => true,
           <<"ed2k_controls">> => true,
           <<"peer_discovery">> => true, <<"failure_counts">> => true,
@@ -100,6 +102,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
     case edl_fleet_session:receive_frame(S,10000) of
         {ok,admitted,_} when is_map_key(join_only,Opts) -> ok;
         {ok,admitted,#{<<"heartbeat_timeout">> := T} = Admission} ->
+            ok = edl_fleet_pause:import_legacy(Admission),
             ok = ssl:setopts(S,[{active,once}]),
             _ = edl_engine:subscribe(),
             edl_fleet_upgrade:admitted(),
@@ -107,6 +110,8 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
             case Managed of true -> register(edl_fleet_channel,self()); false -> ok end,
             self() ! {refresh,S},
             try loop(S,#{collision => maps:get(<<"collision">>,Admission,false),
+                         local_queue => maps:get(<<"local_queue">>,Admission,false),
+                         handoff => maps:get(<<"update_handoff">>,Admission,false),
                          http_diagnostics => maps:get(<<"http_diagnostics">>,Admission,false),
                          timeout => T*1000, last => now_ms(), capacity => Cap,
                          jobs => #{}, queries => #{}, shared => undefined, managed => Managed,
@@ -260,6 +265,8 @@ failed(S,R,E) ->
 
 %% Earlier controllers strictly reject unknown snapshot fields.
 compatible(#{<<"result">> := D} = M,State) -> M#{<<"result">> := compatible(D,State)};
+compatible(#{<<"restartable">> := _} = M,#{handoff := false} = State) ->
+    compatible(maps:remove(<<"restartable">>,M),State);
 compatible(#{<<"collision">> := _} = M,#{collision := false} = State) ->
     compatible(maps:remove(<<"collision">>,M),State);
 compatible(M,#{http_diagnostics := true}) -> M;
@@ -271,10 +278,17 @@ compatible(M,_) -> M.
 sync(S,#{previous := Previous} = State) ->
     Rows = maps:map(fun(_,D) -> compatible(D,State) end,edl_fleet_ops:snapshots()),
     Old = case Previous of undefined -> #{}; _ -> Previous end,
-    case Previous =:= undefined orelse maps:keys(Old) =/= maps:keys(Rows) of
+    Removed = case maps:get(local_queue,State,false) of
+        true -> edl_engine_queue:removed();
+        false -> []
+    end,
+    case Previous =:= undefined orelse maps:get(removed,State,[]) =/= Removed orelse
+         maps:keys(Old) =/= maps:keys(Rows) orelse
+         lists:any(fun({I,D}) -> maps:get(<<"dir">>,D,null) =/=
+             maps:get(<<"dir">>,maps:get(I,Old,#{}),null) end,maps:to_list(Rows)) of
         true ->
             List = [edl_fleet_records:row(D) || D <- maps:values(Rows)],
-            ok = edl_fleet_session:send(S,task_list,List);
+            ok = edl_fleet_session:send(S,task_list,inventory(List,Removed));
         false -> ok
     end,
     [ok = edl_fleet_session:send(S,snapshot,D) || {I,D} <- maps:to_list(Rows),
@@ -287,4 +301,15 @@ sync(S,#{previous := Previous} = State) ->
         true -> ok = edl_fleet_session:send(S,snapshot,Shared);
         false -> ok
     end,
-    State#{previous := Rows,shared := Shared}.
+    State#{previous := Rows,shared := Shared,removed => Removed}.
+
+inventory(List,[]) -> List;
+inventory(List,Removed) ->
+    %% Preserve the entire inventory first. Recent removal receipts fit
+    %% in the remaining frame budget, including a comma per encoded ID.
+    Space = 65536-iolist_size(json:encode(#{<<"tasks">> => List,<<"removed">> => []})),
+    Count = max(0,Space div 67),
+    case Count of
+        0 -> List;
+        _ -> #{<<"tasks">> => List,<<"removed">> => lists:sublist(Removed,Count)}
+    end.

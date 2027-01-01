@@ -83,7 +83,7 @@ peer_details(Id) ->
 add_sources(Id,Peers) ->
     try ets:lookup(edl_downloads,Id) of
         [{_,Pid,ed2k,_}] ->
-            try gen_server:call(Pid,{manual_sources,Peers},2000)
+            try edl_engine_queue:commit({sources,Id},gen_server:call(Pid,{manual_sources,Peers},2000))
             catch exit:{noproc,_} -> {error,not_found};
                   exit:_ -> {error,node_unavailable}
             end;
@@ -143,7 +143,8 @@ call(Request) ->
 
 session_call(Request) ->
     try
-        gen_server:call(edl_engine_session, Request, 60000)
+        Result = gen_server:call(edl_engine_session, Request, 60000),
+        edl_engine_queue:commit(Request,Result)
     catch
         exit:{Reason, _Stack} ->
             {error, {engine_unavailable, Reason}}

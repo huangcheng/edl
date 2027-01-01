@@ -67,6 +67,61 @@ http_test_() ->
 -define(CONFIG(Dir), #{state_dir => filename:join(Dir, <<"state">>),
                        max_download_rate => 0, http_connections => 2}).
 
+queue_restart_test_() -> {timeout,45,fun queue_restart/0}.
+
+queue_restart() ->
+    Dir = edl_http_test_support:mk_tmp_dir(),
+    Prior = [{A,K,application:get_env(A,K)} || {A,K} <-
+          [{edl_dht,enabled},{edl_engine,listen_port},{edl_engine,state_dir},{edl_engine,download_dir}]],
+    Data = crypto:strong_rand_bytes(2 * ?MIB),
+    Server = edl_http_test_server:start(Data, <<"v1">>,#{halves => 1800,delay_from => ?MIB}),
+    try
+        application:set_env(edl_dht,enabled,false),
+        application:set_env(edl_engine,listen_port,0),
+        application:set_env(edl_engine,state_dir,filename:join(Dir,<<"state">>)),
+        {ok,_} = application:ensure_all_started(edl_engine),
+        Url = edl_http_test_server:url(Server,"/queue.bin"),
+        {ok,Id} = edl_engine:add_url(Url,#{dir => Dir,collision => <<"keep_both">>}),
+        #{downloaded := Mid} = queue_wait(Id,downloading,150),
+        ?assert(Mid < byte_size(Data)),
+        ok = edl_engine:pause(Id),
+        ok = edl_engine:set_limits(Id,#{down => 2048}),
+        File = filename:join(Dir,<<"queue.bin">>),
+        ok = application:stop(edl_engine),
+        Offset = Mid,
+        {ok,_} = application:ensure_all_started(edl_engine),
+        ?assertMatch(#{state := paused,name := <<"queue.bin">>,download_limit := 2048},
+                     edl_engine:status(Id)),
+        ok = edl_engine:resume(Id),
+        %% Stop again with running intent. No second resume or re-add.
+        ok = application:stop(edl_engine),
+        {ok,_} = application:ensure_all_started(edl_engine),
+        _ = queue_wait(Id,completed,300),
+        ?assertEqual({ok,Data},file:read_file(File)),
+        Hits = edl_http_test_server:hits(Server),
+        ?assert(lists:member({range,Offset,byte_size(Data)-1},Hits)),
+        ?assertEqual(1,length([ok || {range,0,_} <- Hits])),
+        ok = edl_engine_queue:sync(Id),
+        ok = application:stop(edl_engine),
+        {ok,_} = application:ensure_all_started(edl_engine),
+        ?assertMatch(#{state := completed},edl_engine:status(Id)),
+        ok = edl_engine:remove_files(Id),
+        ?assertNot(filelib:is_file(File))
+    after
+        application:stop(edl_engine),
+        edl_http_test_server:stop(Server),
+        [case V of undefined -> application:unset_env(A,K);
+                   {ok,X} -> application:set_env(A,K,X) end || {A,K,V} <- Prior],
+        edl_http_test_support:rm_rf(Dir)
+    end.
+
+queue_wait(Id,State,N) ->
+    case edl_engine:status(Id) of
+        #{state := State,downloaded := D} = M when D > 0 -> M;
+        _ when N > 0 -> timer:sleep(50), queue_wait(Id,State,N-1);
+        M -> error({queue_timeout,maps:get(state,M,missing)})
+    end.
+
 start_download(Dir, Url, Opts) ->
     Id = edl_hex:encode(crypto:hash(sha, Url)),
     {ok, P} = edl_http_download:start_link(#{id => Id, url => Url, dir => Dir,
@@ -779,6 +834,12 @@ private_headers_test() ->
     Base = #{<<"url">> => Url,<<"http_headers">> => Data},
     ?assertMatch({ok,#{http_headers := #{<<"authorization">> := Auth,<<"cookie">> := Cookie},
                        seed_to_fleet := false}},edl_http_chunks:options(Base)),
+    Remember = Base#{<<"remember_credentials">> => true},
+    ?assertMatch({ok,#{remember_credentials := true,seed_to_fleet := false}},
+                 edl_http_chunks:options(Remember)),
+    [?assertEqual({error,invalid_http_options},edl_http_chunks:options(Invalid)) ||
+        Invalid <- [maps:remove(<<"http_headers">>,Remember),Remember#{<<"remember_credentials">> := 1},
+                    Remember#{<<"seed_to_fleet">> => true},Remember#{<<"fleet_role">> => []}]],
     [ ?assertEqual({error,invalid_http_options},edl_http_chunks:options(Base#{<<"http_headers">> := M}))
       || M <- [#{},null,#{<<"authorization">> => <<"Basic">>},#{<<"cookie">> => <<"file">>},
                #{<<"Host">> => <<"example.invalid">>},#{<<"range">> => <<"bytes=1-">>},

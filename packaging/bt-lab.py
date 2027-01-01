@@ -70,15 +70,19 @@ def launch(client, root):
         {ok,_}=application:ensure_all_started(edl_engine),
         {ok,Raw}=file:read_file("input.torrent"),
         Dir=unicode:characters_to_binary(filename:absname("data")),
-        case filelib:is_file("restarting") of
+        Id = case filelib:is_file("restarting") of
             true ->
                 {ok,MI}=edl_bt_metainfo:parse(Raw),
                 {ok,Storage}=edl_bt_storage:new(MI,Dir),
                 {ok,_,Saved}=edl_bt_resume:load(<<"state">>,Storage,edl_bt_resume:stamps(Storage)),
-                true=Saved>0;
-            false -> ok
+                true=Saved>0,
+                {ok,[#{id:=Restored,state:=paused,dir:=Dir}]}=edl_engine:list(),
+                ok=edl_engine:resume(Restored),
+                Restored;
+            false ->
+                {ok,New}=edl_engine:add(Raw,#{dir=>Dir}),
+                New
         end,
-        {ok,Id}=edl_engine:add(Raw,#{dir=>Dir}),
         Loop = fun F(Last) ->
             #{state:=State,downloaded:=N}=edl_engine:status(Id),
             case State of

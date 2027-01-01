@@ -10,6 +10,7 @@
 %% process and reports `{edl_ed2k_hashed, Store, [{PartIndex, MD4}]}` to the
 %% caller; the caller decides which of them match an accepted hashset.
 -module(edl_ed2k_store).
+-include_lib("kernel/include/file.hrl").
 -behaviour(gen_server).
 
 -export([start_link/1, read/3, write/3, verify_part/3, verify_part_async/4, hash_existing/2,
@@ -94,6 +95,7 @@ init(Opts) ->
                     PartPath = filename:join(Dir, PartName),
                     FinalPath = filename:join(Dir, Name),
                     {ok, #state{output_owner = maps:get(output_owner,Opts),part_path = PartPath, final_path = FinalPath, size = Size,
+                                finalized = maps:get(finalized,Opts,false),
                                 aich = maps:get(aich, Opts, undefined)}};
                 false ->
                     {stop, invalid_name}
@@ -160,6 +162,15 @@ handle_cast({verify_part_async, Index, Expected, Notify}, S) ->
                     {noreply, S}
             end
     end;
+%% Recheck a restored seed without opening the final file for writing.
+handle_cast({hash_existing, Notify}, #state{finalized = true,final_path = Path,size = Size} = S) ->
+    {Hashes,Next} = try
+        {ok,#file_info{type = regular,links = 1,size = Size}} = file:read_link_info(Path),
+        {ok,Fd} = file:open(Path,[read,binary,raw]),
+        try hash_existing_loop(Fd,S#state{roots = #{}},0,[]) after file:close(Fd) end
+    catch _:_ -> {[],S} end,
+    Notify ! {edl_ed2k_hashed,self(),Hashes},
+    {noreply,Next};
 handle_cast({hash_existing, Notify}, S) ->
     case ensure_open(S) of
         {ok, Fd} ->
@@ -295,6 +306,7 @@ finalize_fetch(Path,#{size := Size,hash := Hash,name := Name,aich := Aich} = Spe
         Result
     catch _:_ -> {error,invalid_content} end.
 
+finalize_file(#state{finalized = true} = S) -> {reply,ok,S};
 finalize_file(S) ->
     %% every part was verified: trim any stale bytes past the file size
     %% before the file takes its final name

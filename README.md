@@ -302,6 +302,30 @@ Restrict access to trusted operators. Peer IDs, nicknames, user hashes,
 tracker URLs and raw errors are excluded. Checkpoints and the event stream
 omit peer lists.
 
+### Recovering the queue after a restart
+
+Keep the worker’s state directory and download folders across upgrades,
+reboots and container replacements. Starting with v0.8.13 the engine saves
+direct torrents, magnets, ed2k links and ordinary HTTP(S) and FTP(S) jobs
+locally. Running jobs resume automatically. A manual pause survives a
+restart, and removing a task also removes its queue entry. A completed
+URL transfer stays completed. A failed transfer returns paused for review.
+
+The worker encrypts each source and its settings in a separate checkpoint.
+Protect the state directory, including its local keys, like the original
+download requests. A lost key or damaged record affects only that job.
+For HTTP and FTP the `restartable` field indicates whether the source is
+eligible for automatic recovery. Delegated transfers need a live session.
+
+From v0.8.14 a worker advertising `local_queue` owns the queue during
+updates too. It saves the running state before pausing for installation
+and resumes eligible jobs when its engine starts, even while Fleet is
+offline. Fleet synchronizes the current queue on reconnect. A task removed
+locally while offline disappears from Fleet when the worker reports the
+removal. An unexplained absence remains visible for recovery. See
+[worker updates](docs/operations.md#worker-updates) for older versions
+and the connection check during a trial upgrade.
+
 ### Private HTTPS downloads
 
 For a GET that requires login, send `http_headers` as a JSON object in
@@ -320,8 +344,17 @@ The worker applies the headers to HEAD, GET, byte ranges and retries.
 It follows up to five HTTPS redirects and permanently drops imported
 headers on the first change of host or port. If HEAD returns 403, 405
 or 501, the worker tries a sequential GET. Status omits the source URL
-and headers. Credentials stay in memory for the task and are excluded
-from checkpoints and automatic replay. Resubmit after a worker restart.
+and headers. By default the worker keeps imported headers and URL login
+details in memory only. Resubmit these downloads after a worker restart.
+
+To allow recovery, set `remember_credentials` to `true` on an individual
+direct HTTPS request with imported headers or an FTPS URL with login
+details. Select a worker advertising `local_queue` when using Fleet.
+This option excludes mirrors, delegation and sharing. The worker encrypts
+the request in its queue and stores the key in the same state directory.
+Anyone able to read both can recover the credentials. Protect backups too.
+Removing the download deletes both local files. Expired credentials still
+require a new request. The controller never replays these credentials.
 
 ### HTTP client identification
 
@@ -395,7 +428,7 @@ which handler owns it.
 | GET | `/api/fs` | Folder picker roots, or a capped listing with `?path=` inside a configured root |
 | GET | `/api/fleet` | Control summary. Fleet routes return 503 on standalone daemons |
 | GET | `/api/fleet/nodes` | Controller role and workers with connection state, last reported `version`, `install_method` and `platform`, capacity, protocols and labels |
-| POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on an idle, connected member advertising `auto_update`. Check `update_blocked` and `paused_torrents` before updating. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
+| POST | `/api/fleet/nodes/:id/update` | Send only `{"version":"0.5.0"}` to install the controller's configured package on a connected member advertising `auto_update` and `update_ready`. Fleet pauses running jobs and resumes them after reconnect. Returns 202 while restarting, 409 if unavailable. [Worker updates](docs/operations.md#worker-updates) |
 | GET | `/api/fleet/nodes/:id/fs` | Browse configured roots or supply `?path=`. Add `host=true` on a native member advertising `host_filesystem` to list volumes and browse directories under the worker account. |
 | POST | `/api/fleet/nodes/:id/default_folder` | Send `{"path":"<absolute-folder>"}` to save a per-worker default. Returns `default_dir` and `default_pinned: true`. Subsequent roots requests include both fields. |
 | POST | `/api/fleet/nodes/:id/folders` | Create one directory on a connected `host_filesystem` worker. Send `path` (absolute parent) and `name` (one component). Returns 201 with `created` or 409 on conflict. |
@@ -593,6 +626,9 @@ before login, verifies the server certificate, and requires `PBSZ 0` and
 Plain `ftp://` sends credentials and data in cleartext by default. With
 `edl_ftp.starttls` enabled it can still proceed in cleartext if the
 server rejects the upgrade. Both schemes report `protocol` as `ftp`.
+On resume the worker requests the saved file offset using `REST` directly
+before `RETR`. A 500 or 502 reply starts a new transfer from zero after
+the server accepts `RETR`. Other restart errors stop the attempt.
 
 For HTTP/HTTPS/FTP/FTPS, `id` is the SHA-1 hex of the
 canonical URL (scheme/host lower-cased, default port and fragment dropped)

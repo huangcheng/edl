@@ -3,7 +3,7 @@
 -module(edl_output).
 -include_lib("kernel/include/file.hrl").
 -export([init/0,create/2,open/3,renamed/3,forget/1,delete/2,delete_checked/2,history_file/5,
-         claims/2,restore/2]).
+         claims/2,restore/2,restore_file/3]).
 
 init() ->
     ets:new(edl_outputs,[named_table,public,ordered_set,{write_concurrency,true}]).
@@ -85,6 +85,16 @@ claim(Path,Id,Mode) ->
                 false -> skip
             end;
         _ -> skip
+    end.
+
+restore_file(Owner,Path,Tags) ->
+    case claim(Path,existing,restored) of
+        {ok,Id,Tag} ->
+            case lists:member(Tag,Tags) of
+                true -> ets:insert_new(edl_outputs,{{Owner,Path},Id});
+                false -> ok
+            end;
+        _ -> ok
     end.
 
 restore(_,[]) -> ok;

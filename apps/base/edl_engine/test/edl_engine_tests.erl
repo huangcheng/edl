@@ -1,6 +1,157 @@
 -module(edl_engine_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+queue_restart_test_() -> {timeout,40,fun queue_restart/0}.
+
+queue_restart() ->
+    Dir = edl_bt_test_lib:mk_tmp_dir(),
+    State = filename:join(Dir,<<"queue">>),
+    Prev = [{K,application:get_env(edl_engine,K)} || K <- [listen_port,state_dir,download_dir]],
+    try
+        application:set_env(edl_engine,state_dir,State),
+        application:set_env(edl_engine,listen_port,0),
+        ok = edl_bt_test_lib:start_engine(),
+        Opts = #{dir => Dir,announce => false},
+        Torrent = edl_bt_test_lib:make_torrent(1024,crypto:strong_rand_bytes(2048)),
+        {ok,BT} = edl_engine:add(Torrent,Opts),
+        ok = wait_for_state(BT,downloading,50),
+        {ok,_} = edl_engine:set_files(BT,[{0,high}]),
+        ok = edl_engine:pause(BT),
+        Data = crypto:strong_rand_bytes(512),
+        Link = edl_ed2k_link:encode(#{type => file,name => <<"sample">>,size => byte_size(Data),
+                                      hash => edl_ed2k_hash:root_hash(Data)}),
+        {ok,ED} = edl_engine:add_url(Link,Opts),
+        ok = edl_engine:set_limits(ED,#{up => 40,down => 80}),
+        ok = edl_engine:pause(ED),
+        ok = file:write_file(filename:join(Dir,<<"sample.part">>),Data),
+        {ok,Cipher} = file:read_file(filename:join(State,<<"queue-",ED/binary,".bin">>)),
+        %% A damaged unrelated checkpoint must not prevent recovery.
+        Bad = filename:join(State,<<"queue-",(binary:copy(<<"f">>,32))/binary,".bin">>),
+        ok = file:write_file(Bad,<<"invalid">>),
+        ?assertEqual(nomatch,binary:match(Cipher,[Dir,Link,base64:encode(Link)])),
+        restart_engine(),
+        ok = file:delete(Bad),
+        ?assertMatch(#{state := paused,download_limit := 80,upload_limit := 40},edl_engine:status(ED)),
+        ?assertMatch(#{state := paused},edl_engine:status(BT)),
+        ?assertMatch({ok,[{0,_,_,high}]},edl_engine:get_files(BT)),
+        ok = edl_engine:resume(BT),
+        ok = edl_engine:resume(ED),
+        ok = wait_for_state(ED,seeding,50),
+        ok = wait_for_state(BT,downloading,50),
+        ok = edl_engine_queue:sync(ED),
+        restart_engine(),
+        ok = wait_for_state(BT,downloading,50),
+        ok = wait_for_state(ED,seeding,50),
+        ?assertEqual({ok,Data},file:read_file(filename:join(Dir,<<"sample">>))),
+        ok = edl_engine:remove(BT),
+        ok = edl_engine:remove(ED),
+        restart_engine(),
+        ?assertEqual({ok,[]},edl_engine:list())
+    after
+        application:stop(edl_engine),
+        [case V of undefined -> application:unset_env(edl_engine,K);
+                   {ok,X} -> application:set_env(edl_engine,K,X) end || {K,V} <- Prev],
+        edl_bt_test_lib:rm_rf(Dir)
+    end.
+
+local_update_test_() -> {timeout,30,fun local_update/0}.
+
+local_update() ->
+    Dir = edl_bt_test_lib:mk_tmp_dir(),
+    Prev = [{K,application:get_env(edl_engine,K)} || K <- [listen_port,state_dir,download_dir]],
+    try
+        application:set_env(edl_engine,state_dir,filename:join(Dir,<<"state">>)),
+        application:set_env(edl_engine,listen_port,0),
+        ok = edl_bt_test_lib:start_engine(),
+        Opts = #{dir => Dir,announce => false},
+        Magnet = <<"magnet:?xt=urn:btih:",(edl_hex:encode(crypto:strong_rand_bytes(20)))/binary>>,
+        {ok,BT} = edl_engine:add_magnet(Magnet,Opts),
+        Link = edl_ed2k_link:encode(#{type => file,name => <<"waiting">>,size => 512,
+                                      hash => edl_ed2k_hash:root_hash(crypto:strong_rand_bytes(512))}),
+        {ok,ED} = edl_engine:add_url(Link,Opts),
+        ok = edl_engine:pause(ED),
+        Parent = self(),
+        Reject = fun() ->
+            Parent ! {staged,edl_engine:status(BT),edl_engine:status(ED),edl_engine:resume(ED)},
+            {error,update_unavailable}
+        end,
+        ?assertEqual({error,update_unavailable},edl_engine_queue:stage(Reject)),
+        receive
+            {staged,#{state := paused},#{state := paused},{error,{engine_unavailable,updating}}} -> ok
+        after 1000 -> error(not_frozen) end,
+        ?assertMatch(#{state := metadata},edl_engine:status(BT)),
+        ?assertMatch(#{state := paused},edl_engine:status(ED)),
+        Success = {ok,#{<<"status">> => <<"restarting">>}},
+        ?assertEqual(Success,edl_engine_queue:stage(fun() -> Success end)),
+        ?assertMatch(#{state := paused},edl_engine:status(BT)),
+        %% No Fleet process or network connection is available to resume.
+        restart_engine(),
+        ?assertMatch(#{state := metadata},edl_engine:status(BT)),
+        ?assertMatch(#{state := paused},edl_engine:status(ED)),
+        ok = edl_engine:remove(BT),
+        ok = edl_engine:remove(ED)
+    after
+        application:stop(edl_engine),
+        [case V of undefined -> application:unset_env(edl_engine,K);
+                   {ok,X} -> application:set_env(edl_engine,K,X) end || {K,V} <- Prev],
+        edl_bt_test_lib:rm_rf(Dir)
+    end.
+
+private_restart_test_() -> {timeout,30,fun private_restart/0}.
+
+private_restart() ->
+    Dir = edl_bt_test_lib:mk_tmp_dir(),
+    State = filename:join(Dir,<<"state">>),
+    Prev = [{K,application:get_env(edl_engine,K)} || K <- [listen_port,state_dir,download_dir]],
+    {ok,L} = gen_tcp:listen(0,[{ip,loopback},{active,false}]),
+    {ok,{Address,Port}} = inet:sockname(L),
+    try
+        application:set_env(edl_engine,state_dir,State),
+        application:set_env(edl_engine,listen_port,0),
+        ok = edl_bt_test_lib:start_engine(),
+        Secret = edl_hex:encode(crypto:strong_rand_bytes(16)),
+        Base = #{host => list_to_binary(inet:ntoa(Address)),port => Port},
+        Web = uri_string:recompose(Base#{scheme => <<"https">>,path => <<"/item">>}),
+        Ftp = uri_string:recompose(Base#{scheme => <<"ftps">>,userinfo => Secret,path => <<"/file">>}),
+        Headers = #{<<"cookie">> => <<"id=",Secret/binary>>},
+        Opts = #{dir => Dir,http_headers => Headers},
+        {ok,A} = edl_engine:add_url(Web,Opts),
+        ok = edl_engine:pause(A),
+        ?assertEqual({error,unsupported},edl_engine_queue:sync(A)),
+        ?assertNot(filelib:is_file(filename:join(State,<<"queue-",A/binary,".bin">>))),
+        ok = edl_engine:remove(A),
+        {ok,A} = edl_engine:add_url(Web,Opts#{remember_credentials => true}),
+        {ok,B} = edl_engine:add_url(Ftp,#{dir => Dir,remember_credentials => true}),
+        [ok = edl_engine:pause(Id) || Id <- [A,B]],
+        restart_engine(),
+        [begin
+             ?assertMatch(#{state := paused,restartable := true,url := <<>>},edl_engine:status(Id)),
+             ?assertEqual(nomatch,binary:match(term_to_binary(edl_engine:status(Id)),Secret)),
+             Checkpoint = filename:join(State,<<"queue-",Id/binary,".bin">>),
+             {ok,Encrypted} = file:read_file(Checkpoint),
+             ?assertEqual(nomatch,binary:match(Encrypted,Secret)),
+             [{_,Pid,_,_}] = ets:lookup(edl_downloads,Id),
+             {ok,{url,Url,_},#{options := Saved}} = gen_server:call(Pid,queue_source),
+             case Id of
+                 A -> ?assert(maps:get(http_headers,Saved) =:= Headers);
+                 B -> ?assert(Url =:= Ftp)
+             end,
+             ok = edl_engine:remove(Id),
+             ?assertNot(filelib:is_file(Checkpoint)),
+             ?assertNot(filelib:is_file(filename:join(State,<<"queue-",Id/binary,".key">>)))
+         end || Id <- [A,B]]
+    after
+        gen_tcp:close(L),
+        application:stop(edl_engine),
+        [case V of undefined -> application:unset_env(edl_engine,K);
+                   {ok,X} -> application:set_env(edl_engine,K,X) end || {K,V} <- Prev],
+        edl_bt_test_lib:rm_rf(Dir)
+    end.
+
+restart_engine() ->
+    ok = application:stop(edl_engine),
+    ok = edl_bt_test_lib:start_engine().
+
 %% End-to-end: the engine downloads a torrent from a fake seeder over real
 %% TCP, verifies every piece, writes the file, and resumes from disk on a
 %% fresh add without any peers.

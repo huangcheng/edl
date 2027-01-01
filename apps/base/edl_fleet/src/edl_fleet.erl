@@ -61,7 +61,7 @@ control(#{bind := Bind,port := Port,tls := TLS,max_nodes := Max} = Opts) ->
                                   {send_timeout,5000}|TLS]},
     [#{id => edl_fleet_registry,start => {edl_fleet_registry,start_link,
           [maps:with([initial,state_dir,ttl,max_nodes,max_tokens],Opts)]}},
-     ranch:child_spec(edl_fleet_ctl,ranch_ssl,Transport,edl_fleet_session,maps:with([interval,timeout],Opts))|Relays].
+     ranch:child_spec(edl_fleet_ctl,ranch_ssl,Transport,edl_fleet_session,maps:with([interval,timeout,state_dir],Opts))|Relays].
 
 api_transport(IP) ->
     Role = role(),

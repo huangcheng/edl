@@ -331,6 +331,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         worker = launch("node", member, bundle, EDL_HTTPS_CA_FILE=str(Path(tls, "ca.pem")))
         nodes = until(lambda: [n for n in request(control, "fleet/nodes")["nodes"]
                                if n["connected"]], "member start")
+        if not nodes[0].get("local_queue"):
+            raise RuntimeError("release worker queue capability missing")
         node_id = nodes[0]["id"]
         if enrollment_only:
             path = "fleet/nodes/" + node_id
@@ -427,6 +429,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                                     body = {"node": other["id"], "http_headers": private_headers,
                                             "url": source.replace("tunnel.bin", name)}
                                     body["http_headers"] = {**private_headers, "User-Agent": "fixture"}
+                                    if name == "private.bin":
+                                        body["remember_credentials"] = True
                                     private_task = request(control, "downloads", body)
                                     path = "downloads/" + private_task["id"]
                                     until(lambda: request(control, path)["state"] in ("completed", "error"),
@@ -434,6 +438,8 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                                     result = request(control, path)
                                     if result["state"] != "completed":
                                         raise RuntimeError("release private " + name + " failed")
+                                    if result.get("restartable") != (name == "private.bin"):
+                                        raise RuntimeError("release credential opt-in failed")
                                     public = json.dumps([private_task, result, request(reader, path)])
                                     if (any(v in public for v in private_values)
                                             or Path(work, "reader", name).read_bytes() != data):
@@ -691,7 +697,10 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
         magnet = "magnet:?xt=urn:btih:" + os.urandom(20).hex()
         active = request(control, "downloads", {"magnet": magnet, "node": node_id})["id"]
         active_path = "downloads/" + active
-        # Simulate an old worker that loses a paused task on a cold restart.
+        removed = request(control, "downloads", {
+            "node": node_id, "magnet": "magnet:?xt=urn:btih:" + os.urandom(20).hex(),
+        })["id"]
+        removed_path = "downloads/" + removed
         original = {"torrent": base64.b64encode(large).decode()}
         interrupted = request(control, "downloads", {**original, "node": node_id})["id"]
         interrupted_path = "downloads/" + interrupted
@@ -711,22 +720,84 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
             if not any(row["id"] == interrupted and row["state"] == "paused" for row in records):
                 return False
             if not any(row["id"] == active and row["state"] == "metadata"
-                       and ("replay" in row) == (name == "control") for row in records):
+                       and "replay" not in row for row in records):
                 return False
             if not any(row["id"] == extra["id"] and row["state"] == "completed" for row in records):
                 return False
             return any(row["id"] == task["id"] and row["state"] == "completed"
                        and len(row["spec_digest"]) == 64 for row in records)
 
+        until(lambda: request(control, removed_path)["state"] == "metadata", "removal fixture")
         until(lambda: saved("control") and saved("node"), "task checkpoints")
         controller.terminate()
         controller.wait(timeout=15)
+        # Only the worker is available. A deliberate removal and a new
+        # destination for the same source must survive repeated restarts.
+        request(member, removed_path, method="DELETE")
+        request(member, active_path, method="DELETE")
+        moved = Path(work, "node", "moved")
+        moved.mkdir()
+        if request(member, "downloads", {"magnet": magnet, "dir": str(moved)})["id"] != active:
+            raise RuntimeError("release local magnet identity changed")
+        # Bind the origin now but serve it only after the first restart.
+        # No credentials or bytes can be supplied by the offline controller.
+        with http.server.ThreadingHTTPServer((host, 0), Origin) as offline:
+            offline.socket = ctx.wrap_socket(offline.socket, server_side=True)
+            private_url = source.replace(f"{proxy_port}/tunnel.bin", f"{offline.server_port}/private.bin")
+            observed.clear()
+            private_id = request(member, "downloads", {
+                "url": private_url, "dir": str(moved),
+                "http_headers": {**private_headers, "User-Agent": "fixture"},
+                "remember_credentials": True,
+            })["id"]
+            private_path = "downloads/" + private_id
+            worker.terminate()
+            worker.wait(timeout=15)
+            serving = threading.Thread(target=offline.serve_forever, daemon=True)
+            serving.start()
+            try:
+                for attempt in range(2):
+                    if attempt:
+                        worker.terminate()
+                        worker.wait(timeout=15)
+                    worker = launch("node", member, bundle, EDL_HTTPS_CA_FILE=str(Path(tls, "ca.pem")))
+                    until(lambda: request(member, active_path)["state"] == "metadata", "offline resume")
+                    if request(member, interrupted_path)["state"] != "paused":
+                        raise RuntimeError("release offline pause lost")
+                    request(member, removed_path, expected=404)
+                    until(lambda: request(member, private_path)["state"] == "completed", "offline HTTPS")
+                    if (Path(request(member, private_path)["dir"]) != moved
+                            or (moved / "private.bin").read_bytes() != data):
+                        raise RuntimeError("release offline content mismatch")
+                if not all(row[2] for row in observed) or observed.count(("/follow.bin", "GET", True)) != 2:
+                    raise RuntimeError("release offline HTTPS header scope or retry failed")
+            finally:
+                offline.shutdown()
+                serving.join()
+        print("release offline authenticated HTTPS recovery passed", flush=True)
         controller = launch("control", control, tls, EDL_API_TRUSTED_PROXY="true",
                             EDL_FLEET_CONTROL_LISTEN=f"{host}:{mesh}")
         until(lambda: request(control, "health"), "control restart")
         until(lambda: request(control, target)["state"] == "completed", "reconcile")
+        until(lambda: Path(request(control, active_path)["dir"]) == moved, "offline destination")
+        until(lambda: any(d["id"] == private_id and d["state"] == "completed"
+                          for d in request(control, "downloads")["downloads"]), "offline HTTPS adoption")
+        request(control, private_path, method="DELETE")
+        if any(Path(work, "node").glob("queue-" + private_id + ".*")):
+            raise RuntimeError("release credential removal failed")
+        request(control, removed_path, expected=404)
+        if request(control, interrupted_path)["state"] != "paused":
+            raise RuntimeError("release reconciled pause lost")
         worker.terminate()
         worker.wait(timeout=15)
+        # Simulate lost checkpoints without recording deliberate removals.
+        # Retain the active job and the per-protocol data for manual recovery.
+        entries = list(Path(work, "node").glob("queue-*.bin"))
+        if not any(p.stem == "queue-" + interrupted for p in entries):
+            raise RuntimeError("paused queue record missing")
+        for entry in entries:
+            if entry.stem != "queue-" + active:
+                entry.unlink()
         until(lambda: request(control, target)["state"] == "node_offline", "offline snapshot")
         controller.terminate()
         controller.wait(timeout=15)
@@ -799,7 +870,7 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
             raise RuntimeError("forget affected a recovered download")
         request(control, active_path, method="DELETE")
         print("release missing task cleanup passed", flush=True)
-        print("release fleet encrypted replay passed", flush=True)
+        print("release fleet autonomous recovery and offline removal passed", flush=True)
         print("release fleet placement and isolation passed", flush=True)
         print("release fleet restart and reconciliation passed", flush=True)
     finally:

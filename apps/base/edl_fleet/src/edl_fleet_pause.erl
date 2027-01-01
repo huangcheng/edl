@@ -3,7 +3,7 @@
 %% before giving that manager the final chunk. The socket owner serializes
 %% updates against other operations and never handles plaintext sources.
 -module(edl_fleet_pause).
--export([part/1,restore/2]).
+-export([part/1,restore/2,import_legacy/1]).
 
 -define(NAME,<<"fleet-paused">>).
 -define(MAX,67108864).
@@ -12,23 +12,19 @@ part(#{<<"offset">> := Offset,<<"size">> := Total,<<"data">> := Data} = Args) ->
     case Offset + byte_size(base64:decode(Data)) =:= Total of
         false -> edl_fleet_upgrade:part(Args);
         true ->
-            Dir = unicode:characters_to_binary(application:get_env(edl_engine,state_dir,<<"./state">>)),
             try
                 ready = gen_server:call(edl_fleet_upgrade,phase),
-                ok = prepare(Dir),
-                case edl_fleet_upgrade:part(Args) of
-                    {ok,#{<<"status">> := <<"restarting">>}} = Reply -> Reply;
-                    Failure ->
-                        ok = edl_fleet_checkpoint:remove(Dir,?NAME),
-                        Failure
-                end
+                edl_engine_queue:stage(fun() -> edl_fleet_upgrade:part(Args) end)
             catch _:_ -> {error,update_unavailable} end
     end;
 part(_) -> {error,update_unavailable}.
 
+%% Produce a pre-queue handoff fixture for the migration tests.
+-ifdef(TEST).
 prepare(Dir) ->
     {ok,Tasks} = edl_engine:list(),
     false = lists:any(fun(T) -> maps:is_key(collision,T) end,Tasks),
+    [ok = edl_engine_queue:sync(Id) || #{id := Id,state := paused} <- Tasks],
     Ids = [I || #{id := I,protocol := bittorrent,state := paused} <- Tasks],
     true = length(Ids) =< 256,
     case Ids of
@@ -39,8 +35,6 @@ prepare(Dir) ->
             Rows = collect(Ids,?MAX,[]),
             edl_fleet_checkpoint:save(Dir,?NAME,aad(Node),?MAX,Rows)
     end.
-
-aad(Node) -> <<"edl-paused-v1:",Node/binary>>.
 
 collect([],_,Acc) -> Acc;
 collect([Id|Ids],Left,Acc) ->
@@ -61,6 +55,10 @@ collect([Id|Ids],Left,Acc) ->
     Size = iolist_size(json:encode(Row)),
     true = Size =< Left,
     collect(Ids,Left-Size,[Row|Acc]).
+
+-endif.
+
+aad(Node) -> <<"edl-paused-v1:",Node/binary>>.
 
 %% Called once before the first inventory. Do not confirm a trial that
 %% cannot read the previous release's checkpoint. Retain it for rollback.
@@ -123,6 +121,56 @@ restore_row(#{<<"id">> := Id,<<"type">> := Kind,<<"data">> := Data,<<"dir">> := 
             {ok,Id} = case Kind of
                 <<"torrent">> -> edl_engine:add(base64:decode(Data),Opts);
                 <<"magnet">> -> edl_engine:add_magnet(Data,Opts)
+            end
+    end.
+
+import_legacy(#{<<"legacy_ed2k">> := Rows} = Admission) when is_list(Rows), length(Rows) =< 256 ->
+    lists:foreach(fun import_link/1,Rows),
+    %% Never acknowledge a trial that silently dropped a queued job.
+    case phase() of
+        trial ->
+            Current = edl_fleet_ops:snapshots(),
+            maps:foreach(fun(Id,Digest) ->
+                Digest = edl_fleet_wire:spec_digest(maps:get(Id,Current))
+            end,maps:get(<<"expected_queue">>,Admission,#{}));
+        _ -> ok
+    end;
+import_legacy(M) when not is_map_key(<<"legacy_ed2k">>,M) -> ok.
+
+import_link(#{<<"id">> := Id,<<"name">> := Name,<<"dir">> := Dir,<<"total_size">> := Size} = D) ->
+    true = edl_fleet_wire:hex(Id,32) andalso edl_path:valid_component(Name),
+    true = is_integer(Size) andalso Size > 0 andalso Size < (1 bsl 64),
+    true = is_binary(Dir) andalso byte_size(Dir) > 0 andalso byte_size(Dir) =< 4096,
+    case edl_engine:status(Id) of
+        #{protocol := ed2k,dir := Dir,name := Name,total_size := Size} -> ok;
+        {error,not_found} ->
+            {ok,Hash} = edl_hex:decode(Id),
+            Link = edl_ed2k_link:encode(#{type => file,name => Name,size => Size,hash => Hash}),
+            Settings = #{output_name => Name,limits => #{up => count(<<"upload_limit">>,D),
+                        down => count(<<"download_limit">>,D)},uploaded => count(<<"uploaded">>,D),
+                        aich => legacy_aich(Id,Name,Dir,Size)},
+            {ok,Id} = edl_engine:add_url(Link,#{dir => Dir,restore_paused => Settings}),
+            ok = edl_engine_queue:sync(Id)
+    end.
+
+count(Key,D) ->
+    N = maps:get(Key,D,0),
+    true = is_integer(N) andalso N >= 0 andalso N < (1 bsl 64),
+    N.
+
+legacy_aich(Id,Name,Dir,Size) ->
+    State = application:get_env(edl_engine,state_dir,<<"./state">>),
+    Path = filename:join(State,<<Id/binary,".json">>),
+    case file:read_link_info(Path) of
+        {error,enoent} -> undefined;
+        _ ->
+            true = filelib:file_size(Path) =< 1048576,
+            {ok,B} = file:read_file(Path),
+            #{<<"id">> := Id,<<"hash">> := Id,<<"name">> := Name,<<"dir">> := Dir,
+              <<"size">> := Size,<<"aich">> := Aich} = json:decode(B),
+            case Aich of
+                null -> undefined;
+                _ -> {ok,<<Hash:20/binary>>} = edl_hex:decode(Aich), Hash
             end
     end.
 

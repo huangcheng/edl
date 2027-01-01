@@ -59,7 +59,8 @@ init(Opts) ->
             ets:insert(edl_fleet_nodes,[{maps:get(id,N),N} || N <- Nodes]),
             ets:insert(edl_fleet_tasks,[T || {{I,_},_} = T <- Tasks,is_map_key(I,Active)]),
             edl_fleet_records:start(Dir,control,Control),
-            {ok,Opts#{file => File,replay_key => ReplayKey,requests => #{},tokens => initial(Opts),pending => undefined}};
+            {ok,Opts#{file => File,replay_key => ReplayKey,requests => #{},updates => #{},
+                       tokens => initial(Opts),pending => undefined}};
         _ -> {stop,invalid_registry}
     end.
 
@@ -153,6 +154,32 @@ handle_call({request,Id,{recover,Task},#{<<"args">> := #{<<"dir">> := Dir}} = Ms
             end;
         _ -> {reply,{error,task_changed},S}
     end;
+%% Serialize the inventory check with dispatch. Keep the lock private to
+%% the monitored update caller so a dead request cannot strand a worker.
+handle_call({reserve_update,Id},{Caller,_},#{updates := Locks,requests := Requests} = S) ->
+    case ets:lookup(edl_fleet_nodes,Id) of
+        [{_,#{connected := true,pid := Pid,auto_update := true,update_ready := true} = N}]
+          when not is_map_key(Id,Locks) ->
+            case lists:keymember(Pid,1,maps:values(Requests)) of
+                true -> {reply,{error,update_unavailable},S};
+                false ->
+                    Ref = monitor(process,Caller),
+                    Rows = [maps:without([replay],D) || {_,D} <- owned(Id)],
+                    {reply,{ok,maps:get(state_dir,S),public(N),Rows},
+                     S#{updates := Locks#{Id => {Caller,Ref}}}}
+            end;
+        _ -> {reply,{error,update_unavailable},S}
+    end;
+handle_call({release_update,Id},{Caller,_},#{updates := Locks} = S) ->
+    case maps:find(Id,Locks) of
+        {ok,{Caller,Ref}} ->
+            demonitor(Ref,[flush]),
+            {reply,ok,S#{updates := maps:remove(Id,Locks)}};
+        _ -> {reply,ok,S}
+    end;
+handle_call({request,Id,_,_,_},{Caller,_},#{updates := Locks} = S)
+  when is_map_key(Id,Locks), element(1,map_get(Id,Locks)) =/= Caller ->
+    {reply,{error,node_unavailable},S};
 handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
     Ed2kControl = case Msg of
         #{<<"action">> := Op} -> lists:member(Op,[<<"add_sources">>,<<"get_ed2k">>,<<"set_ed2k">>]);
@@ -170,8 +197,10 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
                      not is_map_key(choose_folder,N) orelse map_get(choose_folder,N) =/= true ->
             {reply,{error,unsupported},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"update">>,
-                     map_get(auto_update,N) =/= true orelse map_get(update_blocked,N) =/= false
-                     orelse map_get(tasks,N) =/= 0 ->
+                     map_get(auto_update,N) =/= true orelse map_get(update_ready,N) =/= true
+                     orelse (map_get(tasks,N) =/= 0 andalso
+                             (not is_map_key(local_queue,N) orelse map_get(local_queue,N) =/= true))
+                     orelse not is_map_key(Id,map_get(updates,S)) ->
             {reply,{error,update_unavailable},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
                      map_get(remove_files,N) =/= true ->
@@ -206,6 +235,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
                       map_get(<<"action">>,Msg) =:= <<"keep_both">>),
                      not is_map_key(collision,N) orelse map_get(collision,N) =/= true ->
             {reply,{error,collision_unavailable},S};
+        [{_,N}] when Type =:= task_start,is_map_key(<<"remember_credentials">>,map_get(<<"args">>,Msg)),
+                     not is_map_key(local_queue,N) orelse map_get(local_queue,N) =/= true ->
+            {reply,{error,headers_unavailable},S};
         [{_,N}] when Type =:= task_start,is_map_key(<<"http_headers">>,map_get(<<"args">>,Msg)),
                      not is_map_key(http_headers,N) orelse map_get(http_headers,N) =/= true ->
             {reply,{error,headers_unavailable},S};
@@ -225,6 +257,8 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
                     Pid ! {request,Type,maps:remove(delegated,Msg)},
                     Pending = case Msg of
                         #{parts := _} -> Msg#{parts := true};
+                        #{<<"args">> := #{<<"remember_credentials">> := true}} ->
+                            Msg#{<<"args">> := #{<<"remember_credentials">> => true}};
                         #{<<"args">> := #{<<"http_headers">> := _} = A} ->
                             Msg#{<<"args">> := A#{<<"http_headers">> := true}};
                         _ -> Msg
@@ -378,7 +412,8 @@ handle_info({'DOWN',Ref,process,Pid,_},S) ->
          store(offline(N)),
          event(<<"node_lost">>,N)
      end || {_,#{monitor := R,pid := P} = N} <- ets:tab2list(edl_fleet_nodes),R =:= Ref,P =:= Pid],
-    {noreply,disconnected(Pid,S)};
+    Locks = maps:filter(fun(_, {_,R}) -> R =/= Ref end,maps:get(updates,S)),
+    {noreply,disconnected(Pid,S#{updates := Locks})};
 handle_info(_,S) -> {noreply,S}.
 
 commit({join,Key},N,{Pid,_} = From,#{tokens := Tokens} = S) ->
@@ -388,7 +423,8 @@ commit({join,Key},N,{Pid,_} = From,#{tokens := Tokens} = S) ->
     end,
     Now = erlang:system_time(second),
     New = N#{pid => Pid,monitor => monitor(process,Pid),connected => true,
-             update_blocked => syncing,connected_at => Now,last_seen => Now},
+             update_ready => false,update_blocked => syncing,connected_at => Now,last_seen => Now},
+    ets:delete(edl_fleet_meta,{fresh,maps:get(id,N)}),
     ets:delete(edl_fleet_meta,{expected,maps:get(id,N)}),
     store(New),
     event(<<"node_joined">>,N),
@@ -664,16 +700,32 @@ frame(op_reply,#{<<"ref">> := R} = Reply,#{pid := Pid,id := Id} = N,#{requests :
             {reply,ok,finish(R,Result,S)};
         _ -> {reply,ok,S}
     end;
+frame(task_list,#{<<"tasks">> := Rows,<<"removed">> := Removed},#{id := Id,local_queue := true} = N,S) ->
+    Present = maps:from_keys([I || #{<<"id">> := I} <- Rows],true),
+    [begin
+         withdraw(Id,I),
+         ets:delete(edl_fleet_tasks,{Id,I}),
+         edl_events:notify(#{<<"type">> => <<"download_removed">>,<<"id">> => I,<<"node">> => Id})
+     end || I <- lists:usort(Removed), not is_map_key(I,Present),
+            [{_,D}] <- [ets:lookup(edl_fleet_tasks,{Id,I})],not is_map_key(placement,D)],
+    frame(task_list,Rows,N,S);
+frame(task_list,M,_,S) when is_map(M) -> {reply,error,S};
 frame(task_list,Rows,#{id := Id} = N,S) ->
     Present = maps:from_list([{I,H} || #{<<"id">> := I,<<"spec_digest">> := H} <- Rows]),
     Owned = owned(Id),
-    case not ets:member(edl_fleet_meta,{expected,Id}) andalso not maps:get(drained,N) of
+    case not maps:get(local_queue,N,false) andalso
+         not ets:member(edl_fleet_meta,{expected,Id}) andalso not maps:get(drained,N) of
         true ->
             Recover = [{I,H,Box} || {{_,I},#{digest := H,replay := Box} = Row} <- Owned,
                                      not maps:is_key(I,Present),edl_fleet_replay:active(Row)],
             self() ! {recover,maps:get(pid,N),Id,Recover};
         false -> ok
     end,
+    %% A matching digest proves identity, not that a cached pause or
+    %% running state is still current after a disconnected restart.
+    Fresh = maps:filter(fun(Task,H) -> maps:get(Task,Present,none) =:= H end,
+                        fresh_snapshots(Id)),
+    ets:insert(edl_fleet_meta,{{fresh,Id},Fresh}),
     ets:insert(edl_fleet_meta,{{expected,Id},Present}),
     [mark_lost(Key,D) || {{_,I} = Key,#{digest := H} = D} <- Owned,
                          maps:get(I,Present,undefined) =/= H],
@@ -714,8 +766,10 @@ snapshot(#{<<"id">> := Task} = D,#{id := Id} = N,Source) ->
     end,
     case {Source,Old} of
         {refresh,_} when Expected =/= Digest -> error;
-        {refresh,[{_,#{digest := Previous}}]} when Previous =/= Digest ->
-            %% A different destination requires an explicit new placement.
+        {refresh,[{_,#{digest := Previous} = Prior}]} when Previous =/= Digest,
+               not is_map_key(local_queue,N) orelse map_get(local_queue,N) =/= true orelse
+               is_map_key(placement,Prior) ->
+            %% A delegated or legacy assignment needs explicit placement.
             ok;
         _ ->
             case Old =/= [] orelse length(owned(Id)) < 256 of
@@ -728,7 +782,16 @@ snapshot(#{<<"id">> := Task} = D,#{id := Id} = N,Source) ->
                             end;
                         _ -> D
                     end,
-                    Saved = remember(Key,Row#{digest => Digest},Old,Source),
+                    Saved = case maps:get(local_queue,N,false) of
+                        true -> Row#{digest => Digest};
+                        false -> remember(Key,Row#{digest => Digest},Old,Source)
+                    end,
+                    case Source of
+                        refresh ->
+                            Fresh = fresh_snapshots(Id),
+                            ets:insert(edl_fleet_meta,{{fresh,Id},Fresh#{Task => Digest}});
+                        _ -> ok
+                    end,
                     ets:insert(edl_fleet_tasks,{Key,Saved}),
                     case {maps:get(<<"state">>,D),Old} of
                         {<<"error">>,[{_,#{<<"state">> := <<"error">>}}]} -> ok;
@@ -769,6 +832,12 @@ shared_entry(Node,Id,#{<<"dir">> := Dir,<<"name">> := Name}) ->
 
 owned(Id) -> ets:match_object(edl_fleet_tasks,{{Id,'_'},'_'}).
 
+fresh_snapshots(Id) ->
+    case ets:lookup(edl_fleet_meta,{fresh,Id}) of
+        [{_,Fresh}] -> Fresh;
+        [] -> #{}
+    end.
+
 recount(#{id := Id} = N) ->
     Rows = owned(Id),
     Active = [ok || {_,#{<<"state">> := V}} <- Rows,
@@ -779,13 +848,16 @@ recount(#{id := Id} = N) ->
         [{_,Present}] ->
             Known = maps:from_list([{Task,H} || {{_,Task},#{digest := H} = D} <- Rows,
                                         maps:get(<<"error">>,D,none) =/= <<"node_task_lost">>]),
-            case maps:with(maps:keys(Present),Known) =:= Present of
+            case maps:with(maps:keys(Present),Known) =:= Present andalso
+                 (not maps:get(local_queue,N,false) orelse fresh_snapshots(Id) =:= Present) of
                 true -> update_block(Rows,maps:get(paused_torrents,N,false));
                 false -> syncing
             end;
         [] -> syncing
     end,
-    store(N#{tasks := length(Active),update_blocked => Block}),
+    Ready = Block =/= syncing andalso edl_fleet_handoff:eligible(N,Rows),
+    store(N#{tasks := length(Active),update_ready => Ready,
+             update_blocked => case Ready of true -> false; false -> Block end}),
     ok.
 
 update_block([],_) -> false;

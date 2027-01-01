@@ -234,31 +234,45 @@ containers keep their environment until recreated.
 
 ### Install from Fleet
 
-Finish active downloads and seeding, or pause direct BitTorrent jobs on
-workers **already running v0.8.6 or newer**. Fleet reports
-`paused_torrents` when a worker supports that handoff. An older worker
-cannot preserve a paused download during its first upgrade. Finish it
-first, or keep its original source, note the destination, remove only
-the queue entry and add it again after the update. If an earlier update
-already left a missing torrent, open its details and supply the original
-torrent file. Recovery checks the info hash before reusing the worker
-and folder. The controller keeps bounded, encrypted destination hints
-for paused and missing direct torrents alongside its HTTP receipts.
-If the destination is unavailable, add the original source to the same
-worker and folder. The matching entry is replaced after a successful add.
+Use either update button when the worker is online, advertises
+`auto_update` and reports `update_ready=true`. Both buttons use the same
+inventory check. During synchronization `update_blocked` is `syncing`.
+Resolve a pending filename choice before updating. Session-only jobs
+such as a private request with unsaved headers or a delegated transfer
+also prevent a safe restart. The active count alone does not determine
+readiness.
 
-Both individual and bulk updates wait for the task inventory. The node
-field `update_blocked` reports `syncing`, `seeding`, `paused` (a paused
-job cannot be restored) or `false`. Active jobs still count toward `tasks`.
-The worker saves direct paused torrents and magnets just before restart.
-It encrypts their sources, destination, explicit peers, file priorities,
-upload count and rate limits in its state directory. The handoff is limited
-to 256 tasks and 64 MiB of encoded data. A failed save stops the update.
-The worker restores the jobs before its first inventory and keeps them
-paused until **Resume**. It rechecks pieces from disk and retrieves missing
-magnet metadata on resume. The checkpoint survives a failed trial and is
-removed after confirmation or rollback. This handoff applies to Fleet
-application updates. It does not cover arbitrary service restarts.
+From v0.8.14 workers advertise `local_queue`. Each worker saves its own
+running assignments and pauses them for the final installation step.
+If installation fails, it resumes them in place. On startup the engine
+restores the queue before connecting to Fleet. A manual pause survives
+both a restart and an update. A new version still needs to reconnect
+during its trial period or the launcher rolls it back.
+
+For the first upgrade of an older worker, the controller saves an
+encrypted handoff and resumes previously running jobs after reconnect.
+Keep the controller state intact during this migration.
+
+Workers with `paused_torrents` support can carry direct torrents and
+magnets across their first update. For an upgrade to v0.8.13 or later,
+Fleet can also reconstruct unfinished direct ed2k jobs from the file
+hash, name, size, folder and limits. The old worker has no durable list
+of manually added peers. It may need to discover sources again. A rollback
+to a version without an ed2k queue retains these migration details for
+the next upgrade attempt. Older builds cannot migrate an HTTP or FTP
+source that they never saved.
+
+A worker advertising `update_handoff` also restores its direct queue
+on a normal startup. Each encrypted queue record is limited to 32 MiB.
+Keep its key, partial data and protocol checkpoints together. The worker
+restores the selected output name, transfer limits, explicit sources
+and torrent file priorities. It verifies torrent pieces and ed2k parts,
+rechecks HTTP validators and requests an FTP restart offset when available.
+A job with a missing or damaged checkpoint does not prevent unrelated
+jobs from starting. For private HTTPS and FTPS downloads, review the
+[credential storage option](../README.md#private-https-downloads) before
+enabling recovery. The older paused torrent import format supports up
+to 256 jobs and 64 MiB in total.
 
 Select **Update available → Update worker**
 on a connected worker with `auto_update` enabled. The controller sends its
@@ -716,8 +730,12 @@ files and resume data alone. The worker cannot verify file ownership
 for a missing task, so remote deletion is unavailable.
 By default the control stores no source data.
 
-For automatic recovery set `EDL_FLEET_REPLAY_KEY_FILE` on the control
-before assigning tasks. Supply exactly 32 random bytes in a private file
+Workers with `local_queue` recover independently. Fleet accepts their
+current destinations and recent explicit removals on reconnect. A missing
+checkpoint alone never causes an automatic re-add on these workers.
+
+For older workers only, set `EDL_FLEET_REPLAY_KEY_FILE` on the control
+before assigning tasks to enable recovery of missing tasks. Supply exactly 32 random bytes in a private file
 outside the state directory. Keep it separate from backups of the ledger.
 An unreadable key or invalid size prevents startup. Rotating the key makes
 earlier entries unusable. The controller encrypts up to 256 active direct

@@ -16,7 +16,7 @@
     },
     "/api/fleet/nodes/{id}/update": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-      "post": {"summary":"Install the locally published worker release on an idle member",
+      "post": {"summary":"Install the published release on a ready worker and preserve its queue",
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["version"],"additionalProperties":false,"properties":{"version":{"type":"string"}}}}}},
         "responses":{"202":{"description":"Worker restarting"},"400":{"description":"Invalid request"},"404":{"description":"Missing member"},"409":{"description":"Update unavailable"},"503":{"description":"Worker offline"}}}
     },
@@ -202,7 +202,11 @@
           "server_attempts":{"type":"integer","minimum":0},"kad_state":{"enum":["off","active","bootstrapping","unavailable"]},"kad_contacts":{"type":"integer","minimum":0}}},
 
       "FleetSummary": {"type":"object","properties":{"enabled":{"type":"boolean"},"role":{"type":"string"},"nodes":{"type":"integer"},"connected_nodes":{"type":"integer"},"tokens":{"type":"integer"}}},
-      "FleetNode": {"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"labels":{"type":"object"},"connected":{"type":"boolean"},"drained":{"type":"boolean"},"revoked":{"type":"boolean"},"capacity":{"type":"integer"},"tasks":{"type":"integer"},"protocols":{"type":"array","items":{"type":"string"}}}},
+      "FleetNode": {"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"labels":{"type":"object"},"connected":{"type":"boolean"},"drained":{"type":"boolean"},"revoked":{"type":"boolean"},"capacity":{"type":"integer"},"tasks":{"type":"integer"},
+        "local_queue":{"type":"boolean","description":"Worker saves direct downloads locally and resumes them without Fleet."},
+        "auto_update":{"type":"boolean"},"update_ready":{"type":"boolean","description":"The current inventory is synchronized and eligible for an update."},
+        "update_blocked":{"oneOf":[{"const":false},{"enum":["syncing","paused","seeding"]}]},
+        "protocols":{"type":"array","items":{"type":"string"}}}},
       "FleetToken": {"type":"object","properties":{"id":{"type":"string"},"token":{"type":"string","writeOnly":false},"expires_at":{"type":"integer"}}},
       "Config": {
         "type": "object",
@@ -283,7 +287,8 @@
           "fetch_back": {"type":"boolean","description":"Only in transfer mode. Defaults to true."},
           "mirrors": {"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","format":"uri"},"description":"HTTP(S) mirror URLs without credentials"},
           "collision": {"type":"string","enum":["keep_both","overwrite","skip","ask"],"description":"New task file conflict policy. Omission retains legacy resume behavior."},
-          "http_headers": {"type":"object","writeOnly":true,"minProperties":1,"maxProperties":7,"additionalProperties":{"type":"string","minLength":1,"maxLength":16384,"pattern":"^[ -~]+$"},"description":"HTTPS GET only. Case-insensitive authorization (Bearer), cookie, accept, accept-language, user-agent, referer and origin. 16 KiB total. Requires an explicit node in control_only. Excluded from sharing and replay."},
+          "http_headers": {"type":"object","writeOnly":true,"minProperties":1,"maxProperties":7,"additionalProperties":{"type":"string","minLength":1,"maxLength":16384,"pattern":"^[ -~]+$"},"description":"HTTPS GET only. Case-insensitive authorization (Bearer), cookie, accept, accept-language, user-agent, referer and origin. 16 KiB total. Requires an explicit node in control_only. Excluded from sharing and controller replay. Kept in memory unless remember_credentials is true."},
+          "remember_credentials": {"type":"boolean","default":false,"writeOnly":true,"description":"Save credentials in the encrypted worker queue until removal. Direct HTTPS with http_headers or FTPS with login details only. Fleet requires a selected local_queue worker. No mirrors, sharing or delegation."},
           "connections": {"type":"integer","minimum":1,"maximum":16,"description":"Maximum parallel HTTP/HTTPS ranges"},
           "max_retries": {"type":"integer","minimum":0,"maximum":10,"description":"Retries per HTTP probe, stream or range. Zero disables retries."},
           "seed_to_fleet": {"type":"boolean","description":"Allow HTTP or checksummed FTP sharing with configured fleet peers"},
@@ -324,6 +329,7 @@
           "fetch_back": {"type":"boolean"},
           "delegated_to": {"type":["string","null"]},
           "delegate_mode": {"type":["string","null"]},
+          "restartable": {"type":"boolean","description":"Whether this HTTP or FTP job is eligible for automatic recovery from the worker queue."},
           "connection_limit": {"type":"integer","minimum":1,"maximum":16},
           "active_requests": {"type":"integer","minimum":0,"maximum":16},
           "retry_attempt": {"type":"integer","minimum":1,"maximum":10},

@@ -151,6 +151,9 @@ valid(snapshot,Data) -> summary(Data);
 valid(event,#{<<"type">> := Type, <<"id">> := Id}) ->
     task_id(Id) andalso lists:member(Type,[<<"download_added">>,<<"download_removed">>,
         <<"download_completed">>,<<"state_changed">>,<<"download_failed">>,<<"piece_verified">>]);
+valid(task_list,#{<<"tasks">> := Rows,<<"removed">> := Removed} = Inventory) ->
+    map_size(Inventory) =:= 2 andalso is_list(Rows) andalso valid(task_list,Rows) andalso
+        is_list(Removed) andalso length(Removed) =< 256 andalso lists:all(fun task_id/1,Removed);
 valid(task_list,Rows) when is_list(Rows),length(Rows) =< 256 ->
     lists:all(fun(#{<<"id">> := Id, <<"state">> := State, <<"bytes">> := B,
                     <<"spec_digest">> := Digest} = M) ->
@@ -198,6 +201,7 @@ summary(#{<<"id">> := Id, <<"protocol">> := P, <<"state">> := State} = M) ->
 summary(_) -> false.
 
 field(K,_) when K =:= <<"id">>; K =:= <<"protocol">>; K =:= <<"state">> -> true;
+field(<<"restartable">>,B) -> is_boolean(B);
 field(<<"collision">>,B) -> B =:= <<"ask">> orelse B =:= <<"skip">>;
 field(<<"dir">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
 field(<<"name">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
@@ -236,6 +240,8 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       install_method => reported(Hello,<<"install_method">>,[<<"native">>,<<"docker">>]),
                       platform => reported(Hello,<<"platform">>,[<<"windows">>,<<"macos">>,<<"linux">>]),
                       collision => maps:get(<<"collision">>,Hello,false) =:= true,
+                      local_queue => maps:get(<<"local_queue">>,Hello,false) =:= true,
+                      update_handoff => maps:get(<<"update_handoff">>,Hello,false) =:= true,
                       paused_torrents => maps:get(<<"paused_torrents">>,Hello,false) =:= true,
                       auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
                       host_filesystem => maps:get(<<"host_filesystem">>,Hello,false) =:= true,

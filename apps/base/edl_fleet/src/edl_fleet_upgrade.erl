@@ -26,7 +26,7 @@ newer(V,Old) ->
 
 push(Id,#{<<"version">> := V} = M) when map_size(M) =:= 1 ->
     case edl_fleet_registry:call({get,Id}) of
-        {ok,#{connected := true,auto_update := true,version := Old,tasks := 0,update_blocked := false}} ->
+        {ok,#{connected := true,auto_update := true,version := Old,update_ready := true}} ->
             case newer(V,Old) of
                 true -> publish(Id,V);
                 false -> {error,update_unavailable}
@@ -47,7 +47,8 @@ publish(Id,V) ->
                 {ok,B} = try file:read(F,?MAX+1) after file:close(F) end,
                 Hash = digest(B),
                 ok = verify(B,V,Hash),
-                send(Id,#{<<"version">> => V,<<"sha256">> => Hash,<<"size">> => byte_size(B)},B)
+                Info = #{<<"version">> => V,<<"sha256">> => Hash,<<"size">> => byte_size(B)},
+                edl_fleet_handoff:run(Id,V,fun() -> send(Id,Info,B) end)
             catch _:_ -> {error,update_unavailable}
             after global:del_lock(Lock,[node()]) end
     end.

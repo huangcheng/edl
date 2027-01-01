@@ -30,7 +30,7 @@ start_args(Type,Value,Opts) ->
         error -> HTTP
     end,
     Tuned = maps:fold(fun(Key,N,Acc) -> Acc#{atom_to_binary(Key) => N} end,
-                      Options,maps:with([connections,max_retries,http_headers,collision],Opts)),
+                      Options,maps:with([connections,max_retries,http_headers,remember_credentials,collision],Opts)),
     WithRole = case maps:get(fleet_role,Opts,undefined) of
         undefined -> Tuned;
         {Role,Id} -> Tuned#{<<"fleet_role">> => [atom_to_binary(Role),Id]}
@@ -230,7 +230,7 @@ snapshots() ->
 %% Avoid forwarding raw engine error terms or URLs containing credentials.
 summary(Row) ->
     D = edl_destination:report(Row),
-    Fields = [id,protocol,collision,name,dir,info_hash,state,progress,pieces,have,downloaded,uploaded,
+    Fields = [id,protocol,restartable,collision,name,dir,info_hash,state,progress,pieces,have,downloaded,uploaded,
               left,total_size,peers,fleet_peers,download_limit,upload_limit,announce_interval,
               metadata_size,metadata_pieces,metadata_have,info_hash_v2,parts,parts_have,
               upload_rate,download_rate,sources,chunks,mirrors,done,
@@ -242,6 +242,7 @@ summary(Row) ->
         _ -> M#{<<"meta_version">> => 2}
     end.
 
+value(B) when is_boolean(B) -> B;
 value(A) when is_atom(A) -> atom_to_binary(A);
 value(B) when is_binary(B) -> utf8(B);
 value(Map) when is_map(Map) -> maps:from_list([{atom_to_binary(K),V} || {K,V} <- maps:to_list(Map)]);

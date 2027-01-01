@@ -488,11 +488,18 @@ api_features(Port) ->
 
     ?assert(maps:is_key(<<"/api/fleet/nodes/{id}/fs">>, maps:get(<<"paths">>, OpenApi))),
     #{<<"components">> := #{<<"schemas">> := #{<<"AddDownload">> := #{<<"properties">> := Props}}}} = OpenApi,
+    ?assertMatch(#{<<"default">> := false,<<"writeOnly">> := true},maps:get(<<"remember_credentials">>,Props)),
+    Schemas = maps:get(<<"schemas">>,maps:get(<<"components">>,OpenApi)),
+    [begin
+         #{<<"properties">> := Fields} = maps:get(Schema,Schemas),
+         ?assertMatch(#{<<"type">> := <<"boolean">>},maps:get(Field,Fields))
+     end || {Schema,Field} <- [{<<"FleetNode">>,<<"local_queue">>},{<<"Download">>,<<"restartable">>}]],
     [?assert(maps:is_key(K,Props)) || K <- [<<"seed_to_fleet">>,<<"mirrors">>,<<"checksum">>,<<"node">>,<<"node_labels">>]],
     [begin
         Payload = json:encode(Fields#{url => <<"https://example.invalid/file">>}),
         {400,#{<<"error">> := _}} = post(Port,"/api/downloads","application/json",Payload,[])
-    end || Fields <- [#{seed_to_fleet => 1},#{mirrors => []},#{mirrors => [false]},#{mirrors => [<<"ftp://example.invalid/">>]},
+    end || Fields <- [#{remember_credentials => true},#{remember_credentials => 1},
+                      #{seed_to_fleet => 1},#{mirrors => []},#{mirrors => [false]},#{mirrors => [<<"ftp://example.invalid/">>]},
                       #{mirrors => lists:duplicate(9,<<"https://example.invalid/">>)},
                       #{checksum => <<"sha256:short">>},#{checksum => 123}]],
     %% Global config round-trip.

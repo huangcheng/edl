@@ -222,6 +222,15 @@ http_options_test() ->
     Start = edl_fleet_ops:start_args(<<"url">>,<<"https://example.invalid/file">>,Private),
     ?assertEqual({ok,Private},edl_http_chunks:options(Start)).
 
+queue_inventory_test() ->
+    I = edl_hex:encode(crypto:strong_rand_bytes(20)),
+    Inventory = #{<<"tasks">> => [],<<"removed">> => [I]},
+    {ok,Bin} = edl_fleet_wire:encode(task_list,Inventory),
+    ?assertMatch({ok,task_list,Inventory,<<>>},edl_fleet_wire:decode(Bin)),
+    [?assertEqual({error,invalid_payload},
+                  edl_fleet_wire:encode(task_list,Inventory#{<<"removed">> := Bad}))
+        || Bad <- [[<<"bad">>],lists:duplicate(257,I),#{},null]].
+
 replay_test() ->
     Key = crypto:strong_rand_bytes(32),
     Task = binary:copy(<<"b">>,40),
@@ -240,6 +249,7 @@ replay_test() ->
     <<B,Rest/binary>> = base64:decode(Box),
     ?assertEqual(error,edl_fleet_replay:open(Key,K,Digest,base64:encode(<<(B bxor 1),Rest/binary>>))),
     ?assertEqual(Row,edl_fleet_replay:seal(disabled,K,Row,Start)),
+    ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"remember_credentials">> => true})),
     ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"http_headers">> => #{}})),
     ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"torrent_size">> => 70000})),
     ?assertEqual(Row,edl_fleet_replay:seal(Key,K,Row,Start#{<<"fleet_role">> => []})),

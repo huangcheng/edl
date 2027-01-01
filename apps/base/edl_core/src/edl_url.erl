@@ -1,7 +1,33 @@
 %% Pure URL helpers shared by the engine and the protocol handlers.
 -module(edl_url).
 
--export([canonical/1, redact/1, scheme/1]).
+-export([canonical/1, redact/1, scheme/1, queue_options/2]).
+
+%% Only an explicit choice on a direct TLS transfer may retain login
+%% material. Never replay a delegated job as a direct request.
+queue_options(Url,Opts) ->
+    Keys = [filename,collision,checksum,seed_to_fleet,mirrors,connections,max_retries],
+    Direct = map_size(maps:with([tunnel,fetch_from,offer,fleet_role],Opts)) =:= 0,
+    Public = fun(U) ->
+        case uri_string:parse(U) of
+            M when is_map(M) -> not maps:is_key(userinfo,M);
+            _ -> false
+        end
+    end,
+    case Direct andalso not maps:is_key(http_headers,Opts) andalso
+         lists:all(Public,[Url|maps:get(mirrors,Opts,[])]) of
+        true -> maps:with(Keys,Opts);
+        false when Direct, map_get(remember_credentials,Opts) =:= true,
+                   not is_map_key(mirrors,Opts) ->
+            case {scheme(Url),maps:is_key(http_headers,Opts),Public(Url)} of
+                {{ok,<<"https">>},true,true} ->
+                    maps:with([remember_credentials,http_headers|Keys],Opts);
+                {{ok,<<"ftps">>},false,false} ->
+                    maps:with([remember_credentials|Keys],Opts);
+                _ -> undefined
+            end;
+        false -> undefined
+    end.
 
 %% Default ports per scheme; a canonical URL omits them.
 -define(DEFAULT_PORTS, #{<<"http">> => 80, <<"https">> => 443, <<"ftp">> => 21, <<"ftps">> => 21}).

@@ -41,6 +41,21 @@ valid_header(<<"cookie">>,V) -> binary:match(V,<<"=">>) =/= nomatch;
 valid_header(K,_) ->
     lists:member(K,[<<"accept">>,<<"accept-language">>,<<"user-agent">>,<<"referer">>,<<"origin">>]).
 
+options(#{<<"remember_credentials">> := true} = Map) ->
+    Url = maps:get(<<"url">>,Map,maps:get(<<"data">>,Map,undefined)),
+    case options(maps:remove(<<"remember_credentials">>,Map)) of
+        {ok,Base} when not is_map_key(<<"fleet_role">>,Map),not is_map_key(mirrors,Base),
+                       not is_map_key(<<"seed_to_fleet">>,Map) orelse map_get(<<"seed_to_fleet">>,Map) =:= false ->
+            Opts = Base#{remember_credentials => true,seed_to_fleet => false},
+            case is_binary(Url) andalso edl_url:queue_options(Url,Opts) of
+                #{remember_credentials := true} -> {ok,Opts};
+                _ -> {error,invalid_http_options}
+            end;
+        _ -> {error,invalid_http_options}
+    end;
+options(#{<<"remember_credentials">> := false} = Map) ->
+    options(maps:remove(<<"remember_credentials">>,Map));
+options(#{<<"remember_credentials">> := _}) -> {error,invalid_http_options};
 options(#{<<"http_headers">> := H} = Map) ->
     Url = maps:get(<<"url">>,Map,maps:get(<<"data">>,Map,undefined)),
     case request_headers(Url,H) of

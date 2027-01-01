@@ -203,7 +203,7 @@ handle_cast({partial, Owner, #{hash := Hash} = Entry}, #state{index = Index} = S
     end;
 handle_cast({withdraw, Owner, Hash}, #state{index = Index} = S) ->
     case maps:get(Hash,Index,undefined) of
-        #{owner := Owner, store := _} ->
+        #{owner := Owner} ->
             Next = owner(Hash,Owner,false,S),
             {noreply,withdraw(Hash,Next)};
         _ -> {noreply,S}

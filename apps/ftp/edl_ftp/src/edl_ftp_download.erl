@@ -12,7 +12,7 @@
 -behaviour(gen_server).
 
 -export([start_link/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3, format_status/1]).
 
 -include_lib("kernel/include/file.hrl").
 
@@ -22,6 +22,7 @@
 -record(state, {
     id :: binary(),
     url :: binary(),
+    queue_options = undefined,
     dir :: binary(),
     file :: binary(),
     collision = undefined,
@@ -41,21 +42,30 @@
 start_link(#{id := _Id, url := _Url, dir := _Dir, config := _Config, opts := _Opts} = Spec) ->
     gen_server:start_link(?MODULE, [Spec], []).
 
+format_status(Status) -> maps:without([state,message,reason,log],Status).
+
 init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
     process_flag(trap_exit, true),
+    process_flag(sensitive,true),
     case download_name(Url, Opts) of
         {ok, Name} ->
             File = filename:join(Dir, Name),
-            Down = maps:get(max_download_rate, Config, 0),
+            Saved = maps:get(restore_paused,Opts,#{}),
+            Down = maps:get(down,maps:get(limits,Saved,#{}),maps:get(max_download_rate, Config, 0)),
             S = #state{id = Id, url = Url, dir = Dir, file = File,
+                       queue_options = edl_url:queue_options(Url,Opts),
                        collision = maps:get(collision,Opts,undefined),
                        checksum = maps:get(checksum,Opts,undefined),
                        seed = maps:get(seed_to_fleet,Opts,true),
                        offer = maps:get(offer,Opts,undefined),
                        limits = #{down => Down},
                        down_limiter = edl_rate_limit:new(Down * 1024)},
-            self() ! start,
-            {ok, publish(S#state{status = downloading})};
+            case Saved of
+                #{state := _} -> {ok,publish(restored(S,Saved))};
+                _ ->
+                    self() ! start,
+                    {ok, publish(S#state{status = downloading})}
+            end;
         {error, Reason} ->
             {stop, Reason}
     end.
@@ -64,6 +74,23 @@ init([#{id := Id, url := Url, dir := Dir, config := Config, opts := Opts}]) ->
 %% Calls
 %%-----------------------------------------------------------------------------
 
+restored(S,#{state := completed,downloaded := D,size := Size,output_name := Name}) ->
+    true = edl_path:valid_component(Name),
+    S#state{status = completed,file = filename:join(S#state.dir,Name),downloaded = D,size = Size};
+restored(S,#{size := Size,downloaded := D}) ->
+    S#state{status = paused,downloaded = D,size = Size}.
+
+handle_call(queue_source,_,#state{queue_options = undefined} = S) ->
+    {reply,{error,unsupported},S};
+handle_call(queue_source,_,S) ->
+    Name = filename:basename(S#state.file),
+    Options = case S#state.collision of
+        undefined -> (maps:remove(collision,S#state.queue_options))#{filename => Name};
+        _ -> S#state.queue_options
+    end,
+    {reply,{ok,{url,S#state.url,[]},#{state => S#state.status,dir => S#state.dir,
+            limits => S#state.limits,options => Options,output_name => Name,
+            downloaded => S#state.downloaded,size => S#state.size}},S};
 handle_call(status, _From, S) ->
     {reply, status_map(S), S};
 handle_call(pause, _From, #state{status = Status} = S) when Status =:= completed;
@@ -120,6 +147,7 @@ handle_info(start, #state{status = downloading} = S) ->
 handle_info(start, S) ->
     {noreply, S};
 handle_info({ftp_output,Pid,File},#state{worker = Pid} = S) ->
+    gen_server:cast(edl_engine_queue,{refresh,S#state.id,self()}),
     {noreply,publish(S#state{file = File,collision = undefined})};
 handle_info({ftp_size, Pid, Size}, #state{worker = Pid,status = downloading} = S) ->
     %% announced before the first byte so total_size/progress are right
@@ -264,24 +292,29 @@ ftp_download(Host, Port, User, Pass, Path, #state{file = File} = State, Parent, 
     end.
 
 retrieve(Control,Remote,Host,File,Offset,Parent) ->
-    case Offset > 0 of
-        true ->
-            ok = cmd(Control, "REST " ++ integer_to_list(Offset)),
-            ok = expect(Control, 350);
-        false ->
-            ok
-    end,
     DataPort = passive(Control),
     {ok, {PeerAddr, _}} = peername(Control),
     {ok, Raw} = gen_tcp:connect(PeerAddr, DataPort,
                                  [family(PeerAddr), binary, {packet, raw}, {active, false}], 10000),
+    %% RFC 3659 section 5.3 requires REST immediately before RETR.
+    %% Only an explicit unsupported command permits a fresh transfer.
+    Start = case Offset of
+        0 -> 0;
+        _ ->
+            ok = cmd(Control, "REST " ++ integer_to_list(Offset)),
+            case expect(Control,350) of
+                ok -> Offset;
+                {error,{ftp_status,Code}} when Code =:= 500; Code =:= 502 -> 0;
+                {error,Reason} -> error(Reason)
+            end
+    end,
     ok = cmd(Control, "RETR " ++ binary_to_list(Remote)),
     ok = expect(Control, 150),
     Data = protect_data(Control, Raw, Host),
-    Bytes = try stream_data(Data, File, Offset, Parent)
+    Bytes = try stream_data(Data, File, Start, Parent)
             after close(Data) end,
     ok = expect(Control, 226),
-    Offset + Bytes.
+    Start + Bytes.
 
 %% SIZE alone cannot establish identity. A caller-supplied checksum
 %% supplies the validator for both static and managed fleet requests.
@@ -629,8 +662,8 @@ parse_url(Url) ->
         UserInfo = maps:get(userinfo, Parsed, <<"">>),
         {User, Pass} = case binary:split(UserInfo, <<":">>) of
             [U, P] -> {U, P};
-            [U] -> {U, <<>>};
-            [] -> {<<"anonymous">>, <<"anonymous@">>}
+            [U] when U =/= <<>> -> {U, <<>>};
+            [<<>>] -> {<<"anonymous">>, <<"anonymous@">>}
         end,
         {ok, Host, Port, User, Pass, Path}
     catch
@@ -666,6 +699,10 @@ filename_from_url(Url) ->
 
 %% Publish the snapshot; every status transition also reaches the event bus.
 publish(#state{status = Status, last_status = Last} = S) ->
+    case Status =/= Last andalso (Status =:= completed orelse Status =:= error) of
+        true -> gen_server:cast(edl_engine_queue,{refresh,S#state.id,self()});
+        false -> ok
+    end,
     case Last =:= undefined orelse Status =:= Last of
         true ->
             publish_only(S);
@@ -696,10 +733,11 @@ notify_state(S) ->
     S.
 
 status_map(#state{id = Id, url = Url, file = File, dir = Dir, status = Status,
-                  size = Size, downloaded = D, error = Error, limits = Limits}) ->
+                  size = Size, downloaded = D, error = Error, limits = Limits} = S) ->
     #{
         id => Id,
         protocol => ftp,
+        restartable => S#state.queue_options =/= undefined,
         name => filename:basename(File),
         dir => Dir,
         state => Status,
@@ -707,7 +745,10 @@ status_map(#state{id = Id, url = Url, file = File, dir = Dir, status = Status,
         downloaded => D,
         total_size => Size,
         left => erlang:max(0, Size - D),
-        url => edl_url:redact(Url),
+        url => case S#state.queue_options of
+            #{remember_credentials := true} -> <<>>;
+            _ -> edl_url:redact(Url)
+        end,
         download_limit => maps:get(down, Limits),
         error => Error
     }.

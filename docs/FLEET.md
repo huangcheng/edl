@@ -45,8 +45,9 @@ public discovery off. They also completed a separate ed2k fetch-back.
 The enrollment-only release check passed locally. It creates a fresh
 fleet, drains the member and checks its identity and drain setting after
 restart. The Windows job runs the same check. Its result is pending.
-The replay check restarts both roles with one active magnet and one
-completed task. Only the active magnet should be started again.
+The queue check restarts a member twice with the controller offline.
+It checks an active magnet moved to another directory, a manual pause,
+an explicit deletion, completed files and missing checkpoints.
 
 ## 1. Goals
 
@@ -194,16 +195,23 @@ both files as sensitive state. Restore requires the matching node, task,
 byte count and destination digest in the compact ledger. Missing or
 invalid history metadata leaves only the ordinary ledger entry.
 
-Remove an adopted task through the control API. A deletion made only on
-the member can appear as `node_task_lost` when the controller receives
-the next inventory. The FTPS release check waits for adoption, deletes
-through control and verifies that the task disappears.
+When both sides advertise `local_queue`, the worker restores direct jobs
+before connecting. Fleet waits for current snapshots before marking the
+worker ready for an update. An inventory and matching snapshot can replace
+a prior direct assignment at a different destination on that worker.
+Delegated placements retain their original checks.
+
+The worker records up to 256 recent explicit removals in an encrypted
+local journal. Re-adding an ID clears its removal. Fleet drops only absent
+direct entries on the reporting worker. An older member, a lost journal
+or an expired receipt can leave a missing history entry for manual review.
+The controller never creates a new job to fill a gap in a local queue.
 
 The compact record omits URLs, paths and metainfo. Placement metadata
 includes the executor and rule identity. Tunnel grants expire on control
 restart.
 
-**Optional recovery of active direct assignments.** The control accepts
+**Optional recovery for workers without `local_queue`.** The control accepts
 a private 32-byte random key through `EDL_FLEET_REPLAY_KEY_FILE`.
 The default is off. A successful direct start may add one authenticated,
 encrypted request to the control's checkpoint. The member inventory and
@@ -549,7 +557,7 @@ OpenAPI is updated; eunit asserts every route/method served by
 | `edl_fleet.seed_to_fleet` | `true` | `EDL_FLEET_SEED_TO_FLEET` | serve fleet peers |
 | `edl_fleet.peers` | `[]` | `EDL_FLEET_PEERS` | static-peer mode: `host:port@sha256:<fingerprint>,…`; empty = control-discovered peers only |
 | `edl_fleet.fetch_back` | `true` | `EDL_FLEET_FETCH_BACK` | default for transfer delegation |
-| `edl_fleet.replay_key_file` | unset | `EDL_FLEET_REPLAY_KEY_FILE` | controller-only 32-byte key file for opt-in direct task recovery |
+| `edl_fleet.replay_key_file` | unset | `EDL_FLEET_REPLAY_KEY_FILE` | controller-only 32-byte key file for opt-in legacy recovery |
 | `edl_fleet.egress_rules` | `[]` | `EDL_FLEET_EGRESS_RULES_FILE` | ordered delegation rules |
 
 All keys get sys.config defaults, README config-table rows and `EDL_*`
@@ -702,7 +710,7 @@ M11.2–M11.4.
 | `admitted` | 2 | control → node | `{session_id, heartbeat_interval, heartbeat_timeout}` |
 | `rejected` | 3 | control → node | `{reason}` |
 | `ping` / `pong` | 4 / 5 | both | empty |
-| `task_list` | 12 | node → control | `[{id, spec_digest, state, bytes}]` (empty in M11.1) |
+| `task_list` | 12 | node → control | inventory array or negotiated `{tasks, removed}` object |
 | `drain` / `undrain` | 13 / 14 | control → node | empty |
 | `error` | 17 | both | `{code, message}` |
 
@@ -733,6 +741,15 @@ connections and discovery counters, capped at 100 rows inside one
 control frame. The controller checks every returned field and discards
 the response after serving the request. No additional peer discovery or
 external connections are initiated. See the [REST API](../README.md#peer-networks).
+
+Workers from 0.8.14 advertise `local_queue` in hello. A controller
+supporting removal receipts advertises it in admitted. With mutual
+support, `task_list` can wrap the same inventory array in `tasks` and
+include up to 256 recently removed task IDs in `removed`, newest first.
+Receipts use the remaining frame space after the full inventory. Without
+negotiation the member sends the original array. A controller can send
+`remember_credentials: true` only to a worker with `local_queue` for an
+eligible [private transfer](../README.md#private-https-downloads).
 
 Workers from 0.7.0 advertise the optional boolean fields `http_headers`
 and `torrent_parts` in hello. Missing flags mean unsupported. Private
