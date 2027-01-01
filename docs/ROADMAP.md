@@ -585,6 +585,12 @@ protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
 
 **DHT (BEP-5 + BEP-42)**
 
+- Worker v0.8.15 follows [BEP-5](https://www.bittorrent.org/beps/bep_0005.html)
+  iterative lookup after cold DNS bootstrap. A bounded reserve replaces
+  failed candidates in the closest eight. Loopback tests cover a resolved
+  bootstrap and an unreachable set hiding the only peer source. The
+  [BEP-42](https://www.bittorrent.org/beps/bep_0042.html) contact checks
+  and private torrent exclusions remain in force.
 - Public downloads with free peer slots keep their discovery retry active
   when connected peers withhold data. Requested blocks and verified pieces
   reset the backoff. A loopback tracker test covers both an empty swarm

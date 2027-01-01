@@ -30,6 +30,9 @@
 
 -define(ALPHA, 3).
 -define(K, 8).
+%% Keep a bounded reserve behind the BEP-5 closest-node search window.
+-define(CANDIDATES, 3 * ?K).
+-define(QUERY_BUDGET, 128).
 -define(TX_TIMEOUT, 2000).
 -define(LOOKUP_TIMEOUT, 30000).
 -define(MAX_TRANSACTIONS, 128).
@@ -470,7 +473,7 @@ handle_remote_error(Tid, Ip, Addr, Port, #state{transactions = Txs} = S) ->
             S1 = learn_ip(Ip, {Addr, Port}, S#state{transactions = maps:remove(Tid, Txs)}),
             case Tx of
                 #{kind := lookup, ref := Ref} ->
-                    lookup_answer(Ref, {maps:get(id, Tx, undefined), Addr, Port}, undefined, [], [], S1);
+                    lookup_failed(Ref, Addr, Port, S1);
                 #{kind := ping_bucket, bucket := Bucket} ->
                     %% the oldest entry answered, so it keeps its slot
                     S1#state{candidates = maps:remove(Bucket, S1#state.candidates)};
@@ -601,7 +604,7 @@ tx_failed(#{kind := Kind, to := {Addr, Port}} = Tx, S) ->
          end,
     case Kind of
         lookup ->
-            lookup_answer(maps:get(ref, Tx), {maps:get(id, Tx, undefined), Addr, Port}, undefined, [], [], S1);
+            lookup_failed(maps:get(ref, Tx), Addr, Port, S1);
         ping_bucket ->
             ping_failed(maps:get(bucket, Tx), maps:get(id, Tx), S1);
         _ ->
@@ -673,12 +676,12 @@ start_lookup(Kind, Target, Extra, #state{lookups = Lookups, table = T, bootstrap
         true ->
             Ref = make_ref(),
             %% table entries carry a timestamp; the shortlist wants {Id, Addr, Port}
-            Known = [{Id, A, P} || {Id, A, P, _} <- edl_bt_dht_table:closest(T, Target, ?K)],
+            Known = [{Id, A, P} || {Id, A, P, _} <- edl_bt_dht_table:closest(T, Target, ?CANDIDATES)],
             %% with a thin table the bootstrap routers join the shortlist
             %% as id-less entries, queried first
             Routers = [{undefined, A, P} || {A, P} <- Addrs, not lists:keymember(A, 2, Known)],
             Shortlist = case length(Known) < ?K of
-                            true -> Routers ++ Known;
+                            true -> lists:sublist(Routers ++ Known, ?CANDIDATES);
                             false -> Known
                         end,
             L = #lookup{ref = Ref, kind = Kind, target = Target,
@@ -690,15 +693,15 @@ start_lookup(Kind, Target, Extra, #state{lookups = Lookups, table = T, bootstrap
             {ok, Ref, S#state{lookups = maps:put(Ref, L, Lookups)}}
     end.
 
-%% Keeps α queries in flight to the closest unqueried entries; the lookup
-%% ends when every entry of the shortlist has been queried.
+%% Query the K closest candidates with at most alpha in flight. Only
+%% failures bring farther reserves into the search window.
 lookup_step(Ref, #state{lookups = Lookups} = S) ->
     case maps:find(Ref, Lookups) of
         error ->
             S;
         {ok, #lookup{shortlist = SL, queried = Q, inflight = N} = L} ->
-            Unqueried = [E || {_, A, P} = E <- SL, not maps:is_key({A, P}, Q)],
-            {Send, _} = take(?ALPHA - N, Unqueried),
+            Unqueried = [E || {_, A, P} = E <- lists:sublist(SL, ?K), not maps:is_key({A, P}, Q)],
+            {Send, _} = take(min(?ALPHA - N, ?QUERY_BUDGET - map_size(Q)), Unqueried),
             case Send =:= [] andalso N =:= 0 of
                 true ->
                     finish_lookup(L, S);
@@ -730,13 +733,25 @@ send_lookup_query(#lookup{ref = Ref, kind = Kind, target = Target, info_hash = I
     Queried = maps:put({Addr, Port}, true, L#lookup.queried),
     case send_query(Query, Addr, Port, #{kind => lookup, ref => Ref, id => EntryId}, S) of
         {error, S2} ->
-            {L#lookup{queried = Queried}, S2};
+            {(drop_candidate(L, Addr, Port))#lookup{queried = Queried}, S2};
         {_, S2} ->
             {L#lookup{queried = Queried, inflight = L#lookup.inflight + 1}, S2}
     end.
 
-%% One node answered (or went silent): its values, its token and its
-%% closer nodes merge into the lookup; the step continues.
+drop_candidate(#lookup{shortlist = SL} = L, Addr, Port) ->
+    L#lookup{shortlist = [E || {_, A, P} = E <- SL, {A, P} =/= {Addr, Port}]}.
+
+lookup_failed(Ref, Addr, Port, #state{lookups = Lookups} = S) ->
+    case maps:find(Ref, Lookups) of
+        error -> S;
+        {ok, L} ->
+            L1 = drop_candidate(L#lookup{inflight = L#lookup.inflight - 1}, Addr, Port),
+            lookup_step(Ref, S#state{lookups = Lookups#{Ref := L1}})
+    end.
+
+%% Replace the provisional router entry with its actual ID. Otherwise a
+%% router with unknown distance permanently outranks every closer referral.
+
 lookup_answer(Ref, {Id, Addr, Port}, Token, Peers, Nodes, #state{lookups = Lookups} = S) ->
     case maps:find(Ref, Lookups) of
         error ->
@@ -746,10 +761,16 @@ lookup_answer(Ref, {Id, Addr, Port}, Token, Peers, Nodes, #state{lookups = Looku
                           undefined -> L#lookup.tokened;
                           _ -> lists:sublist(lists:usort([{Id, Addr, Port, Token} | L#lookup.tokened]), 2 * ?K)
                       end,
+            Remaining = (drop_candidate(L, Addr, Port))#lookup.shortlist,
+            Fresh = [Entry || {_, A, P} = Entry <- Nodes, not is_map_key({A, P}, L#lookup.queried)],
+            Candidates = case Id =/= S#state.id andalso compliant(Id, Addr) of
+                true -> [{Id, Addr, Port} | Remaining];
+                false -> Remaining
+            end,
             L1 = L#lookup{inflight = L#lookup.inflight - 1,
                           peers = merge_peers(L#lookup.peers, Peers),
                           tokened = Tokened,
-                          shortlist = merge_nodes(L#lookup.shortlist, Nodes, Target, S#state.id, Addr, Port)},
+                          shortlist = merge_nodes(Candidates, Fresh, Target, S#state.id, Addr, Port)},
             lookup_step(Ref, S#state{lookups = maps:put(Ref, L1, Lookups)})
     end.
 
@@ -758,14 +779,14 @@ merge_peers(Existing, Peers) ->
     lists:sublist(lists:usort(Existing ++ Fresh), ?MAX_PEERS_PER_HASH).
 
 %% Untrusted node lists: our own ID, the responder, dead ports and IDs
-%% that do not belong to their address (BEP-42) are dropped; the K
+%% that do not belong to their address (BEP-42) are dropped; only the
 %% closest distinct addresses to the target survive.
 merge_nodes(Shortlist, Nodes, Target, OwnId, FromAddr, FromPort) ->
     Fresh = [{Id, A, P} || {Id, A, P} <- Nodes, Id =/= OwnId, P > 0,
                            tuple_size(A) =:= tuple_size(FromAddr),
                            {A, P} =/= {FromAddr, FromPort}, compliant(Id, A)],
     Sorted = lists:sort([{distance(Id, Target), Id, A, P} || {Id, A, P} <- Shortlist ++ Fresh]),
-    [E || E <- uniq_addrs(Sorted, #{}, ?K)].
+    [E || E <- uniq_addrs(Sorted, #{}, ?CANDIDATES)].
 
 distance(undefined, _Target) -> -1;
 distance(Id, Target) -> edl_bt_krpc:distance(Id, Target).
@@ -913,6 +934,9 @@ on_bootstrap(#state{bootstrap = Bootstrap, bootstrap_addrs = Addrs0, resolver_re
                  S1#state{resolver_ref = ResolverRef}
          end,
     S3 = lists:foldl(fun({A, P}, Acc) -> ping(A, P, Acc) end, S2, Addrs0),
+    bootstrap_lookup(S3).
+
+bootstrap_lookup(S3) ->
     case start_lookup(find_node, S3#state.id, #{}, S3) of
         {ok, Ref, S4} -> lookup_step(Ref, S4);
         {error, busy} -> S3
@@ -941,7 +965,15 @@ on_bootstrap_resolved(Results, #state{resolver_ref = Ref, bootstrap = Bootstrap}
                        (_, Acc) ->
                             Acc
                     end, {[], S#state{resolver_ref = undefined}}, Results),
-    S1#state{bootstrap_addrs = lists:usort(Found ++ S1#state.bootstrap_addrs)}.
+    Previous = S1#state.bootstrap_addrs,
+    Resolved = lists:usort(Found),
+    S2 = S1#state{bootstrap_addrs = lists:sublist(lists:usort(Resolved ++ Previous), ?CANDIDATES)},
+    %% Cold-start DNS completes after the initial (often empty) find_node.
+    %% A ping alone cannot supply the router's closer contacts.
+    case Resolved -- Previous of
+        [] -> S2;
+        _ -> bootstrap_lookup(S2)
+    end.
 
 %% Periodic maintenance: rotate the token secret (the previous one stays
 %% valid), expire announced peers, refresh one idle bucket and re-bootstrap

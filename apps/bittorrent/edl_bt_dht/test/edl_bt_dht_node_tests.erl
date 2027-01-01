@@ -143,7 +143,45 @@ node_test_() ->
     [?NET_TEST(t_ipv6), ?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_withdraw), ?NET_TEST(t_token),
      ?NET_TEST(t_spoofed_source), ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence),
      ?NET_TEST(t_port_publish), ?NET_TEST(t_learn_ip),
+     ?NET_TEST(t_dns_bootstrap), ?NET_TEST(t_lookup_reserve),
      ?NET_TEST(t_busy), ?NET_TEST(t_status)].
+
+%% A resolved router must receive find_node while the table is cold.
+t_dns_bootstrap() ->
+    {ok, Local} = inet:getaddr("localhost", inet),
+    {Sock, Port} = raw(),
+    A = start(edl_dht_test_a, [{list_to_binary(inet:ntoa(Local)), Port}]),
+    try
+        {ok, _, {query, _, {ping, _}}} = recv_any(Sock),
+        {ok, _, {query, _, {find_node, Id, Id}}} = recv_any(Sock)
+    after stop(A), gen_udp:close(Sock), cleanup() end.
+
+%% The closest responder knows eight contacts. Seven time out. The eighth
+%% starts outside the K-nearest window and is the only source of a peer.
+t_lookup_reserve() ->
+    {ok, Local} = inet:getaddr("localhost", inet),
+    A = start(edl_dht_test_a, [], #{tx_timeout => 70}),
+    {Router, _} = raw(),
+    Others = [raw() || _ <- lists:seq(1, 8)],
+    try
+        Port = maps:get(port, status(A)),
+        {ok, _} = ask(Router, Port, <<"hi">>, {ping, ?ID(1)}),
+        ok = edl_bt_dht_node:announce(A, ?IH, undefined, self()),
+        {ok, Port, {query, Tid, {get_peers, _, ?IH}}} = recv_any(Router),
+        Nodes = [{?ID(I), Local, P} || {I, {_, P}} <- lists:enumerate(2, Others)],
+        Reply = edl_bt_krpc:encode({response, Tid, {get_peers, ?ID(1), <<"r">>, [], Nodes}}),
+        ok = gen_udp:send(Router, Local, Port, Reply),
+        {Last, LastPort} = lists:last(Others),
+        {ok, Port, {query, LastTid, {get_peers, _, ?IH}}} = recv_any(Last),
+        Peer = {Local, LastPort},
+        Found = edl_bt_krpc:encode({response, LastTid, {get_peers, ?ID(9), <<"p">>, [Peer], []}}),
+        ok = gen_udp:send(Last, Local, Port, Found),
+        receive {dht_peers, ?IH, Peers} -> ?assertEqual([Peer], Peers)
+        after 4000 -> error(no_lookup_result) end
+    after
+        stop(A), gen_udp:close(Router),
+        [gen_udp:close(Sock) || {Sock, _} <- Others], cleanup()
+    end.
 
 %% Bootstrap, get_peers, announce_peer with the tokens the looked-up nodes
 %% handed out, and a later lookup that finds the announcing peer.

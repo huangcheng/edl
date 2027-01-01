@@ -226,6 +226,12 @@ public torrent's **Peer network** view to check DHT. Discovery uses UDP
 and may take time to find peers. Known private torrents keep DHT and peer
 exchange off. A control-only server never starts the peer network.
 
+From v0.8.15 the worker requests routing contacts as soon as bootstrap
+names resolve. Each lookup keeps up to 24 candidates and tries alternatives
+when one of the nearest eight fails. The limit is three concurrent queries
+and 128 candidate endpoints per lookup. This helps when some contacts are
+offline. A reachable peer with the requested data is still required.
+
 To opt out on a native worker, set `{native_dht, false}` in the
 `edl_engine` section of its local `worker.config` before startup.
 Native launchers clear inherited daemon environment variables. Docker
