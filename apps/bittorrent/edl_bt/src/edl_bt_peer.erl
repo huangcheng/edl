@@ -152,7 +152,6 @@ handle_info(_Other, S) ->
 
 %% A failed negotiation always discards the whole stream. Only enabled
 %% permits a new plaintext connection after all MSE attempts fail.
-dial([],_) -> {error,handshake_failed};
 dial([{Transport,Method}|More],#{addr := Addr,info_hash := H,peer_id := Id,reserved := R} = Spec) ->
     case open(Transport,Addr) of
         {ok,Sock} ->
@@ -175,10 +174,17 @@ dial([{Transport,Method}|More],#{addr := Addr,info_hash := H,peer_id := Id,reser
             end,
             case Result of
                 {ok,_,_,_} -> Result;
-                _ -> edl_bt_socket:close(Sock),dial(More,Spec)
+                {error,Why} ->
+                    edl_bt_socket:close(Sock),
+                    retry_dial(More,Spec,{handshake,Why})
             end;
-        {error,_} -> dial(More,Spec)
+        {error,Why} -> retry_dial(More,Spec,Why)
     end.
+
+%% Keep the final cause across transport and encryption fallback. Only
+%% the torrent's fixed set of counters can leave the worker.
+retry_dial([],_,Reason) -> {error,Reason};
+retry_dial(More,Spec,_) -> dial(More,Spec).
 
 open({fleet,Hash},Addr) ->
     try

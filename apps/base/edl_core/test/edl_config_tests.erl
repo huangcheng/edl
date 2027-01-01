@@ -81,6 +81,7 @@ ed2k_env_test() ->
 env_precedence_test() ->
     Bindings = [{"EDL_MCP_ENABLED",edl_mcp,enabled,"true",false,true},
                 {"EDL_MCP_MAX_SUBSCRIPTIONS",edl_mcp,max_subscriptions,"3",10,3},
+                {"EDL_BT_FAST_RESUME",edl_bt,fast_resume,"false",true,false},
                 {"EDL_BT_UTP",edl_bt,utp,"true",false,true},
                 {"EDL_ENCRYPTION",edl_engine,encryption,"required",disabled,required},
                 {"EDL_DHT_IPV6",edl_dht,ipv6,"false",true,false},

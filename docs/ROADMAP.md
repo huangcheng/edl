@@ -152,6 +152,44 @@ fallback, honoring the peer cap and retry cooldown. Clear the list on
 pause, completion or hybrid fallback. Private and unclassified swarms do
 not retain spare addresses (BEP-27).
 
+### BitTorrent reliability lab
+
+The 0.8.10 worker adds these M3 and M7 regression checks.
+
+- BEP-3 scheduling releases abandoned reservations on disconnect, choke,
+  timeout and rejection. A disjoint replacement peer can use a slot even
+  when all six old pieces are incomplete. BEP-6 response tracking survives
+  a choke. The adaptive queue respects BEP-10 `reqq`, configured rate
+  limits and the existing 32-request bound.
+- One idle public peer can rotate per sweep at capacity. The worker
+  retains active uploads, pending requests, Fleet streams and private
+  connections. Older Fleet controllers receive the original response.
+- Fast resume uses the existing authenticated checkpoint format in the
+  shared core. Storage workers bind the bitmap to the torrent, file
+  layout, file stamps and content samples. Cache misses use full
+  verification. The legacy ownership migration always hashes the data.
+
+The optional lab uses test-only packages in a disposable image. It compares
+three clients against the same generated private torrent, local tracker
+and libtorrent seeder. The container needs an internal bridge for comparison
+because Transmission rejects loopback peers. No ports are published.
+
+```sh
+docker build -f packaging/bt-lab.Dockerfile -t edl-bt-lab .
+network=$(docker network create --internal edl-bt-comparison)
+docker run --rm --network "$network" -e BT_LAB_BRIDGE=1 --memory 1g --cpus 2 edl-bt-lab --rounds 3 --mib 64 --limit 4
+docker network rm "$network"
+docker run --network none --memory 1g --cpus 1 edl-bt-lab --seconds 86400 --mib 16 --limit 2 --hold 90
+```
+
+Each timed transfer ends when the output digest matches. The reported
+median includes peer setup from the first tracker contact. This controlled
+test measures completion on a single local seed. Public swarms can have
+very different latency, reachability and upload limits. Endurance cycles
+alternate pause/resume, restart with checkpoint validation, and seed
+disconnection. The process checks the bytes again after the seeding hold.
+Only an exit status of zero with the final endurance summary counts as a pass.
+
 **5. Concurrency debts (must land in M3)** (✅ landed: async hash check, ETS status snapshots, session re-adoption, announce monitoring, batched peer messages)
 
 - `edl_bt_torrent:init/1` returns immediately; the storage worker runs the
@@ -523,6 +561,12 @@ protocol layer so `{"url": ...}` works for HTTP, HTTPS, FTP, FTPS and ed2k.
 
 **DHT (BEP-5 + BEP-42)**
 
+- Public downloads with free peer slots keep their discovery retry active
+  when connected peers withhold data. Requested blocks and verified pieces
+  reset the backoff. A loopback tracker test covers both an empty swarm
+  and a connected, choking peer. The large-torrent picker compares rarity
+  using byte-indexed bitmaps and stops counting missing blocks once the
+  endgame threshold is exceeded.
 - Worker v0.8.9 retries discovery for a public download with no peers.
   BEP-3 permits a request for more peers between regular tracker announces.
   The worker observes the minimum interval, backs off, and uses BEP-5

@@ -211,6 +211,15 @@
               "dht_peers":{"type":["integer","null"],"minimum":0,"description":"Addresses returned in the latest DHT lookup across both address families"},
               "attempts":{"type":"integer","minimum":0,"description":"Outbound connection attempts"},
               "handshake_failures":{"type":"integer","minimum":0,"description":"Outbound attempts ending before handshake completion"},
+              "rotations":{"type":"integer","minimum":0,"description":"Idle public connections retired to free slots"},
+              "failures":{"type":"object","additionalProperties":false,
+                "description":"Final cause of each outbound failure before peer readiness",
+                "required":["timeout","refused","unreachable","closed","protocol","other"],
+                "properties":{
+                  "timeout":{"type":"integer","minimum":0},"refused":{"type":"integer","minimum":0},
+                  "unreachable":{"type":"integer","minimum":0},"closed":{"type":"integer","minimum":0},
+                  "protocol":{"type":"integer","minimum":0},"other":{"type":"integer","minimum":0}
+                }},
               "next_retry":{"type":["integer","null"],"minimum":0,"description":"Seconds before an early peer discovery retry is eligible"}
             }
           },

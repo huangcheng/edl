@@ -190,6 +190,9 @@ start(<<"magnet">>,Data,Opts) -> edl_engine:add_magnet(Data,Opts);
 start(<<"torrent">>,Data,Opts) -> edl_engine:add(base64:decode(Data),Opts).
 
 %% Older controllers require an exact set of response keys.
+network_reply(#{<<"failure_counts">> := true},Result) -> Result;
+network_reply(#{<<"discovery">> := true},{ok,#{discovery := D} = View}) ->
+    {ok,View#{discovery := maps:without([failures,rotations],D)}};
 network_reply(#{<<"discovery">> := true},Result) -> Result;
 network_reply(_,{ok,View}) -> {ok,maps:remove(discovery,View)};
 network_reply(_,Error) -> Error.
@@ -323,10 +326,19 @@ valid_network(#{<<"protocol">> := Proto,<<"rows">> := Rows,<<"total">> := Total,
 valid_network(_,_) -> false.
 
 valid_discovery(<<"bittorrent">>,#{<<"discovery">> := D}) when is_map(D) ->
-    valid_metrics(D,[<<"tracker_peers">>,<<"dht_peers">>,<<"attempts">>,
+    valid_metrics(maps:without([<<"failures">>,<<"rotations">>],D),
+                  [<<"tracker_peers">>,<<"dht_peers">>,<<"attempts">>,
                      <<"handshake_failures">>,<<"next_retry">>]) andalso
-        maps:get(<<"handshake_failures">>,D) =< maps:get(<<"attempts">>,D);
+        maps:get(<<"handshake_failures">>,D) =< maps:get(<<"attempts">>,D)
+        andalso valid_failures(D);
 valid_discovery(_,View) -> not maps:is_key(<<"discovery">>,View).
+
+valid_failures(#{<<"failures">> := F,<<"rotations">> := N,<<"handshake_failures">> := Total})
+  when is_map(F) ->
+    metric(<<"rotations">>,N) andalso
+    valid_metrics(F,[<<"timeout">>,<<"refused">>,<<"unreachable">>,<<"closed">>,<<"protocol">>,<<"other">>])
+    andalso lists:sum(maps:values(F)) =:= Total;
+valid_failures(D) -> not (is_map_key(<<"failures">>,D) orelse is_map_key(<<"rotations">>,D)).
 
 valid_peer(Proto,#{<<"ip">> := IP,<<"client">> := Client,
                    <<"available">> := Have,<<"units">> := Total,<<"transport">> := Transport} = Row,

@@ -1,5 +1,6 @@
 _build/
 _checkouts/
+/state/bt-resume/
 deps/
 *.beam
 erl_crash.dump

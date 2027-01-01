@@ -84,6 +84,10 @@ mesh() ->
                     timer:sleep(1100),
                     rejected(C#{address := {"localhost",NewPort},token := Expiring},<<"expired_token">>),
                     silent_member(B#{address := {"localhost",NewPort}}),
+                    %% This fixture deliberately sets a one-second expiry. Mint
+                    %% at the start of the tick so a boundary cannot expire the
+                    %% fresh join during the TLS handshake.
+                    timer:sleep(1000 - erlang:system_time(millisecond) rem 1000),
                     %% Revocation persists but frees one configured enrollment slot.
                     {ok,#{token := Fresh}} = edl_fleet_registry:call(mint),
                     {ok,PC} = edl_fleet_node:start_link(C#{address := {"localhost",NewPort},token := Fresh}),
@@ -405,6 +409,12 @@ peer_network_reply_test() ->
     D = #{tracker_peers => 5,dht_peers => null,attempts => 5,handshake_failures => 4,next_retry => 42},
     ?assertMatch({ok,_},Unpack(BT)),
     ?assertMatch({ok,#{<<"discovery">> := #{<<"attempts">> := 5}}},Unpack(BT#{discovery => D})),
+    Counts = #{timeout => 1,refused => 1,unreachable => 1,closed => 1,protocol => 0,other => 0},
+    Extended = D#{failures => Counts,rotations => 2},
+    ?assertMatch({ok,#{<<"discovery">> := #{<<"rotations">> := 2}}},Unpack(BT#{discovery => Extended})),
+    [?assertEqual({error,node_unavailable},Unpack(BT#{discovery => Invalid})) ||
+        Invalid <- [Extended#{rotations => -1},Extended#{failures => Counts#{timeout => 2}},
+                    Extended#{failures => Counts#{arbitrary => 0}},D#{rotations => 1}]],
     ?assertEqual({error,node_unavailable},Unpack(View#{discovery => D})),
     [?assertEqual({error,node_unavailable},Unpack(BT#{discovery => Bad})) ||
         Bad <- [D#{attempts => -1},D#{handshake_failures => 6},D#{raw => <<"hidden">>},null]],

@@ -23,7 +23,7 @@
 %% multi-file torrent cannot exhaust the process fd limit.
 -module(edl_bt_storage).
 
--export([close/1, create_layout/1, new/2, read_block/4, read_block_cached/4, read_block_zero_fill/4,
+-export([close/1, create_layout/1, new/2, touched/2, read_block/4, read_block_cached/4, read_block_zero_fill/4,
          read_piece/2, write_piece/3]).
 
 -define(MAX_FDS, 64).
@@ -147,6 +147,10 @@ piece_range(#{metainfo := MI}, Index) ->
         false ->
             {error, {bad_piece_index, Index}}
     end.
+
+touched(State, Index) ->
+    {ok,Off,Size} = piece_range(State,Index),
+    [I || {I,_,_,_} <- slices_range(State,Off,Off+Size)].
 
 %% Pieces may span file boundaries; compute the overlapping file slices in
 %% file order. Element: {FileIdx, FileOffset, DataOffset, Length}.

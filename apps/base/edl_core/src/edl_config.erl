@@ -44,6 +44,7 @@ apply() ->
         {edl_engine, http_connections, "EDL_HTTP_CONNECTIONS", fun to_int/1},
         {edl_engine, https_ca_file, "EDL_HTTPS_CA_FILE", fun to_bin/1},
         {edl_ftp, starttls, "EDL_FTP_STARTTLS", fun to_bool/1},
+        {edl_bt, fast_resume, "EDL_BT_FAST_RESUME", fun to_bool/1},
         {edl_bt, utp, "EDL_BT_UTP", fun to_bool/1},
         {edl_bt, listen_ipv6, "EDL_BT_LISTEN_IPV6", fun to_bool/1},
         {edl_bt, web_seeds, "EDL_BT_WEB_SEEDS", fun to_bool/1},

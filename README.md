@@ -217,7 +217,7 @@ Environment variables override these at startup: `EDL_DOWNLOAD_DIR`,
 `EDL_ED2K_KAD_BUDDY`, `EDL_ED2K_SECURE_IDENT_FILE`,
 `EDL_ED2K_KAD_KEYWORDS`, `EDL_ED2K_KAD_BOOTSTRAP` (both ed2k endpoint lists
 use comma-separated `host:port` entries),
-`EDL_DHT_ENABLED`, `EDL_DHT_IPV6`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
+`EDL_BT_FAST_RESUME`, `EDL_DHT_ENABLED`, `EDL_DHT_IPV6`, `EDL_DHT_PORT`, `EDL_DHT_EXTERNAL_IP`,
 `EDL_DHT_BOOTSTRAP` (comma-separated `host:port` or `[IPv6]:port`),
 `EDL_API_IP`, `EDL_API_PORT`, `EDL_API_HOST_CHECK`,
 `EDL_API_ALLOWED_HOSTS` (comma-separated), `EDL_API_TOKEN`,
@@ -228,12 +228,13 @@ remote-console usage.
 ### Peer networks
 
 Open **Download details → Peer network** for BitTorrent or ed2k.
-On public torrents, worker v0.8.9 keeps up to 50 unused tracker addresses
-and 50 DHT addresses. If no peers remain, it looks again after about
-one minute, then backs off to five minutes. It respects tracker minimum
-intervals and uses the torrent's existing trackers. Extra DHT lookups
-do not publish extra announcements. Private torrents keep their existing
-tracker policy.
+On public torrents, the worker keeps up to 50 unused tracker addresses
+and 50 DHT addresses. With room for more peers, it searches again after
+about a minute without a requested block or a verified piece. This also
+covers connected peers that keep the worker choked. Repeated searches
+back off to five minutes. The worker respects tracker minimum intervals
+and uses the torrent's existing trackers. Extra DHT lookups do not publish
+extra announcements. Private torrents keep their existing tracker policy.
 
 The optional BitTorrent `discovery` object includes `tracker_peers` and
 `dht_peers` (addresses returned by each source, null before a response),
@@ -241,6 +242,21 @@ The optional BitTorrent `discovery` object includes `tracker_peers` and
 handshake completion since start or resume), and `next_retry` (seconds
 until the next early search is eligible, null when inactive). The worker
 checks eligibility every 15 seconds. An address may appear in both sources.
+
+Worker 0.8.10 adds `discovery.failures` with counts for `timeout`, `refused`,
+`unreachable`, `closed`, `protocol` and `other`. Each failed attempt counts
+once, using the final cause after transport fallback. `discovery.rotations`
+counts idle connections retired to make room for new peers. Older workers
+and controllers can still exchange the original discovery summary.
+
+The worker starts with eight requests per peer. It adjusts the window using
+delivered bytes and response times, up to 32 requests, the remote queue
+limit and the configured rate budget. A disconnect frees empty pieces
+immediately. When all six pieces are occupied, the worker can replace an
+unrequested partial piece if no willing peer offers it and another piece
+is available. At capacity, a public download may replace one idle peer per
+sweep after two minutes without payload. Active uploads, outstanding requests
+and Fleet connections are protected.
 
 The read-only endpoint is `GET /api/downloads/{id}/peers`.
 Use `?node=<owner-id>` when the same task exists on several workers.
@@ -742,8 +758,9 @@ only applies to BitTorrent peers.
 | ed2k | M8 direct transfers, server discovery, SX1/SX2, Kad2 source lookup and publication |
 
 Spec-alignment strategy: golden test vectors per BEP (byte-exact codecs)
-plus an in-test seeder for wire-level interop; interop runs against real
-clients (e.g. transmission-daemon) are planned for CI.
+plus an in-test seeder and release checks with aria2 and libtorrent.
+The [isolated BitTorrent lab](docs/ROADMAP.md#bittorrent-reliability-lab)
+compares transfers with qBittorrent and Transmission and exercises restarts.
 
 ## Current limitations (honest list)
 
@@ -770,7 +787,15 @@ clients (e.g. transmission-daemon) are planned for CI.
 - **Add returns immediately**: file layout creation and resume hash-checking
   run in the background (`state: "checking"` until it finishes; a failed
   check is reported as `state: "error"` and retried by `resume`).
-- **Resume re-hashes files** at startup (no fast-resume state file yet).
+- **BitTorrent fast resume** is enabled by default. Pause, completion and
+  clean shutdown can save an authenticated piece bitmap under the configured
+  state directory. Reopening the same torrent and layout checks file metadata
+  and sampled bytes before reuse. The cache holds up to 256 entries and
+  supports up to 4,096 files and 1,048,576 pieces per torrent. Missing,
+  damaged or mismatched records fall back to full hashing. The cache cannot
+  detect every external edit that preserves metadata and sampled bytes.
+  Set `EDL_BT_FAST_RESUME=false` to always hash all pieces. The cache does
+  not restore the queue by itself.
 - **Bandwidth limits apply to new downloads** when changed globally; use the
   per-download endpoint for running ones. Upload limits apply to BitTorrent and ed2k.
 - **API without TLS**: terminate TLS at a reverse proxy for remote use.

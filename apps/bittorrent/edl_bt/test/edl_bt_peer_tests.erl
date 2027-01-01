@@ -5,6 +5,22 @@
 -define(INFO_HASH, binary:copy(<<16#11>>, 20)).
 -define(PEER_ID, binary:copy(<<16#22>>, 20)).
 
+handshake_closed_test() ->
+    {ok,Listen} = gen_tcp:listen(0,[binary,{ip,loopback},{active,false}]),
+    try
+        {ok,{IP,Port}} = inet:sockname(Listen),
+        Spec = #{info_hash => ?INFO_HASH,peer_id => ?PEER_ID,reserved => <<0:64>>,
+                 piece_count => 1,have => 0,addr => {IP,Port}},
+        {ok,Peer} = edl_bt_peer:start(self(),Spec),
+        {ok,Sock} = gen_tcp:accept(Listen,2000),
+        {ok,Hello} = gen_tcp:recv(Sock,68,2000),
+        ?assertEqual(edl_bt_wire:encode_handshake(<<0:64>>,?INFO_HASH,?PEER_ID),Hello),
+        ok = gen_tcp:close(Sock),
+        receive
+            {peer_failed,Peer,{connect,{handshake,closed}}} -> ok
+        after 2000 -> ?assert(false) end
+    after gen_tcp:close(Listen) end.
+
 %% A frame split across two {tcp} messages (normal on real networks) must be
 %% decoded from the oldest bytes, not from the newest chunk's head. Before
 %% the fix the second chunk's first four bytes were read as the length and

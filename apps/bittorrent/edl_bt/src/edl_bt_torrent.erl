@@ -25,6 +25,7 @@
 -define(DISCOVERY_RETRY, 60000).
 -define(MAX_DISCOVERY_RETRY, 300000).
 -define(MAX_OUTSTANDING, 32).   %% max in-flight block requests per peer
+-define(ROTATE_IDLE, 120000).
 -define(MAX_ACTIVE, 6).         %% max pieces being assembled at once
 -define(MAX_SERVE_BLOCK, 16384).
 -define(MAX_SERVE_INFLIGHT, 64).
@@ -82,6 +83,8 @@
     dht_peers = null,
     attempts = 0,
     handshake_failures = 0,
+    failure_counts = #{},
+    rotations = 0,
     dht_spares = [],
     interval = 1800 :: pos_integer(),
     %% BEP-5 lookups/announces through edl_bt_dht_node: needs the node, the
@@ -98,6 +101,8 @@
     %% resume hash-check worker (create_layout + verify); its DOWN is
     %% handled so a crash never leaves `checking` set
     check_ref :: reference() | undefined,
+    resume_stamps = disabled,
+    resume_ref = undefined,
     checking = false :: boolean(),
     error = undefined :: term(),
     have = 0 :: non_neg_integer(),
@@ -107,8 +112,7 @@
     left :: non_neg_integer(),
     %% Index => {ReceivedBlocks (Begin => Data), Requested (Begin => [{Pid, Time}])}
     active = #{} :: #{non_neg_integer() => {map(), map()}},
-    %% blocks still missing over all unfinished pieces, recomputed only
-    %% after have/active/writing change (the endgame test runs per pick round)
+    %% Missing block count, exact only up to the endgame threshold.
     blocks_left = undefined :: integer() | undefined,
     %% pieces whose assembled data is being verified + written by a worker
     writing = #{} :: #{non_neg_integer() => {reference(), pid()}},
@@ -360,6 +364,7 @@ start_metadata(#state{metadata = #{size := Size, pieces := Pieces}} = S) ->
 start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
                    restore_outputs = Outputs,id = Id,collision = Policy,output_name = Local} = S) ->
     Parent = self(),
+    ResumeDir = S#state.state_dir,
     Cache = case S#state.metadata of
         undefined -> none;
         Meta -> {S#state.state_dir, S#state.id, maps:get(info_raw,S#state.metainfo),
@@ -380,7 +385,7 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
                 Chosen = Layout#{owner => Parent},
                 Parent ! {output_layout,Name,Chosen},
                 case edl_bt_storage:create_layout(Chosen) of
-                    ok -> check_outputs(Chosen,Hashes,PieceCount,Outputs);
+                    ok -> check_outputs(Chosen,Hashes,PieceCount,Outputs,ResumeDir);
                     Failure -> Failure
                 end;
             Failure -> Failure
@@ -394,7 +399,7 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
 %% Only the authenticated 0.8.6 update checkpoint lacks ownership records.
 %% For that migration require verified data, with only zero-filled gaps in
 %% missing pieces. A fresh add never adopts a pre-existing file this way.
-check_outputs(#{owner := Owner,files := Files} = Storage, Hashes, Count, legacy) ->
+check_outputs(#{owner := Owner,files := Files} = Storage, Hashes, Count, legacy,_) ->
     Limits = maps:from_list([{Path,Len} || {_,Path,Len,_} <- tuple_to_list(Files)]),
     Tags = edl_output:claims(Owner,Limits),
     {ok,{Have,Verified,_}} = Done = hash_check(Storage,Hashes,Count),
@@ -403,9 +408,15 @@ check_outputs(#{owner := Owner,files := Files} = Storage, Hashes, Count, legacy)
         false -> ok
     end,
     Done;
-check_outputs(#{owner := Owner} = Storage, Hashes, Count, Tags) ->
+check_outputs(#{owner := Owner} = Storage, Hashes, Count, Tags,Dir) ->
     edl_output:restore(Owner,Tags),
-    hash_check(Storage,Hashes,Count).
+    Stamps = edl_bt_resume:stamps(Storage),
+    Checked = case edl_bt_resume:load(Dir,Storage,Stamps) of
+        {ok,Have,Bytes} -> {ok,{Have,available_count(Have),Bytes}};
+        miss -> hash_check(Storage,Hashes,Count)
+    end,
+    Owner ! {resume_stamps,Stamps},
+    Checked.
 
 clean_gaps(_,_,N) when N < 0 -> true;
 clean_gaps(Storage,Have,N) ->
@@ -796,7 +807,7 @@ handle_call({set_files, Changes}, _From, S) when is_list(Changes) ->
                                                       maps:put(I, P, Acc)
                                               end, S#state.priorities, Changes)},
             S2 = S1#state{selected = selection(S1),blocks_left = undefined,web_cursor = 0},
-            {reply, {ok, files_list(S2)}, web_pump(refill(update_interests(S2)))};
+            {reply, {ok, files_list(S2)}, web_pump(refill(update_interests(release_unused(S2))))};
         false ->
             {reply, {error, invalid_file_changes}, S}
     end;
@@ -831,7 +842,7 @@ handle_call(pause, _From, S) ->
     cancel_timer(S#state.dht_timer),
     S2 = S1#state{announce_timer = undefined, choke_timer = undefined, dht_timer = undefined,
                   retry_at = undefined},
-    {reply, ok, notify_state(publish_status(S2))};
+    {reply, ok, notify_state(publish_status(checkpoint(S2)))};
 handle_call(resume, _From, #state{status = Status} = S) when Status =/= paused, Status =/= error ->
     {reply, ok, S};
 handle_call(resume, _From, #state{status = paused, metainfo = undefined} = S) ->
@@ -910,6 +921,10 @@ handle_info({output_layout,Name,Storage}, S) ->
     end,
     {noreply,publish_status(S#state{output_name = Name,storage = Storage,readers = Readers,
                                     reader_next = maps:keys(Readers)})};
+handle_info({resume_stamps,Stamps},S) ->
+    {noreply,S#state{resume_stamps = Stamps}};
+handle_info({'DOWN',Ref,process,_,_},#state{resume_ref = Ref} = S) when is_reference(Ref) ->
+    {noreply,S#state{resume_ref = undefined}};
 handle_info({hash_check_result, {ok, {Have, Verified, Bytes}}}, S) ->
     {noreply, handle_hash_check_result(Have, Verified, Bytes, S)};
 handle_info({hash_check_result, {error, Reason}}, #state{id = Id} = S) ->
@@ -921,7 +936,12 @@ handle_info({piece_written, Pid, Index, Result}, #state{writing = Writing} = S) 
     case maps:take(Index, Writing) of
         {{Ref, Pid}, Writing2} ->
             demonitor_ref(Ref),
-            {noreply, writer_result(Pid, Index, Result, S#state{writing = Writing2})};
+            Next = writer_result(Pid, Index, Result, S#state{writing = Writing2}),
+            case Next#state.status of
+                paused -> {noreply,checkpoint(Next)};
+                seeding -> {noreply,checkpoint(Next)};
+                _ -> {noreply,Next}
+            end;
         _ ->
             {noreply, S}
     end;
@@ -1085,12 +1105,22 @@ handle_info(sweep, S) ->
             false -> Acc
         end
     end, S, S#state.peers),
+    Expired = lists:usort([P || {_,R} <- maps:values(S0#state.active),
+                               Requests <- maps:values(R), {P,T} <- Requests,
+                               Now - T >= ?REQUEST_TIMEOUT]),
+    Paced = lists:foldl(fun(P,Acc) ->
+        update_peer(P,fun(Peer) ->
+            Peer#{window => max(2,maps:get(window,Peer,8) div 2),
+                  sample_bytes => 0,sample_at => Now}
+        end,Acc)
+    end,S0,Expired),
     Active2 = maps:map(
         fun(_Index, {Blocks, Requested}) ->
             {Blocks, filter_requests(Requested, fun({_, T}) -> Now - T < ?REQUEST_TIMEOUT end)}
         end, S0#state.active),
     Tried = maps:filter(fun(_,Until) -> Until > Now end,S0#state.tried),
-    S1 = retry_discovery(maybe_fallback(S0#state{active = Active2,tried = Tried}),Now),
+    Ready = maybe_fallback(rotate_idle(release_unused(Paced#state{active = Active2,tried = Tried}),Now)),
+    S1 = retry_discovery(arm_discovery(Ready),Now),
     %% Released blocks may now be picked up by other peers.
     S2 = maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end, S1, S1#state.peers),
     S3 = publish_status(maybe_pex(dht_serving(S2), Now)),
@@ -1275,7 +1305,7 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
                  end,
             S4 = update_interest(Pid, S3),
             S5 = run_choke_algorithm(S4),
-            publish_status(need_work(Pid, S5#state{retry_at = undefined, retry_delay = ?DISCOVERY_RETRY}))
+            publish_status(need_work(Pid, S5))
     end.
 
 advertise_fast(Pid, #state{piece_count = Count, info_hash = Hash} = S) ->
@@ -1335,6 +1365,7 @@ new_peer({fleet,_,_,_,_} = Addr,Ref) ->
 new_peer(Addr, Ref) ->
     #{number => erlang:unique_integer([positive,monotonic]),
       addr => Addr, ref => Ref, choking => true, interested => false,
+      last_payload => now_ms(), window => 8,
       bitfield => 0, am_choking => true, am_interested => false,
       down => 0, up => 0, last_down => 0, last_up => 0, bad => 0}.
 
@@ -1377,16 +1408,17 @@ piece_priority(#state{priorities = P,metainfo = MI},Index) ->
     lists:min([case maps:get(I,P,normal) of high -> 0; normal -> 1; low -> 2; skip -> 3 end
                || I <- edl_bt_metainfo:piece_files(MI,Index)] ++ [3]).
 
-update_interest(Pid, #state{peers = Peers, status = Status, have = Have,
-                            piece_count = Count} = S) ->
+wanted_mask(#state{selected = all, piece_count = Count, have = Have}) ->
+    ((1 bsl Count) - 1) bxor Have;
+wanted_mask(#state{selected = Mask, have = Have}) ->
+    Mask band bnot Have.
+
+update_interest(Pid, #state{peers = Peers, status = Status} = S) ->
     case maps:find(Pid, Peers) of
         {ok, #{bitfield := PeerHave, am_interested := Current} = Peer} ->
             Want = case Status of
                 seeding -> false;
-                _ ->
-                    Missing = (1 bsl Count) - 1 bxor Have,
-                    Mask = case S#state.selected of all -> Missing; Bits -> Bits band Missing end,
-                    (PeerHave band Mask) =/= 0
+                _ -> (PeerHave band wanted_mask(S)) =/= 0
             end,
             case Want =:= Current of
                 true ->
@@ -1500,7 +1532,7 @@ schedule_announce(DelayMs, Event, #state{announce_timer = Old} = S) ->
 schedule_initial_announce(S) ->
     Fresh = arm_discovery(S#state{retry_at = undefined, retry_delay = ?DISCOVERY_RETRY,
                                 tracker_allowed = undefined, tracker_peers = null, dht_peers = null,
-                                attempts = 0, handshake_failures = 0}),
+                                attempts = 0, handshake_failures = 0, failure_counts = #{}, rotations = 0}),
     case S#state.announce_enabled andalso S#state.announce_urls =/= [] of
         true -> schedule_announce(0, started, Fresh);
         false -> Fresh
@@ -1558,21 +1590,58 @@ fire_announce(#state{announce_enabled = true, announce_urls = [Url | _]} = S, Ev
 fire_announce(_S, _Event) ->
     ok.
 
-%% A successful announce can yield no usable peers. BEP-3 permits a
-%% request for more peers between announces. Use the existing sweep so
-%% stale retry timers cannot activate a paused torrent. Only retry known
-%% public torrents, and keep BEP-5 publication on its regular schedule.
-arm_discovery(#state{status = downloading,metainfo = #{private := false},
-                     announce_enabled = true,peers = Peers,retry_at = undefined,
-                     dht = DHT,announce_urls = URLs} = S)
-  when map_size(Peers) =:= 0, (DHT orelse URLs =/= []) ->
-    S#state{retry_at = now_ms() + ?DISCOVERY_RETRY};
+%% Free only one public slot per sweep. Established fleet streams,
+%% uploads and outstanding Fast replies must survive a search for peers.
+rotate_idle(#state{status = downloading,announce_enabled = true,metainfo = #{private := false},
+                   config = Config,peers = Peers,selected = Sel,have = Have} = S,Now)
+  when Sel =:= all; Sel band bnot Have =/= 0 ->
+    Sources = S#state.tracker_spares =/= [] orelse S#state.dht_spares =/= []
+              orelse S#state.dht orelse S#state.announce_urls =/= [],
+    case map_size(Peers) >= maps:get(max_peers,Config,30) andalso Sources of
+        false -> S;
+        true ->
+            Idle = [{T,Pid} || {Pid,#{ready := true,last_payload := T} = P} <- maps:to_list(Peers),
+                        Now-T >= ?ROTATE_IDLE,maps:get(transport,P,tcp) =/= fleet,
+                        maps:get(am_choking,P) orelse not maps:get(interested,P),
+                        map_size(maps:get(pending_fast,P,#{})) =:= 0,outstanding(Pid,S) =:= 0],
+            case Idle of
+                [] -> S;
+                _ ->
+                    {_,Pid} = lists:min(Idle),
+                    drop_peer(Pid,S#state{rotations = S#state.rotations+1})
+            end
+    end;
+rotate_idle(S,_) -> S.
+
+%% A handshake can leave us choked indefinitely. Only payload progress
+%% resets the backoff. Let outstanding dials finish before searching again.
+discovery_needed(#state{status = downloading,metainfo = #{private := false},
+                        announce_enabled = true,peers = Peers,config = Config,
+                        selected = Selected,have = Have,dht = DHT,announce_urls = URLs}) ->
+    (DHT orelse URLs =/= []) andalso
+    map_size(Peers) < maps:get(max_peers,Config,30) andalso
+    (Selected =:= all orelse Selected band bnot Have =/= 0) andalso
+    (map_size(Peers) =:= 0 orelse
+     lists:any(fun(P) -> maps:get(ready,P,false) end,maps:values(Peers)));
+discovery_needed(_) -> false.
+
+arm_discovery(#state{retry_at = undefined} = S) ->
+    case discovery_needed(S) of
+        true -> S#state{retry_at = now_ms() + ?DISCOVERY_RETRY};
+        false -> S
+    end;
 arm_discovery(S) -> S.
 
-retry_discovery(#state{status = downloading,metainfo = #{private := false},
-                       announce_enabled = true,peers = Peers,retry_at = At,
-                       retry_delay = Delay,tracker_allowed = Allowed} = S,Now)
-  when map_size(Peers) =:= 0, is_integer(At), Now >= At ->
+retry_discovery(#state{retry_at = At} = S,Now) when is_integer(At), Now >= At ->
+    case discovery_needed(S) of
+        true -> search_for_peers(S,Now);
+        false -> S
+    end;
+retry_discovery(S,_) -> S.
+
+%% BEP-3 allows requesting more peers between announces. Keep BEP-5
+%% publication on its regular schedule even during a stall.
+search_for_peers(#state{retry_delay = Delay,tracker_allowed = Allowed} = S,Now) ->
     Next = min(Delay*2, ?MAX_DISCOVERY_RETRY),
     S1 = S#state{retry_at = Now + Next, retry_delay = Next},
     S2 = case S#state.dht of
@@ -1587,8 +1656,7 @@ retry_discovery(#state{status = downloading,metainfo = #{private := false},
             flush_announce(),
             do_announce(none, S2#state{announce_timer = undefined});
         false -> S2
-    end;
-retry_discovery(S,_) -> S.
+    end.
 
 %%-----------------------------------------------------------------------------
 %% DHT (BEP-5)
@@ -1785,12 +1853,30 @@ maybe_connect_one(Addr, #state{tried = Tried, config = Config, peers = Peers} = 
                     Ref = erlang:monitor(process, Pid),
                     S1#state{peers = maps:put(Pid, new_peer(Addr, Ref), Peers)};
                 error ->
-                    failed_dial(Addr,S1)
+                    failed_dial(Addr,start_failed,S1)
             end
     end.
 
-failed_dial(Addr,#state{tried = Tried,handshake_failures = Failed} = S) ->
+failure_kind({connect,Reason}) -> failure_kind(Reason);
+failure_kind({handshake,timeout}) -> timeout;
+failure_kind({handshake,closed}) -> closed;
+failure_kind({handshake,econnreset}) -> closed;
+failure_kind({handshake,_}) -> protocol;
+failure_kind({protocol,_}) -> protocol;
+failure_kind(info_hash_mismatch) -> protocol;
+failure_kind(timeout) -> timeout;
+failure_kind(etimedout) -> timeout;
+failure_kind(idle_timeout) -> timeout;
+failure_kind(econnrefused) -> refused;
+failure_kind(R) when R =:= enetunreach; R =:= ehostunreach; R =:= eafnosupport;
+                     R =:= eaddrnotavail; R =:= enetdown; R =:= ehostdown -> unreachable;
+failure_kind(R) when R =:= tcp_closed; R =:= closed; R =:= econnreset -> closed;
+failure_kind(_) -> other.
+
+failed_dial(Addr,Reason,#state{tried = Tried,handshake_failures = Failed,failure_counts = Counts} = S) ->
+    Kind = failure_kind(Reason),
     S#state{handshake_failures = Failed + 1,
+            failure_counts = maps:update_with(Kind,fun(N) -> N+1 end,1,Counts),
             tried = maps:put(Addr,now_ms() + ?DISCOVERY_RETRY,Tried)}.
 
 start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = PeerId,
@@ -1823,7 +1909,7 @@ start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = Pee
 %% retire outstanding requests and retry the advertised address once.
 %% Never retry an inbound source port or a malformed peer.
 transport_down(Pid, Reason, #state{peers = Peers, status = Status, tried = Tried} = S) ->
-    Next = drop_peer(Pid, S),
+    Next = drop_peer(Pid, Reason, S),
     case maps:find(Pid, Peers) of
         {ok, #{transport := utp, addr := Addr} = Peer}
           when not is_map_key(incoming, Peer),
@@ -1834,7 +1920,9 @@ transport_down(Pid, Reason, #state{peers = Peers, status = Status, tried = Tried
         _ -> Next
     end.
 
-drop_peer(Pid, #state{peers = Peers} = S) ->
+drop_peer(Pid,S) -> drop_peer(Pid,unknown,S).
+
+drop_peer(Pid, Reason, #state{peers = Peers} = S) ->
     case maps:take(Pid, Peers) of
         {#{ref := Ref} = Peer, Peers2} ->
             erlang:demonitor(Ref, [flush]),
@@ -1843,7 +1931,7 @@ drop_peer(Pid, #state{peers = Peers} = S) ->
             Queue = [T || T <- S#state.upload_queue,is_map_key(T,Jobs)],
             Next = case maps:get(ready,Peer,false) of
                 true -> S;
-                false -> failed_dial(maps:get(addr,Peer),S)
+                false -> failed_dial(maps:get(addr,Peer),Reason,S)
             end,
             S1 = arm_discovery(Next#state{peers = Peers2,uploads = Jobs,upload_queue = Queue}),
             %% Defer refill until transport_down has tried any TCP fallback.
@@ -1870,7 +1958,53 @@ release_peer_requests(Pid, #state{active = Active} = S) ->
             {Blocks, Requested2}
         end,
         Active),
-    S#state{active = Active2}.
+    case Active2 =:= Active of
+        true -> S;
+        false -> refill(release_unused(S#state{active = Active2}))
+    end.
+
+%% Demand can disappear on disconnect, choke, rejection, timeout or a
+%% selection change. Never reserve a slot just because it once had work.
+release_unused(#state{active = Active,contributors = Sources} = S) ->
+    Keep = maps:filter(fun(I,{Blocks,Pending}) ->
+        map_size(Pending) > 0 orelse (map_size(Blocks) > 0 andalso piece_selected(S,I))
+    end,Active),
+    case map_size(Keep) =:= map_size(Active) of
+        true -> S;
+        false ->
+            Lost = maps:keys(maps:without(maps:keys(Keep),Active)),
+            S#state{active = Keep,contributors = maps:without(Lost,Sources),blocks_left = undefined}
+    end.
+
+%% At capacity, an idle partial piece unavailable from any willing peer
+%% may yield its slot. Keep it if no alternative can actually be requested.
+make_room(PeerHave,Now,#state{active = Active,peers = Peers,writing = Writing} = S)
+  when map_size(Active) >= ?MAX_ACTIVE ->
+    Idle = [{map_size(B),I} || {I,{B,R}} <- maps:to_list(Active),map_size(R) =:= 0],
+    case Idle of
+        [] -> S;
+        _ ->
+            Offers = maps:fold(fun(_,P,Acc) ->
+                BF = maps:get(bitfield,P),
+                Acc bor case maps:get(choking,P) of
+                    true -> BF band maps:get(allowed,P,0);
+                    false -> BF
+                end
+            end,0,Peers),
+            Unavailable = [E || {_,I} = E <- Idle, not edl_bt_piece:get(Offers,I)],
+            Blocked = maps:keys(Active) ++ maps:keys(Writing) ++
+                [I || I <- maps:keys(S#state.failed),recently_failed(S,I,Now)],
+            Other = lists:foldl(fun(I,M) -> M band bnot (1 bsl I) end,
+                                PeerHave band wanted_mask(S),Blocked),
+            case Unavailable =/= [] andalso Other =/= 0 of
+                false -> S;
+                true ->
+                    {_,Victim} = lists:min(Unavailable),
+                    S#state{active = maps:remove(Victim,Active),blocks_left = undefined,
+                            contributors = maps:remove(Victim,S#state.contributors)}
+            end
+    end;
+make_room(_,_,S) -> S.
 
 update_peer(Pid, Fun, #state{peers = Peers} = S) when is_function(Fun, 1) ->
     case maps:find(Pid, Peers) of
@@ -2003,7 +2137,7 @@ do_peer_msg(Pid, {suggest, I}, #state{piece_count = Count} = S) when I < Count -
     update_peer(Pid, #{suggested => I}, S);
 do_peer_msg(_, {suggest, _}, S) -> S;
 do_peer_msg(Pid, {reject, I, B, _}, S) ->
-    S1 = release_block(Pid, I, B, S),
+    S1 = release_unused(release_block(Pid, I, B, S)),
     %% Avoid immediately asking the rejecting peer for the same block.
     S2 = update_peer(Pid, #{rejected => {I, now_ms() + 1000}}, S1),
     lists:foldl(fun need_work/2, S2, maps:keys(S2#state.peers));
@@ -2129,7 +2263,7 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
                     case maps:find(Begin, Requested0) of
                         {ok, Requesters} ->
                             case lists:keyfind(Pid, 1, Requesters) of
-                                {Pid, _Time} ->
+                                {Pid, SentAt} ->
                                     Others = [P || {P, _} <- Requesters, P =/= Pid],
                                     lists:foreach(
                                         fun(Other) ->
@@ -2138,7 +2272,7 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
                                     Blocks = maps:put(Begin, Data, Blocks0),
                                     Requested = maps:remove(Begin, Requested0),
                                     S0 = update_peer(Pid,
-                                                     fun(P) -> P#{down => maps:get(down, P) + byte_size(Data)} end,
+                                                     fun(P) -> delivered(P,byte_size(Data),SentAt,now_ms()) end,
                                                      S),
                                     %% remember who supplied each block so a
                                     %% piece that fails verification can be
@@ -2147,6 +2281,7 @@ handle_block(Pid, Index, Begin, Data, #state{have = Have, active = Active,
                                                    maps:update_with(Index, fun(C) -> maps:put(Begin, Pid, C) end,
                                                                     #{Begin => Pid}, S0#state.contributors)},
                                     S1 = S0a#state{active = maps:put(Index, {Blocks, Requested}, Active),
+                                                   retry_at = undefined, retry_delay = ?DISCOVERY_RETRY,
                                                    blocks_left = undefined},
                                     BlockCount = edl_bt_piece:block_count(PieceSize),
                                     case maps:size(Blocks) of
@@ -2194,7 +2329,9 @@ verify_store(View, Index, Data, Hash, ValidSize) ->
     case ValidSize andalso verify_data(Data, Hash) of
         ok ->
             case edl_bt_storage:write_piece(View, Index, Data) of
-                {ok, Next} -> edl_bt_storage:close(Next);
+                {ok, Next} ->
+                    ok = edl_bt_storage:close(Next),
+                    {ok,edl_bt_resume:written(View,Index)};
                 {error, Reason} -> {error, {write, Reason}}
             end;
         _ -> {error, hash_mismatch}
@@ -2204,6 +2341,7 @@ piece_written(Index, ok, #state{metainfo = MI} = S) ->
     PieceSize = edl_bt_metainfo:piece_size(MI, Index),
     S1 = S#state{
         have = edl_bt_piece:set(S#state.have, Index),
+        retry_at = undefined, retry_delay = ?DISCOVERY_RETRY,
         blocks_left = undefined,
         verified = S#state.verified + 1,
         downloaded = S#state.downloaded + PieceSize,
@@ -2299,6 +2437,31 @@ complete(#state{peers = _Peers, status = Status} = S) ->
 %% Request scheduling
 %%-----------------------------------------------------------------------------
 
+%% Use the measured block response time and delivered rate to keep about
+%% one round trip plus 150 ms of data queued. Bound slow or bursty samples.
+delivered(P,Size,Sent,Now) ->
+    Start = maps:get(sample_at,P,Sent),
+    Bytes = maps:get(sample_bytes,P,0) + Size,
+    Latency = max(1,Now-Sent),
+    Rtt = (7*maps:get(response_ms,P,Latency)+Latency) div 8,
+    Next = P#{down => maps:get(down,P)+Size,last_payload => Now,response_ms => Rtt},
+    Elapsed = max(1,Now-Start),
+    case Elapsed >= 500 orelse Bytes >= 8*?BLOCK_SIZE of
+        false -> Next#{sample_at => Start,sample_bytes => Bytes};
+        true ->
+            Rate = Bytes*1000 div Elapsed,
+            Target = 1 + Rate*(min(Rtt,1000)+150) div (1000*?BLOCK_SIZE),
+            Window = max(2,min(?MAX_OUTSTANDING,Target)),
+            Next#{sample_at => Now,sample_bytes => 0,window => Window}
+    end.
+
+request_limit(Peer,#state{down_limiter = Limiter}) ->
+    Cap = case Limiter of
+        {Rate,_,_,_} -> max(1,(Rate + ?BLOCK_SIZE-1) div ?BLOCK_SIZE);
+        _ -> ?MAX_OUTSTANDING
+    end,
+    min(Cap,min(maps:get(window,Peer,8),maps:get(reqq,Peer,?MAX_OUTSTANDING))).
+
 need_work(Pid, #state{status = downloading} = S) ->
     case maps:find(Pid, S#state.peers) of
         {ok, #{choking := Choked} = Peer} when not Choked; is_map_key(allowed, Peer) ->
@@ -2306,7 +2469,7 @@ need_work(Pid, #state{status = downloading} = S) ->
                               {ok, Pending} -> map_size(Pending);
                               error -> outstanding(Pid, S)
                           end,
-            Limit = maps:get(reqq, Peer, ?MAX_OUTSTANDING),
+            Limit = request_limit(Peer,S),
             case Outstanding >= Limit of
                 true ->
                     S;
@@ -2344,7 +2507,7 @@ outstanding(Pid, #state{active = Active}) ->
         end,
         0, Active).
 
-pick_blocks(Pid, Want, #state{active = Active, peers = Peers} = S) ->
+pick_blocks(Pid, Want, #state{peers = Peers} = Initial) ->
     #{bitfield := Bits, choking := Choked} = Peer = maps:get(Pid, Peers),
     Now = now_ms(),
     Available = case Choked of
@@ -2355,6 +2518,7 @@ pick_blocks(Pid, Want, #state{active = Active, peers = Peers} = S) ->
                    {Rejected, Until} when Until > Now -> Available band bnot (1 bsl Rejected);
                    _ -> Available
                end,
+    #state{active = Active} = S = make_room(PeerHave,Now,Initial),
     {Endgame, S1} = endgame(S),
     {Taken1, Active1} =
         lists:foldl(
@@ -2424,14 +2588,25 @@ mark_requested(Index, Blocks, Pid, Now, Active) ->
         end, Requested, Blocks),
     maps:put(Index, {BlocksMap, Requested2}, Active).
 
-open_new_pieces(Pid, Want, Active, PeerHave, Now,
-                #state{have = Have, piece_count = Count, writing = Writing} = S, Endgame) ->
-    Suggested = maps:get(suggested, maps:get(Pid, S#state.peers), undefined),
-    Candidates = [{Index, {piece_priority(S, Index), availability(S, Index), Index =/= Suggested}}
+open_new_pieces(Pid, Want, Active, PeerHave, Now, S, Endgame) ->
+    Eligible = PeerHave band wanted_mask(S),
+    case Eligible of
+        0 -> {[], Active};
+        _ -> open_ranked(Pid, Want, Active, Eligible, Now, S, Endgame)
+    end.
+
+open_ranked(Pid, Want, Active, Eligible, Now,
+            #state{piece_count = Count, writing = Writing, peers = Peers} = S, Endgame) ->
+    Suggested = maps:get(suggested, maps:get(Pid, Peers), undefined),
+    %% Shifting a torrent-sized integer for every peer and index copies
+    %% the remaining words. Index bytes instead. Peers covering every
+    %% candidate (or none) contribute the same amount to every rank.
+    Mask = binary:encode_unsigned(Eligible, little),
+    Fields = [binary:encode_unsigned(Bits, little) || #{bitfield := BF} <- maps:values(Peers),
+              Bits <- [BF band Eligible], Bits =/= 0, Bits =/= Eligible],
+    Candidates = [{Index, {piece_priority(S, Index), availability(Fields, Index), Index =/= Suggested}}
                   || Index <- lists:seq(0, Count - 1),
-                     not edl_bt_piece:get(Have, Index),
-                     edl_bt_piece:get(PeerHave, Index),
-                     piece_selected(S, Index),
+                     has_bit(Mask, Index),
                      not maps:is_key(Index, Active),
                      not maps:is_key(Index, Writing),
                      not recently_failed(S, Index, Now)],
@@ -2450,14 +2625,14 @@ open_new_pieces(Pid, Want, Active, PeerHave, Now,
         {[], Active},
         Sorted).
 
-availability(#state{peers = Peers}, Index) ->
-    maps:fold(
-        fun(_Pid, #{bitfield := BF}, Acc) ->
-            case edl_bt_piece:get(BF, Index) of
-                true -> Acc + 1;
-                false -> Acc
-            end
-        end, 0, Peers).
+has_bit(Bytes, Index) ->
+    Byte = Index bsr 3,
+    Byte < byte_size(Bytes) andalso binary:at(Bytes, Byte) band (1 bsl (Index band 7)) =/= 0.
+
+availability(Fields, Index) ->
+    lists:foldl(fun(Field, N) ->
+        case has_bit(Field, Index) of true -> N+1; false -> N end
+    end, 0, Fields).
 
 %% The endgame (request the last blocks from several peers at once) is
 %% decided per pick round; the figure is cached until the inputs move.
@@ -2467,22 +2642,25 @@ endgame(S) ->
     N = blocks_left(S),
     {N =< ?ENDGAME_BLOCKS, S#state{blocks_left = N}}.
 
-blocks_left(#state{have = Have, piece_count = Count, active = Active,
-                        writing = Writing} = S) ->
-    lists:foldl(
-        fun(Index, Acc) ->
-            case not piece_selected(S,Index) orelse edl_bt_piece:get(Have, Index) orelse maps:is_key(Index, Writing) of
-                true ->
-                    Acc;
-                false ->
-                    Size = wire_size(S, Index),
-                    Received = case maps:find(Index, Active) of
-                        {ok, {Blocks, _}} -> maps:size(Blocks);
-                        error -> 0
-                    end,
-                    Acc + edl_bt_piece:block_count(Size) - Received
-            end
-        end, 0, lists:seq(0, Count - 1)).
+%% Each untouched piece needs at least one block. In the common case
+%% this lower bound avoids scanning the torrent after every block.
+blocks_left(#state{selected = all, piece_count = Count, verified = Verified,
+                   active = Active, writing = Writing})
+  when Count - Verified - map_size(Active) - map_size(Writing) > ?ENDGAME_BLOCKS ->
+    ?ENDGAME_BLOCKS + 1;
+blocks_left(S) ->
+    Mask = binary:encode_unsigned(wanted_mask(S), little),
+    blocks_left(S, Mask, 0, 0).
+
+blocks_left(_, Mask, Index, N) when N > ?ENDGAME_BLOCKS; Index >= byte_size(Mask)*8 -> N;
+blocks_left(#state{active = Active, writing = Writing} = S, Mask, Index, N) ->
+    Left = case has_bit(Mask, Index) andalso not is_map_key(Index, Writing) of
+        false -> 0;
+        true ->
+            {Blocks, _} = maps:get(Index, Active, {#{}, #{}}),
+            edl_bt_piece:block_count(wire_size(S, Index)) - map_size(Blocks)
+    end,
+    blocks_left(S, Mask, Index+1, N+Left).
 
 %%-----------------------------------------------------------------------------
 %% Serving (seeding)
@@ -2698,14 +2876,16 @@ peer_network(#state{peers = Peers,piece_count = Count,active = Active} = S) ->
       private => case S#state.metainfo of undefined -> null; M -> maps:get(private,M,false) end,
       rows => Rows}.
 
-discovery_status(#state{retry_at = At,status = Status,peers = Peers} = S) ->
-    Retry = case Status =:= downloading andalso is_integer(At) andalso map_size(Peers) =:= 0 of
+discovery_status(#state{retry_at = At} = S) ->
+    Retry = case is_integer(At) andalso discovery_needed(S) of
         true -> max(0,(At - now_ms() + 999) div 1000);
         false -> null
     end,
     #{tracker_peers => S#state.tracker_peers,dht_peers => S#state.dht_peers,
       attempts => S#state.attempts,handshake_failures => S#state.handshake_failures,
-      next_retry => Retry}.
+      failures => maps:merge(#{timeout => 0,refused => 0,unreachable => 0,closed => 0,
+                               protocol => 0,other => 0},S#state.failure_counts),
+      rotations => S#state.rotations,next_retry => Retry}.
 
 %% Count once on bitfield receipt. Subsequent HAVE messages only increment
 %% for previously unseen pieces, so polling never walks the bitmap.
@@ -2787,7 +2967,23 @@ now_ms() ->
 %% Shutdown
 %%-----------------------------------------------------------------------------
 
+%% No disk work in the torrent process. A stop waits only during teardown
+%% and never snapshots a piece while its writer is still outstanding.
+checkpoint(#state{resume_ref = undefined,resume_stamps = Stamps,checking = false,
+                  state_dir = Dir,storage = Storage,have = Have,downloaded = Bytes,
+                  writing = Writing} = S)
+  when is_map(Stamps),map_size(Writing) =:= 0,Have > 0 ->
+    {_,Ref} = spawn_monitor(fun() -> edl_bt_resume:save(Dir,Storage,Stamps,Have,Bytes) end),
+    S#state{resume_ref = Ref};
+checkpoint(S) -> S.
+
+finish_checkpoint(#state{resume_ref = undefined}) -> ok;
+finish_checkpoint(#state{resume_ref = Ref}) ->
+    receive {'DOWN',Ref,process,_,_} -> ok
+    after 2000 -> demonitor_ref(Ref) end.
+
 terminate(Reason, #state{storage = Storage} = S) when is_map(Storage) ->
+    finish_checkpoint(checkpoint(S)),
     cancel_timer(S#state.announce_timer),
     cancel_timer(S#state.sweep_timer),
     cancel_timer(S#state.choke_timer),
@@ -3022,6 +3218,12 @@ web_grant(Parent,N) ->
         _ -> throw({error,stopped})
     end.
 
+writer_result(Pid,I,{ok,Delta},#state{resume_stamps = Current} = S) ->
+    Stamps = case is_map(Current) andalso is_map(Delta) of
+        true -> maps:merge(Current,Delta);
+        false -> disabled
+    end,
+    writer_result(Pid,I,ok,S#state{resume_stamps = Stamps});
 writer_result(Pid, I, Result, #state{web_jobs = Jobs, web_retry = Retry} = S) ->
     case maps:take(Pid,Jobs) of
         error -> refill(piece_written(I,Result,S));
@@ -3078,13 +3280,40 @@ discovery_retry_test() ->
     ?assertEqual(240000,Again#state.retry_delay),
     ?assertEqual(?MAX_DISCOVERY_RETRY,(retry_discovery(Again,Again#state.retry_at))#state.retry_delay).
 
+stalled_peer_discovery_test() ->
+    P = new_peer(undefined,undefined),
+    S = #state{status = downloading,config = #{},piece_count = 1,info_hash = <<1:160>>,
+               metainfo = #{private => false,piece_length => 32768,total_size => 32768},
+               announce_enabled = true,announce_urls = [<<"unused">>],retry_delay = 120000,
+               retry_at = now_ms(),peers = #{self() => P}},
+    Connected = handle_peer_ready(self(),#{},undefined,S),
+    ?assertMatch(#{next_retry := 0},discovery_status(Connected)),
+    At = S#state.retry_at,
+    Waiting = retry_discovery(Connected,At),
+    ?assertEqual(At+240000,Waiting#state.retry_at),
+    [?assertEqual(Inactive,retry_discovery(Inactive,At)) ||
+        Inactive <- [Connected#state{config = #{max_peers => 1}},
+                     Connected#state{selected = 0},Connected#state{selected = 1,have = 1},
+                     Connected#state{metainfo = #{private => true}}]],
+    Block = <<0:131072>>,
+    ?assertEqual(Waiting,handle_block(self(),0,0,Block,Waiting)),
+    Requested = Waiting#state{active = #{0 => {#{},#{0 => [{self(),At}]}}}},
+    Progress = handle_block(self(),0,0,Block,Requested),
+    ?assertEqual(undefined,Progress#state.retry_at),
+    ?assertEqual(?DISCOVERY_RETRY,Progress#state.retry_delay),
+    ?assert((arm_discovery(Progress))#state.retry_at >= At + ?DISCOVERY_RETRY).
+
 discovery_announce_test() ->
+    discovery_announce(#{}),
+    discovery_announce(#{self() => (new_peer(undefined,undefined))#{ready => true}}).
+
+discovery_announce(Peers) ->
     {ok,_} = application:ensure_all_started(inets),
     {ok,L} = gen_tcp:listen(0,[binary,{active,false},{ip,loopback}]),
     {ok,Port} = inet:port(L),
     Url = <<"http://localhost:",(integer_to_binary(Port))/binary,"/announce">>,
     S = #state{id = <<"discovery">>,info_hash = <<1:160>>,peer_id = <<0:160>>,
-               announce_key = 1,announce_enabled = true,announce_urls = [Url],left = 1,
+               announce_key = 1,announce_enabled = true,announce_urls = [Url],left = 1,peers = Peers,
                metainfo = #{private => false},status = downloading,config = #{}},
     try
         Empty = handle_announce_result({ok,#{interval => 1800,peers => []}},arm_discovery(S)),
@@ -3151,6 +3380,103 @@ choke_slots_test() ->
     ?assertEqual([b,d],Open(choke_at(A,30000))),
     ?assertEqual([a,b],Open(choke_at(S#state{status = seeding},0))),
     ?assertEqual([],Open(choke_at(S#state{config = #{upload_slots => 0}},0))).
+
+disjoint_peers_test() ->
+    {First,Ref} = spawn_monitor(fun() -> receive _ -> ok end end),
+    P = (new_peer(undefined,Ref))#{ready => true,bitfield => 63,choking => false},
+    Other = P#{bitfield => ((1 bsl 64)-1) bxor 63},
+    S = #state{status = downloading,id = <<"churn">>,config = #{},info_hash = <<0:160>>,
+               announce_enabled = false,down_limiter = unlimited,piece_count = 64,
+               metainfo = #{piece_length => 32768,total_size => 64*32768,private => false},
+               peers = #{First => P,self() => Other}},
+    {Original,Full} = pick_blocks(First,32,S),
+    ?assertEqual(12,length(Original)),
+    ?assertEqual(6,map_size(Full#state.active)),
+    ?assertEqual(0,outstanding(self(),Full)),
+    Gone = drop_peer(First,Full),
+    ?assertEqual(8,outstanding(self(),Gone)),
+    ?assert(lists:all(fun(I) -> I >= 6 end,maps:keys(Gone#state.active))),
+    receive {'$gen_cast',{send,[{request,6,0,16384}|_]}} -> ok after 1000 -> ?assert(false) end,
+    %% No deadlock if every abandoned piece received one block.
+    Partial = maps:map(fun(_,_) -> {#{0 => received},#{}} end,Full#state.active),
+    Alone = S#state{active = Partial,peers = #{self() => Other},
+                    contributors = maps:map(fun(_,_) -> #{0 => First} end,Partial)},
+    ?assertEqual(Alone,release_unused(Alone)),
+    {[{6,0,16384}],Next} = pick_blocks(self(),1,Alone),
+    ?assertEqual(6,map_size(Next#state.active)),
+    ?assertEqual(5,map_size(Next#state.contributors)),
+    ?assertNot(is_map_key(0,Next#state.contributors)),
+    ?assertEqual(Partial,(make_room(0,now_ms(),Alone))#state.active),
+    ?assertEqual(Partial,(make_room(64,now_ms(),S#state{active = Partial}))#state.active).
+
+adaptive_window_test() ->
+    S = #state{down_limiter = unlimited},
+    P = new_peer(undefined,undefined),
+    ?assertEqual(8,request_limit(P,S)),
+    Fast = lists:foldl(fun(I,Peer) -> delivered(Peer,16384,0,2*I) end,P,lists:seq(1,8)),
+    ?assertEqual(32,request_limit(Fast,S)),
+    ?assertEqual(3,request_limit(Fast#{reqq => 3},S)),
+    ?assertEqual(1,request_limit(Fast,S#state{down_limiter = edl_rate_limit:paced(4096,16384)})),
+    Slow = delivered(Fast,16384,20,2200),
+    ?assertEqual(2,request_limit(Slow,S)),
+    ?assert(maps:get(response_ms,Slow) > maps:get(response_ms,Fast)).
+
+rotation_test() ->
+    {Idle,Ref} = spawn_monitor(fun() -> receive _ -> ok end end),
+    P = (new_peer(undefined,Ref))#{ready => true,last_payload => 0},
+    S = #state{status = downloading,announce_enabled = true,metainfo = #{private => false},
+               config = #{max_peers => 1},announce_urls = [<<"unused">>],peers = #{Idle => P}},
+    ?assertEqual(S,rotate_idle(S,?ROTATE_IDLE-1)),
+    [?assertEqual(Safe,rotate_idle(Safe,?ROTATE_IDLE)) ||
+       Safe <- [S#state{status = seeding},S#state{status = paused},
+                S#state{metainfo = #{private => true}},S#state{config = #{max_peers => 2}},
+                S#state{peers = #{Idle => P#{transport => fleet}}},
+                S#state{peers = #{Idle => P#{am_choking => false,interested => true}}},
+                S#state{peers = #{Idle => P#{pending_fast => #{block => 1}}}}]],
+    Next = rotate_idle(S,?ROTATE_IDLE),
+    ?assertEqual(0,map_size(Next#state.peers)),
+    ?assertEqual(1,Next#state.rotations),
+    ?assert(is_integer(Next#state.retry_at)).
+
+failure_buckets_test() ->
+    Reasons = [{connect,timeout},{connect,econnrefused},{connect,enetunreach},
+               {connect,{handshake,closed}},info_hash_mismatch,unexpected],
+    S = lists:foldl(fun(R,Acc) -> failed_dial(addr,R,Acc) end,#state{attempts = 6},Reasons),
+    ?assertMatch(#{failures := #{timeout := 1,refused := 1,unreachable := 1,closed := 1,
+                                 protocol := 1,other := 1},handshake_failures := 6},discovery_status(S)).
+
+large_piece_selection_test() ->
+    Count = 25000,
+    Last = Count-1,
+    All = (1 bsl Count)-1,
+    Selected = (1 bsl Last) bor (1 bsl 96) bor (1 bsl 9) bor 3,
+    P = (new_peer(undefined,undefined))#{bitfield => All,choking => false},
+    MI = #{piece_length => 16384,total_size => Count*16384,
+           files => [{first,10*16384,0},{second,(Count-10)*16384,10*16384}]},
+    S = #state{metainfo = MI,piece_count = Count,have = 1,verified = 1,selected = Selected,
+               peers = #{a => P#{suggested => Last}, b => P, c => P#{bitfield => 2},
+                         d => P#{bitfield => 514}, e => P#{bitfield => 0}}},
+    %% A seed and an empty peer cannot change relative rarity. The
+    %% suggestion breaks ties only. Short bitfields have implicit zeros.
+    Pick = fun(State) -> [I || {I,_,_} <- element(1,pick_blocks(a,6,State))] end,
+    ?assertEqual([Last,96,9,1],Pick(S)),
+    ?assertEqual([9,1,Last,96],Pick(S#state{priorities = #{0 => high}})),
+    ?assertEqual([96,1],Pick(S#state{writing = #{Last => pending},failed = #{9 => {1,now_ms()}}})),
+    ?assertEqual([],Pick(S#state{selected = 1})).
+
+endgame_threshold_test() ->
+    Count = 25000,
+    MI = #{piece_length => 32768,total_size => Count*32768-16384},
+    S = #state{metainfo = MI,piece_count = Count},
+    ?assertMatch({false,_},endgame(S)),
+    %% Seventeen pieces with a short last piece need 33 blocks.
+    First = Count-17,
+    Tail = ((1 bsl 17)-1) bsl First,
+    Missing = S#state{have = (1 bsl First)-1,verified = First},
+    [?assertMatch({false,_},endgame(State)) || State <- [Missing,S#state{selected = Tail}]],
+    Partial = Missing#state{active = #{First => {#{0 => received},#{}}}},
+    ?assertMatch({true,#state{blocks_left = 32}},endgame(Partial)),
+    ?assertMatch({true,#state{blocks_left = 31}},endgame(S#state{selected = Tail,writing = #{First => pending}})).
 
 rarest_endgame_test() ->
     P = (new_peer(undefined,undefined))#{bitfield => 255,choking => false},

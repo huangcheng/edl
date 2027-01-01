@@ -74,7 +74,8 @@ valid(op,#{<<"ref">> := R,<<"action">> := <<"choose_folder">>,<<"args">> := A} =
 valid(op,#{<<"ref">> := R,<<"action">> := Action,<<"args">> := #{<<"id">> := Id} = A} = M)
   when Action =:= <<"peer_network">>; Action =:= <<"peer_details">> ->
     map_size(M) =:= 3 andalso hex(R,32) andalso task_id(Id) andalso
-        (map_size(A) =:= 1 orelse A =:= #{<<"id">> => Id, <<"discovery">> => true});
+        (map_size(A) =:= 1 orelse A =:= #{<<"id">> => Id, <<"discovery">> => true}
+        orelse A =:= #{<<"id">> => Id, <<"discovery">> => true, <<"failure_counts">> => true});
 valid(op,#{<<"ref">> := R,<<"action">> := Action,
            <<"args">> := #{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,
                            <<"size">> := Size} = A} = M)
@@ -225,6 +226,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       host_filesystem => maps:get(<<"host_filesystem">>,Hello,false) =:= true,
                       choose_folder => maps:get(<<"choose_folder">>,Hello,false) =:= true,
                       peer_details => maps:get(<<"peer_details">>,Hello,false) =:= true,
+                      failure_counts => maps:get(<<"failure_counts">>,Hello,false) =:= true,
                       peer_discovery => maps:get(<<"peer_discovery">>,Hello,false) =:= true,
                       peer_network => maps:get(<<"peer_network">>,Hello,false) =:= true,
                       torrent_parts => maps:get(<<"torrent_parts">>,Hello,false) =:= true,

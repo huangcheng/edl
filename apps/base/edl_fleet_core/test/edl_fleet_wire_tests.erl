@@ -23,8 +23,12 @@ peer_discovery_test() ->
     ?assertEqual(M,json:decode(Data)),
     ?assertEqual({ok,op,M,<<>>},edl_fleet_wire:decode(Frame)),
     ?assertMatch({ok,_},edl_fleet_wire:encode(op,Base#{<<"args">> => #{<<"id">> => Id}})),
+    Counts = M#{<<"args">> := Args#{<<"failure_counts">> => true}},
+    {ok,Wire} = edl_fleet_wire:encode(op,Counts),
+    ?assertEqual({ok,op,Counts,<<>>},edl_fleet_wire:decode(Wire)),
     [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,M#{<<"args">> := Bad})) ||
-        Bad <- [Args#{<<"discovery">> := 1},Args#{<<"other">> => true}]].
+        Bad <- [Args#{<<"discovery">> := 1},Args#{<<"failure_counts">> => false},
+                Args#{<<"other">> => true}]].
 
 placement_test() ->
     P = <<"http">>,
