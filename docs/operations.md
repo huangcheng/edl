@@ -226,6 +226,22 @@ public torrent's **Peer network** view to check DHT. Discovery uses UDP
 and may take time to find peers. Known private torrents keep DHT and peer
 exchange off. A control-only server never starts the peer network.
 
+From v0.8.16, check **Download details → Peer network** during a stall.
+A tracker can report success even if none of its peers can connect.
+A public torrent will try remaining tracker URLs on early searches.
+Compare **DHT replies** with **DHT addresses**. If no queries were sent,
+check bootstrap DNS and whether the worker has routing contacts. If no
+nodes reply, check UDP connectivity. A successful lookup can still return
+zero addresses. Peer exchange requires an established connection.
+
+For ed2k, expand **ed2k discovery** on a waiting transfer or in worker
+settings. Paste trusted server links or import a trusted `nodes.dat`
+(up to 1 MiB, versions 1–3 including the version 3 bootstrap edition).
+The browser adds distinct public Kad2 contacts with UDP ports above
+1023 to available slots. Review the 20-entry list before saving. This
+opens the listener and enables sharing of verified data for all ed2k
+downloads on that worker. Use direct sources to leave sharing off.
+
 From v0.8.15 the worker requests routing contacts as soon as bootstrap
 names resolve. Each lookup keeps up to 24 candidates and tries alternatives
 when one of the nearest eight fails. The limit is three concurrent queries

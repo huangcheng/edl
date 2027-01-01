@@ -90,7 +90,9 @@ valid(op,#{<<"ref">> := R,<<"action">> := Action,<<"args">> := #{<<"id">> := Id}
         (map_size(A) =:= 1 orelse A =:= #{<<"id">> => Id, <<"discovery">> => true}
         orelse A =:= #{<<"id">> => Id, <<"discovery">> => true, <<"failure_counts">> => true}
         orelse A =:= #{<<"id">> => Id, <<"discovery">> => true, <<"failure_counts">> => true,
-                       <<"ed2k_controls">> => true});
+                       <<"ed2k_controls">> => true}
+        orelse A =:= #{<<"id">> => Id, <<"discovery">> => true, <<"failure_counts">> => true,
+                       <<"ed2k_controls">> => true, <<"discovery_health">> => true});
 valid(op,#{<<"ref">> := R,<<"action">> := Action,
            <<"args">> := #{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,
                            <<"size">> := Size} = A} = M)
@@ -248,6 +250,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       choose_folder => maps:get(<<"choose_folder">>,Hello,false) =:= true,
                       ed2k_controls => maps:get(<<"ed2k_controls">>,Hello,false) =:= true,
                       peer_details => maps:get(<<"peer_details">>,Hello,false) =:= true,
+                      discovery_health => maps:get(<<"discovery_health">>,Hello,false) =:= true,
                       failure_counts => maps:get(<<"failure_counts">>,Hello,false) =:= true,
                       peer_discovery => maps:get(<<"peer_discovery">>,Hello,false) =:= true,
                       peer_network => maps:get(<<"peer_network">>,Hello,false) =:= true,

@@ -249,6 +249,26 @@ once, using the final cause after transport fallback. `discovery.rotations`
 counts idle connections retired to make room for new peers. Older workers
 and controllers can still exchange the original discovery summary.
 
+Worker 0.8.16 continues a stalled public torrent's tracker search even
+when the last tracker replied successfully. Each early search can try one
+unused URL in the torrent's tier order. It respects per-tracker minimum
+intervals and keeps the regular announce scheduled if the backup fails.
+This does not add trackers or change private torrent discovery.
+
+The optional BitTorrent `discovery.health` object contains counters only.
+
+| Field | Meaning |
+| --- | --- |
+| `tracker_fallbacks`, `fallback_failures` | Backup attempts during stalls and failed backup requests since start or resume |
+| `dht_queries`, `dht_replies` | Initial queries sent and successful replies in the latest lookup, summed across reporting address families. Retransmissions do not increase the query count. |
+| `dht_nodes` | Routing table entries at the end of the lookup, across reporting families |
+| `dht_busy` | At least one DHT node could not start this lookup because its queue was full |
+
+Wait for a non-null `dht_peers` before interpreting lookup counters. Zero
+replies can indicate network trouble even with routing contacts. Replies
+with no addresses mean those nodes did not supply peers for this torrent.
+Older Fleet peers continue to use the original discovery summary.
+
 The worker starts with eight requests per peer. It adjusts the window using
 delivered bytes and response times, up to 32 requests, the remote queue
 limit and the configured rate budget. A disconnect frees empty pieces
@@ -541,6 +561,11 @@ to the live task and are not written into the original link.
 choose a worker and expand **ed2k discovery**. Supply trusted ED2K server
 or Kad bootstrap endpoints, one per line, and choose a listening port.
 For a container, publish TCP and, if using Kad, UDP on the same port.
+The dashboard also accepts individual ed2k server links and imports a
+trusted eMule or aMule `nodes.dat` file locally. Review the endpoints
+and explicitly save to enable discovery. No bootstrap service is contacted
+by the importer. The file's IDs and UDP keys stay in the browser.
+
 The JSON API replaces the configuration in one request. For example
 `{"listen_port":4662,"servers":[["<host>",4661]],"kad_bootstrap":[]}`
 enables server discovery. Each list accepts up to 20 host and port pairs.

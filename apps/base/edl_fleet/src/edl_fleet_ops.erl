@@ -194,6 +194,9 @@ start(<<"magnet">>,Data,Opts) -> edl_engine:add_magnet(Data,Opts);
 start(<<"torrent">>,Data,Opts) -> edl_engine:add(base64:decode(Data),Opts).
 
 %% Older controllers require an exact set of response keys.
+network_reply(#{<<"discovery_health">> := true},Result) -> Result;
+network_reply(Args,{ok,#{protocol := bittorrent,discovery := #{health := _} = D} = View}) ->
+    network_reply(Args,{ok,View#{discovery := maps:remove(health,D)}});
 network_reply(#{<<"ed2k_controls">> := true},Result) -> Result;
 network_reply(_,{ok,#{protocol := ed2k} = View}) -> {ok,maps:remove(discovery,View)};
 network_reply(#{<<"failure_counts">> := true},Result) -> Result;
@@ -344,12 +347,21 @@ valid_network(_,_) -> false.
 valid_discovery(<<"ed2k">>,#{<<"discovery">> := D}) ->
     edl_ed2k_discovery:valid_health(D);
 valid_discovery(<<"bittorrent">>,#{<<"discovery">> := D}) when is_map(D) ->
-    valid_metrics(maps:without([<<"failures">>,<<"rotations">>],D),
+    valid_health(D) andalso
+    valid_metrics(maps:without([<<"failures">>,<<"rotations">>,<<"health">>],D),
                   [<<"tracker_peers">>,<<"dht_peers">>,<<"attempts">>,
                      <<"handshake_failures">>,<<"next_retry">>]) andalso
         maps:get(<<"handshake_failures">>,D) =< maps:get(<<"attempts">>,D)
         andalso valid_failures(D);
 valid_discovery(_,View) -> not maps:is_key(<<"discovery">>,View).
+
+valid_health(#{<<"health">> := #{<<"dht_busy">> := Busy} = H}) when is_boolean(Busy) ->
+    valid_metrics(maps:remove(<<"dht_busy">>,H),
+                  [<<"dht_queries">>,<<"dht_replies">>,<<"dht_nodes">>,
+                   <<"tracker_fallbacks">>,<<"fallback_failures">>]) andalso
+    maps:get(<<"dht_replies">>,H) =< maps:get(<<"dht_queries">>,H) andalso
+    maps:get(<<"fallback_failures">>,H) =< maps:get(<<"tracker_fallbacks">>,H);
+valid_health(D) -> not maps:is_key(<<"health">>,D).
 
 valid_failures(#{<<"failures">> := F,<<"rotations">> := N,<<"handshake_failures">> := Total})
   when is_map(F) ->

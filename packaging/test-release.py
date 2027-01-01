@@ -621,6 +621,13 @@ def check_fleet(command, work, host, tls, options, enrollment_only=False):
                         if "ip" in view["rows"][0] or "client" in view["rows"][0]:
                             raise RuntimeError("release anonymous peer view failed")
                         details = request(control, bt + "/peers?details=true&node=" + node_id)
+                        for snapshot in (view, details):
+                            health = snapshot["discovery"]["health"]
+                            if (set(health) != {"dht_queries", "dht_replies", "dht_nodes", "dht_busy",
+                                                "tracker_fallbacks", "fallback_failures"} or
+                                    health["dht_replies"] > health["dht_queries"] or
+                                    health["fallback_failures"] > health["tracker_fallbacks"]):
+                                raise RuntimeError("release discovery counters failed")
                         row = details["rows"][0]
                         if row["ip"] is not None or not row["client"] or not row["units"]:
                             raise RuntimeError("release Fleet peer details failed")

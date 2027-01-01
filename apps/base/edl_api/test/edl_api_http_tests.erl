@@ -571,6 +571,8 @@ lifecycle(Port) ->
     PeerPath = "/api/downloads/" ++ binary_to_list(Id) ++ "/peers",
     {200,#{<<"protocol">> := <<"bittorrent">>,<<"rows">> := [],<<"connected">> := 0,
            <<"discovery">> := #{<<"next_retry">> := null,<<"attempts">> := 0,
+                              <<"health">> := #{<<"tracker_fallbacks">> := 0,<<"dht_replies">> := 0,
+                                                 <<"dht_queries">> := 0,<<"dht_busy">> := false},
                               <<"rotations">> := 0,<<"failures">> := #{<<"timeout">> := 0,
                               <<"refused">> := 0,<<"protocol">> := 0}}}} = get(Port,PeerPath),
     {200, #{<<"ok">> := true}} = post(Port, "/api/downloads/" ++ binary_to_list(Id) ++ "/resume",

@@ -25,7 +25,7 @@
 
 -export([start_link/0, start_link/1]).
 -export([add_node/2, add_node/3, announce/2, announce/3, announce/4, port/0, port/1, serving/2, serving/3,
-         status/0, status/1, lookup_async/3, serving_async/2, withdraw/2, add_node_async/2]).
+         status/0, status/1, lookup_async/3, lookup_async/4, serving_async/2, withdraw/2, add_node_async/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(ALPHA, 3).
@@ -66,6 +66,9 @@
     announce_port = undefined :: pos_integer() | undefined,
     shortlist = [] :: [node_entry()],
     queried = #{} :: #{peer() => true},
+    report = undefined,
+    sent = 0,
+    replies = 0,
     inflight = 0 :: non_neg_integer(),
     peers = [] :: [peer()],
     tokened = [] :: [{binary(), addr(), inet:port_number(), binary()}],
@@ -154,6 +157,10 @@ announce(InfoHash, Port, Client) ->
 %% port performs get_peers without a second announce_peer publication.
 lookup_async(InfoHash,Port,Client) ->
     cast_nodes({announce,InfoHash,Port,Client}).
+
+%% Correlate dual-stack replies without disclosing routing or peer identities.
+lookup_async(InfoHash,Port,Client,Tag) when is_reference(Tag), is_pid(Client) ->
+    cast_nodes({lookup_report,InfoHash,Port,Client,Tag}).
 
 serving_async(InfoHash, Peers) ->
     cast_nodes({serving, InfoHash, Peers}).
@@ -382,6 +389,16 @@ handle_cast({withdraw, Hash, Owner}, #state{lookups = Lookups, serving = Serving
         (_, _) -> true
     end, Lookups),
     {noreply, S#state{lookups = Keep, serving = maps:remove(Hash, Serving)}};
+handle_cast({lookup_report,Hash,Port,Client,Tag}, S)
+  when byte_size(Hash) =:= 20, is_pid(Client), is_reference(Tag),
+       Port =:= undefined orelse (is_integer(Port) andalso Port > 0 andalso Port =< 65535) ->
+    Extra = #{info_hash => Hash,client => Client,announce_port => Port,report => Tag},
+    case start_lookup(get_peers,Hash,Extra,S) of
+        {ok,Ref,Next} -> {noreply,lookup_step(Ref,Next)};
+        {error,busy} ->
+            Client ! {dht_report,Tag,Hash,[],0,0,edl_bt_dht_table:size(S#state.table),true},
+            {noreply,S}
+    end;
 handle_cast(Msg, S) when element(1,Msg) =:= serving; element(1,Msg) =:= announce;
                          element(1,Msg) =:= add_node ->
     {reply,_,Next} = handle_call(Msg,undefined,S),
@@ -687,6 +704,7 @@ start_lookup(Kind, Target, Extra, #state{lookups = Lookups, table = T, bootstrap
             L = #lookup{ref = Ref, kind = Kind, target = Target,
                         info_hash = maps:get(info_hash, Extra, undefined),
                         client = maps:get(client, Extra, undefined),
+                        report = maps:get(report, Extra, undefined),
                         announce_port = maps:get(announce_port, Extra, undefined),
                         shortlist = Shortlist,
                         timer = erlang:start_timer(LookupTimeout, self(), {lookup_timeout, Ref})},
@@ -735,7 +753,7 @@ send_lookup_query(#lookup{ref = Ref, kind = Kind, target = Target, info_hash = I
         {error, S2} ->
             {(drop_candidate(L, Addr, Port))#lookup{queried = Queried}, S2};
         {_, S2} ->
-            {L#lookup{queried = Queried, inflight = L#lookup.inflight + 1}, S2}
+            {L#lookup{queried = Queried, sent = L#lookup.sent + 1, inflight = L#lookup.inflight + 1}, S2}
     end.
 
 drop_candidate(#lookup{shortlist = SL} = L, Addr, Port) ->
@@ -768,6 +786,7 @@ lookup_answer(Ref, {Id, Addr, Port}, Token, Peers, Nodes, #state{lookups = Looku
                 false -> Remaining
             end,
             L1 = L#lookup{inflight = L#lookup.inflight - 1,
+                          replies = L#lookup.replies + 1,
                           peers = merge_peers(L#lookup.peers, Peers),
                           tokened = Tokened,
                           shortlist = merge_nodes(Candidates, Fresh, Target, S#state.id, Addr, Port)},
@@ -806,10 +825,13 @@ on_lookup_timeout(Ref, #state{lookups = Lookups} = S) ->
     end.
 
 finish_lookup(#lookup{ref = Ref, timer = Timer, client = Client, info_hash = IH,
-                      peers = Peers, tokened = Tokened, announce_port = Port}, S) ->
+                      peers = Peers, tokened = Tokened, announce_port = Port,
+                      report = Tag, sent = Sent, replies = Replies}, S) ->
     _ = erlang:cancel_timer(Timer),
     case Client of
         undefined -> ok;
+        _ when is_reference(Tag) ->
+            Client ! {dht_report,Tag,IH,Peers,Sent,Replies,edl_bt_dht_table:size(S#state.table),false};
         _ -> Client ! {dht_peers, IH, Peers}
     end,
     S1 = S#state{lookups = maps:remove(Ref, S#state.lookups)},

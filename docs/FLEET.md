@@ -725,6 +725,14 @@ Assigned exchange frames include `peers` 15, `authorize` 16,
 `manifest` 22, `data_error` 23, `relay_open`/`relay_ready` 24–25,
 `chunk_request` 26 and `manifest_request` 27 (M11.3b).
 
+Worker 0.8.16 advertises `discovery_health`. For `peer_network` and
+`peer_details`, a controller can request this flag alongside `discovery`,
+`failure_counts` and `ed2k_controls` when all four are supported. The
+BitTorrent reply then includes the address-free `discovery.health`
+counters described in the [REST API](../README.md#peer-networks).
+Replies to earlier controllers omit these counters. The controller checks
+the shape, nonnegative counts and the upper bounds on replies and failures.
+
 Workers from 0.8.5 advertise `peer_details`. This read-only action takes
 `{id}` and returns the same bounded snapshot as `peer_network` with
 `ip`, `client`, `available` and `units` in each row. The controller

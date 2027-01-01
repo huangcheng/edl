@@ -92,7 +92,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"update_handoff">> => true,
           <<"collision">> => true, <<"paused_torrents">> => true,
           <<"ed2k_controls">> => true,
-          <<"peer_discovery">> => true, <<"failure_counts">> => true,
+          <<"discovery_health">> => true, <<"peer_discovery">> => true, <<"failure_counts">> => true,
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
           <<"peer_details">> => true, <<"peer_network">> => true, <<"torrent_parts">> => true, <<"http_headers">> => true,
           <<"delete_history">> => true, <<"history_files">> => true,

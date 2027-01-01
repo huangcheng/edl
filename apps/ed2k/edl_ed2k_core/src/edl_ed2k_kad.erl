@@ -31,8 +31,11 @@
 %% Contact :: {Id, Ip, UdpPort, TcpPort, Version}
 %%
 %% Id is the 16-byte wire form of a Kad id (aMule writes four 32-bit chunks
-%% little-endian, most significant chunk first). Ip is the 4 wire bytes in
-%% network order. Tags use the same encoding as the TCP wire codec
+%% little-endian, most significant chunk first). Ip uses network order in
+%% Erlang. Kad contact records serialize the host-order IPv4 integer
+%% little-endian (aMule KademliaUDPListener, Process2BootstrapRequest and
+%% routing replies). Source tags have their own address encoding.
+%% Tags use the same encoding as the TCP wire codec
 %% (edl_ed2k_wire:encode_tags/1, decode_tags/2); Kad tag lists carry a
 %% one-byte count.
 %%
@@ -221,7 +224,8 @@ encode_contact({Id, Ip, UdpPort, TcpPort, Version})
   when byte_size(Id) =:= 16, byte_size(Ip) =:= 4,
        UdpPort >= 0, UdpPort =< 65535, TcpPort >= 0, TcpPort =< 65535,
        Version >= 0, Version =< 255 ->
-    <<Id:16/binary, Ip:4/binary, UdpPort:16/little, TcpPort:16/little, Version:8>>.
+    <<Address:32>> = Ip,
+    <<Id:16/binary, Address:32/little, UdpPort:16/little, TcpPort:16/little, Version:8>>.
 
 encode_contacts(Contacts) ->
     iolist_to_binary([encode_contact(C) || C <- Contacts]).
@@ -323,9 +327,9 @@ known_kad2_opcodes() ->
 
 take_contacts(<<>>, 0, Acc) ->
     lists:reverse(Acc);
-take_contacts(<<Id:16/binary, Ip:4/binary, UdpPort:16/little, TcpPort:16/little,
+take_contacts(<<Id:16/binary, Address:32/little, UdpPort:16/little, TcpPort:16/little,
                 Version:8, Rest/binary>>, N, Acc) when N > 0 ->
-    take_contacts(Rest, N - 1, [{Id, Ip, UdpPort, TcpPort, Version} | Acc]);
+    take_contacts(Rest, N - 1, [{Id, <<Address:32>>, UdpPort, TcpPort, Version} | Acc]);
 take_contacts(_, _, _) ->
     throw(bad).
 

@@ -152,6 +152,20 @@ fallback, honoring the peer cap and retry cooldown. Clear the list on
 pause, completion or hybrid fallback. Private and unclassified swarms do
 not retain spare addresses (BEP-27).
 
+Worker 0.8.16 adds the following M3 and M7 checks.
+
+- [x] A stalled public swarm can request additional peers under
+  [BEP-3](https://www.bittorrent.org/beps/bep_0003.html) by continuing
+  through its [BEP-12](https://www.bittorrent.org/beps/bep_0012.html)
+  tracker tiers. Bound fallback to one unused tracker per early search,
+  preserve the regular timer on failure and respect tracker minimums.
+  A loopback test covers a failed backup followed by a working peer.
+  No extra requests for private torrents or unknown metadata.
+- [x] Count initial queries, replies and routing contacts during
+  [BEP-5](https://www.bittorrent.org/beps/bep_0005.html) lookups.
+  Correlate replies across address families, ignore stale results
+  and negotiate the extended report through Fleet.
+
 Worker 0.8.12 adds the following M3 and M7 checks.
 
 - [BEP-12](https://www.bittorrent.org/beps/bep_0012.html) keeps the
@@ -756,6 +770,16 @@ workers retain their original peer reports.
   pause/resume/remove and rate limits.
 
 ### 8.3 Kad + source exchange + sharing
+
+- [x] Worker 0.8.16 uses little-endian host-order IPv4 integers in Kad2
+  bootstrap and routing contacts, following aMule's
+  [UDP listener](https://github.com/amule-project/amule/blob/master/src/kademlia/net/KademliaUDPListener.cpp)
+  and [address conversion](https://github.com/amule-project/amule/blob/master/src/NetworkFunctions.h).
+  Golden vectors and a raw UDP referral verify the address and port.
+  The dashboard can import trusted contacts locally using the
+  [nodes.dat layout](https://github.com/amule-project/amule/blob/master/src/kademlia/routing/RoutingZone.cpp)
+  and [individual server links](https://github.com/amule-project/amule/blob/master/src/ED2KLink.cpp).
+  Public discovery and sharing remain opt-in.
 
 - `edl_ed2k_kad_node`: UDP socket, persisted 128-bit node ID,
   eMule-compatible Kademlia routing table, iterative lookup, bootstrap
@@ -1396,6 +1420,7 @@ mobile apps, and bundling into the edl release.
 | BEP-15 UDP tracker, BEP-20 peer ID, BEP-23 compact peers | M1–M2 ✅ (BEP-15 retransmits in M3) |
 | OpenAPI 3.1, CORS, bearer auth, rate limits | M4 |
 | HTTP/1.1 ranged GET, chunked, TLS; RFC 959 FTP (REST) | M6 |
+| BEP-12 tracker tiers and stalled public discovery | M3, M7 |
 | BEP-10 extension protocol | M7 |
 | BEP-9 ut_metadata, BEP-11 PEX | M7 |
 | BEP-5 DHT + BEP-42 security | M7 |

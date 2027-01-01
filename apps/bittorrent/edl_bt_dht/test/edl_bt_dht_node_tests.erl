@@ -143,10 +143,31 @@ node_test_() ->
     [?NET_TEST(t_ipv6), ?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_withdraw), ?NET_TEST(t_token),
      ?NET_TEST(t_spoofed_source), ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence),
      ?NET_TEST(t_port_publish), ?NET_TEST(t_learn_ip),
-     ?NET_TEST(t_dns_bootstrap), ?NET_TEST(t_lookup_reserve),
+     ?NET_TEST(t_dns_bootstrap), ?NET_TEST(t_lookup_reserve), ?NET_TEST(t_lookup_report),
      ?NET_TEST(t_busy), ?NET_TEST(t_status)].
 
 %% A resolved router must receive find_node while the table is cold.
+t_lookup_report() ->
+    {ok,Local} = inet:getaddr("localhost",inet),
+    {Router,_} = raw(),
+    A = start(edl_bt_dht_node,[],#{tx_timeout => 150}),
+    try
+        Port = maps:get(port,status(A)),
+        Empty = make_ref(),
+        edl_bt_dht_node:lookup_async(?IH,undefined,self(),Empty),
+        receive {dht_report,Empty,?IH,[],0,0,0,false} -> ok after 1000 -> error(no_empty) end,
+        {ok,_} = ask(Router,Port,<<"hi">>,{ping,?ID(1)}),
+        Tag = make_ref(),
+        edl_bt_dht_node:lookup_async(?IH,undefined,self(),Tag),
+        {ok,Port,{query,Tid,{get_peers,_,?IH}}} = recv_any(Router),
+        Reply = edl_bt_krpc:encode({response,Tid,{get_peers,?ID(1),<<"r">>,[],[]}}),
+        ok = gen_udp:send(Router,Local,Port,Reply),
+        receive {dht_report,Tag,?IH,[],1,1,1,false} -> ok after 1500 -> error(no_reply) end,
+        Silent = make_ref(),
+        edl_bt_dht_node:lookup_async(?IH,undefined,self(),Silent),
+        receive {dht_report,Silent,?IH,[],1,0,_,false} -> ok after 2500 -> error(no_timeout) end
+    after stop(A),gen_udp:close(Router),cleanup() end.
+
 t_dns_bootstrap() ->
     {ok, Local} = inet:getaddr("localhost", inet),
     {Sock, Port} = raw(),

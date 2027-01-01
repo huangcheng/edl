@@ -194,6 +194,33 @@ udp_reachability() ->
 
 auto_helper_test_() -> {timeout,12,fun auto_helper/0}.
 
+%% An independent aMule-format bootstrap response must lead to a HELLO
+%% at the referred UDP endpoint. An encoder/decoder round trip alone
+%% cannot catch both ends using the same incorrect byte order.
+bootstrap_referral_test_() -> {timeout,10,fun bootstrap_referral/0}.
+
+bootstrap_referral() ->
+    Dir = edl_ed2k_test_server:mk_tmp_dir(),
+    {ok,Ip} = inet:getaddr("localhost",inet),
+    {ok,Router} = gen_udp:open(0,[binary,{active,false},{ip,Ip}]),
+    {ok,Peer} = gen_udp:open(0,[binary,{active,false},{ip,Ip}]),
+    {ok,P} = inet:port(Router),
+    {ok,U} = inet:port(Peer),
+    {ok,Node} = edl_ed2k_kad_node:start_link(#{ip => Ip,tcp => 0,client => <<11:128>>,
+        bootstrap => [{Ip,P}],state_dir => Dir}),
+    try
+        {ok,{Ip,From,<<16#E4,16#01>>}} = gen_udp:recv(Router,0,4000),
+        <<Address:32>> = list_to_binary(tuple_to_list(Ip)),
+        Reply = <<16#E4,16#09,1:128,4600:16/little,8,1:16/little,
+                  2:128,Address:32/little,U:16/little,4601:16/little,8>>,
+        ok = gen_udp:send(Router,Ip,From,Reply),
+        {ok,{Ip,From,Hello}} = gen_udp:recv(Peer,0,3000),
+        ?assertMatch({ok,{hello_req,_,_,_,_}},edl_ed2k_kad:decode(Hello))
+    after
+        gen_server:stop(Node),gen_udp:close(Router),gen_udp:close(Peer),
+        edl_ed2k_test_server:rm_rf(Dir)
+    end.
+
 auto_helper() ->
     Dir = edl_ed2k_test_server:mk_tmp_dir(),
     Ip = {127,0,0,1},

@@ -221,6 +221,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
               not is_map_key(<<"discovery">>,map_get(<<"args">>,Msg)) ->
             Discovery = (maps:get(<<"args">>,Msg))#{<<"discovery">> => true},
             Args = case Capabilities of
+                #{discovery_health := true,ed2k_controls := true,failure_counts := true} ->
+                    Discovery#{<<"failure_counts">> => true,<<"ed2k_controls">> => true,
+                               <<"discovery_health">> => true};
                 #{ed2k_controls := true, failure_counts := true} ->
                     Discovery#{<<"failure_counts">> => true,<<"ed2k_controls">> => true};
                 #{failure_counts := true} -> Discovery#{<<"failure_counts">> => true};
