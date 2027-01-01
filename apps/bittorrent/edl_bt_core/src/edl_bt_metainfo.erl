@@ -12,6 +12,7 @@
 %%                  %%  absolute offset}; single-file torrents use []
 %%     announce   => binary() | undefined,
 %%     announce_list => [binary()],     %% flattened tiers
+%%     announce_tiers => [[binary()]], %% BEP-12 in metainfo order
 %%     private    => boolean(),
 %%     info_raw   => binary()}          %% exact `info` byte span (BEP-9 serving)
 %%
@@ -97,6 +98,7 @@ piece_files(MI, Index) ->
             Off < End, Off + Len > Start].
 
 -spec announce_urls(map()) -> [binary()].
+announce_urls(#{announce_tiers := _, announce_list := Urls}) -> Urls;
 announce_urls(MI) ->
     case maps:get(announce_list, MI) of
         [] -> case maps:get(announce, MI) of undefined -> []; U -> [U] end;
@@ -209,6 +211,7 @@ build_files(InfoHash, Info, Top, PL, Pieces, Name, InfoBin) ->
             case PieceCount * 20 =:= byte_size(Pieces) of
                 true ->
                     Hashes = [binary:part(Pieces, I * 20, 20) || I <- lists:seq(0, PieceCount - 1)],
+                    Tiers = announce_tiers(Top),
                     {ok, #{
                         info_hash => InfoHash,
                         name => Name,
@@ -218,7 +221,8 @@ build_files(InfoHash, Info, Top, PL, Pieces, Name, InfoBin) ->
                         hashes => Hashes,
                         files => Files,
                         announce => announce_value(Top),
-                        announce_list => announce_list(Top),
+                        announce_list => lists:append(Tiers),
+                        announce_tiers => Tiers,
                         private => maps:get(<<"private">>, Info, 0) =:= 1,
                         info_raw => InfoBin
                     }};
@@ -281,14 +285,19 @@ announce_value(Top) ->
         _ -> undefined
     end.
 
-announce_list(Top) ->
-    case maps:get(<<"announce-list">>, Top, undefined) of
-        Tiers when is_list(Tiers) ->
-            [Url || Tier <- Tiers, is_list(Tier), Url <- Tier, is_binary(Url)];
-        _ ->
+announce_tiers(Top) ->
+    %% BEP-12 ignores announce whenever announce-list is present,
+    %% including a list with no usable tiers.
+    case maps:find(<<"announce-list">>, Top) of
+        {ok,Tiers} when is_list(Tiers) ->
+            [Urls || Tier <- Tiers, is_list(Tier),
+                     Urls <- [[U || U <- Tier, is_binary(U), byte_size(U) > 0]], Urls =/= []];
+        {ok,_} -> [];
+        error ->
             case announce_value(Top) of
                 undefined -> [];
-                Url -> [Url]
+                <<>> -> [];
+                Url -> [[Url]]
             end
     end.
 
@@ -326,9 +335,11 @@ build_v2(Sha1, Info, Top, Raw) ->
         Verified = maps:from_list([{R, Hs} || {R, Hs, _} <- Groups]),
         Geometry = lists:append([Pieces || {_, _, Pieces} <- Groups]),
         V2 = crypto:hash(sha256, Raw),
+        Tiers = announce_tiers(Top),
         Common = #{meta_version => 2, info_hash_v2 => V2, piece_layers => Verified,
                    file_tree => Ordered, piece_length => PL, piece_count => Count,
-                   name => Name, announce => announce_value(Top), announce_list => announce_list(Top),
+                   name => Name, announce => announce_value(Top),
+                   announce_list => lists:append(Tiers), announce_tiers => Tiers,
                    private => maps:get(<<"private">>, Info, 0) =:= 1, info_raw => Raw},
         case maps:is_key(<<"pieces">>, Info) of
             false ->

@@ -222,6 +222,8 @@ behaviour_test_() ->
            {timeout, 20, fun() -> peers6_download(Dir) end}},
           {"IPv6 UDP tracker to IPv6 seeder",
            {timeout, 30, fun() -> ipv6_download(Dir) end}},
+          {"private tracker affinity, failover and resume with a pending announce",
+           {timeout, 30, fun() -> tracker_lifecycle(Dir) end}},
           {"a spare tracker peer fills a failed slot without another announce",
            {timeout, 20, fun() -> tracker_refill(Dir) end}},
           {"inbound peers beyond max_peers_per_torrent are refused",
@@ -520,6 +522,29 @@ private_torrent_test_() ->
            {timeout, 60, fun() -> private_download(Dir, Node) end}}]
      end}.
 
+private_tracker(Seeds) ->
+    {ok,Listener} = gen_tcp:listen(0,[binary,{active,false},{ip,loopback},{packet,http_bin}]),
+    {ok,TrackerPort} = inet:port(Listener),
+    Url = iolist_to_binary(["http://localhost:",integer_to_list(TrackerPort),"/announce"]),
+    Peers = iolist_to_binary([compact(edl_bt_test_peer:addr(P)) || P <- Seeds]),
+    Body = edl_bt_bencode:encode_bin(#{<<"interval">> => 1800, <<"peers">> => Peers}),
+    spawn(fun() -> private_tracker_loop(Listener,Body) end),
+    {Listener,Url}.
+
+private_tracker_loop(Listener,Body) ->
+    case gen_tcp:accept(Listener) of
+        {ok,Sock} ->
+            try
+                {ok,{http_request,'GET',_,_}} = gen_tcp:recv(Sock,0,3000),
+                ok = tracker_headers(Sock),
+                gen_tcp:send(Sock,["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
+                                   integer_to_list(byte_size(Body)),"\r\n\r\n",Body])
+            catch error:{badmatch,{error,closed}} -> ok
+            after gen_tcp:close(Sock) end,
+            private_tracker_loop(Listener,Body);
+        {error,closed} -> ok
+    end.
+
 private_download(Dir, Node) ->
     PieceLength = 32768,
     Data = crypto:strong_rand_bytes(65536),
@@ -541,11 +566,14 @@ private_download(Dir, Node) ->
             %% ...and the namer offers the same peer over PEX
             {ok, Namer} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
                                                  #{pex => [edl_bt_test_peer:addr(Named)], pex_idle => true}),
+            {Listener,Url} = private_tracker([Namer]),
             try
-                %% announces stay on, so that only the private flag can
-                %% keep the DHT and PEX off (the tracker URL is dead)
-                {ok, Id} = edl_engine:add(TorrentBin, #{dir => Dir, announce => true,
-                                                       seed_peers => [edl_bt_test_peer:addr(Namer)]}),
+                %% Only the idle PEX peer is authorized. A manual, DHT or
+                %% PEX connection to Named would complete the transfer.
+                {ok,Top,<<>>} = edl_bt_bencode:decode(TorrentBin),
+                Bin = edl_bt_bencode:encode_bin(Top#{<<"announce">> => Url}),
+                {ok, Id} = edl_engine:add(Bin, #{dir => Dir, announce => true,
+                                                seed_peers => [edl_bt_test_peer:addr(Named)]}),
                 timer:sleep(1500),
                 Status = edl_engine:status(Id),
                 ?assertEqual(downloading, maps:get(state, Status)),
@@ -556,6 +584,7 @@ private_download(Dir, Node) ->
                 ?assertEqual([], maps:get(serving, edl_bt_dht_node:status(Node))),
                 ok = edl_engine:remove(Id)
             after
+                gen_tcp:close(Listener),
                 edl_bt_test_peer:stop(Namer)
             end
         after
@@ -600,10 +629,11 @@ private_magnet(Dir) ->
     {ok, Seeder} = edl_bt_test_peer:start(InfoHash, Data, PieceLength,
                                           #{info_raw => maps:get(info_raw, MI), capture => self(), pex => []}),
     {ok, Other} = edl_bt_test_peer:start(InfoHash, Data, PieceLength, #{}),
+    {Listener,Url} = private_tracker([Seeder, Other]),
     try
-        Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary>>,
-        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir,
-                                                   seed_peers => [edl_bt_test_peer:addr(Seeder), edl_bt_test_peer:addr(Other)]}),
+        Magnet = <<"magnet:?xt=urn:btih:", (edl_hex:encode(InfoHash))/binary,
+                   "&tr=", (uri_string:quote(Url))/binary>>,
+        {ok, Id} = edl_engine:add_magnet(Magnet, #{dir => Dir}),
         ok = wait_for_state(Id, seeding, 600),
         receive
             {edl_handshake, Hs} ->
@@ -621,6 +651,7 @@ private_magnet(Dir) ->
         end,
         ok = edl_engine:remove(Id)
     after
+        gen_tcp:close(Listener),
         edl_bt_test_peer:stop(Seeder),
         edl_bt_test_peer:stop(Other)
     end.
@@ -705,7 +736,17 @@ dht_download(Dir, Node, Base) ->
                 ok = wait_for_state(Id, seeding, 600),
                 ?assertEqual(2, maps:get(have, edl_engine:status(Id))),
                 {ok, Data} = file:read_file(filename:join(Dir, <<"test.bin">>)),
-                ok = edl_engine:remove(Id)
+                Serving = fun() -> lists:member(InfoHash, maps:get(serving, edl_bt_dht_node:status(Node))) end,
+                torrent_pid() ! sweep,
+                ok = wait_until(Serving, 100),
+                ok = edl_engine:pause(Id),
+                ok = wait_until(fun() -> not Serving() end, 100),
+                ok = edl_engine:resume(Id),
+                ok = wait_until(fun() -> maps:get(peers, edl_engine:status(Id)) > 0 end, 200),
+                torrent_pid() ! sweep,
+                ok = wait_until(Serving, 100),
+                ok = edl_engine:remove(Id),
+                ok = wait_until(fun() -> not Serving() end, 100)
             after
                 gen_server:stop(Announcer)
             end
@@ -843,6 +884,64 @@ recv_piece(Sock, Index, Tries) ->
                 _ -> recv_piece(Sock, Index, Tries - 1)
             end
     end.
+
+tracker_lifecycle(Dir) ->
+    {ok,L} = gen_tcp:listen(0,[binary,{active,false},{ip,loopback},{packet,http_bin}]),
+    {ok,Port} = inet:port(L),
+    Base = iolist_to_binary(["http://localhost:",integer_to_list(Port)]),
+    Tiers = [[<<Base/binary,"/one">>], [<<Base/binary,"/two">>]],
+    Data = <<"tracker lifecycle">>,
+    Bin = edl_bt_test_lib:make_torrent(1024,Data,#{<<"name">> => <<"affinity.bin">>, <<"private">> => 1}),
+    {ok,Top,<<>>} = edl_bt_bencode:decode(Bin),
+    Torrent = edl_bt_bencode:encode_bin(Top#{<<"announce-list">> => Tiers}),
+    {ok,#{info_hash := Hash}} = edl_bt_metainfo:parse(Torrent),
+    {ok,Seed} = edl_bt_test_peer:start(Hash,Data,1024,#{pex_idle => true,pex => []}),
+    {ok,Id} = edl_engine:add(Torrent,#{dir => Dir}),
+    Peers = #{<<"interval">> => 1800, <<"peers">> => compact(edl_bt_test_peer:addr(Seed))},
+    Connected = fun() ->
+        {ok,Net} = edl_engine:peer_network(Id),
+        maps:get(tracker,Net) =:= ok andalso maps:get(connected,Net) =:= 1
+    end,
+    try
+        tracker_reply(tracker_request(L,<<"/one">>,started),Peers),
+        ok = wait_until(Connected,100),
+        torrent_pid() ! {announce,none},
+        tracker_reply(tracker_request(L,<<"/one">>,none),#{<<"failure reason">> => <<"busy">>}),
+        Backup = tracker_request(L,<<"/two">>,started),
+        %% No peer from the old tracker survives into the new swarm.
+        {ok,Net} = edl_engine:peer_network(Id),
+        ?assertEqual(0,maps:get(connected,Net)),
+        tracker_reply(Backup,Peers),
+        ok = wait_until(Connected,100),
+        torrent_pid() ! {announce,none},
+        Slow = tracker_request(L,<<"/two">>,none),
+        ok = edl_engine:pause(Id),
+        tracker_reply(tracker_request(L,<<"/two">>,stopped),Peers),
+        ok = edl_engine:resume(Id),
+        Fresh = tracker_request(L,<<"/two">>,started),
+        gen_tcp:close(Slow),
+        tracker_reply(Fresh,Peers),
+        ok = wait_until(Connected,100)
+    after
+        gen_tcp:close(L),
+        edl_engine:remove(Id),
+        edl_bt_test_peer:stop(Seed)
+    end.
+
+tracker_request(L,Expected,Event) ->
+    {ok,Sock} = gen_tcp:accept(L,4000),
+    {ok,{http_request,'GET',{abs_path,Path},_}} = gen_tcp:recv(Sock,0,3000),
+    [Expected,Query] = binary:split(Path,<<"?">>),
+    Events = [V || <<"event=",V/binary>> <- binary:split(Query,<<"&">>,[global])],
+    ?assertEqual(case Event of none -> []; _ -> [atom_to_binary(Event)] end,Events),
+    ok = tracker_headers(Sock),
+    Sock.
+
+tracker_reply(Sock,Reply) ->
+    Body = edl_bt_bencode:encode_bin(Reply),
+    ok = gen_tcp:send(Sock,["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
+                            integer_to_list(byte_size(Body)),"\r\n\r\n",Body]),
+    gen_tcp:close(Sock).
 
 tracker_refill(Dir) ->
     Listen = fun(Opts) ->

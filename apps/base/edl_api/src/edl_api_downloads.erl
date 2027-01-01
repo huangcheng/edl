@@ -6,6 +6,7 @@
 %%              magnet downloads, or {"magnet": "magnet:..."}
 -module(edl_api_downloads).
 -export([opts_from/1, decode_base64/1]).
+-export([sources/1]).
 -export([init/2]).
 -export([allowed_methods/2, content_types_provided/2, content_types_accepted/2,
          to_json/2, from_json/2, from_torrent/2]).
@@ -209,6 +210,13 @@ placement(Map,Selector,Delegation) ->
         Error -> Error
     end.
 
+sources([_|_] = List) when length(List) =< 256 ->
+    case peers(List,[]) of
+        {ok,Peers} -> edl_ed2k:merge_sources([],Peers);
+        _ -> {error,invalid_sources}
+    end;
+sources(_) -> {error,invalid_sources}.
+
 peers([], Acc) ->
     {ok, lists:reverse(Acc)};
 peers([P | Rest], Acc) ->
@@ -223,7 +231,8 @@ peer([Host, Port]) when is_binary(Host), is_integer(Port),
         {ok, Addr} -> {ok, {Addr, Port}};
         error -> error
     end;
-peer([A, B, C, D, Port]) when is_integer(A), is_integer(B), is_integer(C), is_integer(D),
+peer([A, B, C, D, Port]) when is_integer(A),A>=0,A=<255,is_integer(B),B>=0,B=<255,
+                              is_integer(C),C>=0,C=<255,is_integer(D),D>=0,D=<255,
                               is_integer(Port), Port > 0, Port =< 65535 ->
     {ok, {{A, B, C, D}, Port}};
 peer(#{<<"host">> := Host, <<"port">> := Port}) when is_binary(Host), is_integer(Port) ->

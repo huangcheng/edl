@@ -3,12 +3,30 @@
 -module(edl_api_fleet).
 -export([init/2]).
 
+init(Req,local_ed2k) ->
+    case edl_config:fleet_role() of
+        control_only -> failure(control_only,Req);
+        _ -> handle(cowboy_req:method(Req),local_ed2k,Req)
+    end;
 init(Req,Kind) ->
     case edl_fleet:role() of
         control -> handle(cowboy_req:method(Req),Kind,Req);
         _ -> failure(fleet_disabled,Req)
     end.
 
+handle(<<"GET">>,local_ed2k,Req) ->
+    respond(200,edl_ed2k_discovery:settings(),Req);
+handle(<<"POST">>,local_ed2k,Req) ->
+    request(Req,16384,fun edl_ed2k_discovery:configure/1,200);
+handle(<<"GET">>,ed2k,Req) ->
+    respond(200,edl_fleet_registry:request(cowboy_req:binding(id,Req),get_ed2k,#{}),Req);
+handle(<<"POST">>,ed2k,Req) ->
+    request(Req,16384,fun(M) ->
+        case edl_ed2k_discovery:valid(M) of
+            true -> edl_fleet_registry:request(cowboy_req:binding(id,Req),set_ed2k,M);
+            false -> {error,invalid_request}
+        end
+    end,200);
 handle(<<"GET">>,summary,Req) ->
     Nodes = edl_fleet_registry:nodes(),
     case edl_fleet_registry:call(tokens) of

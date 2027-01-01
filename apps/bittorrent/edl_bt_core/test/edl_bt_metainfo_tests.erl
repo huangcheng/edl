@@ -54,7 +54,16 @@ announce_list_flattened_test() ->
     {ok, MI} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(Torrent)),
     ?assertEqual([<<"http://b/announce">>, <<"http://c/announce">>, <<"http://d/announce">>],
                  edl_bt_metainfo:announce_urls(MI)),
-    ok.
+    ?assertEqual(maps:get(<<"announce-list">>, Torrent), maps:get(announce_tiers, MI)),
+    Empty = Torrent#{<<"announce-list">> => [[], [<<>>, 1], <<"invalid">>]},
+    {ok, Without} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(Empty)),
+    ?assertEqual([], edl_bt_metainfo:announce_urls(Without)),
+    BadList = Torrent#{<<"announce-list">> => <<"malformed">>},
+    {ok, Malformed} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(BadList)),
+    ?assertEqual([], edl_bt_metainfo:announce_urls(Malformed)),
+    Single = maps:remove(<<"announce-list">>, Torrent),
+    {ok, Fallback} = edl_bt_metainfo:parse(edl_bt_bencode:encode_bin(Single)),
+    ?assertEqual([[maps:get(<<"announce">>, Torrent)]], maps:get(announce_tiers,Fallback)).
 
 path_traversal_rejected_test() ->
     Info = #{<<"name">> => <<"x">>, <<"piece length">> => 1024,

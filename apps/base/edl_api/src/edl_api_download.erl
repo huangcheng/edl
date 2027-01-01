@@ -8,6 +8,8 @@
 init(Req, Opts) ->
     {cowboy_rest, Req, Opts}.
 
+allowed_methods(Req, #{view := sources} = State) ->
+    {[<<"POST">>],Req,State};
 allowed_methods(Req, #{view := peers} = State) ->
     {[<<"GET">>], Req, State};
 allowed_methods(Req, State) ->
@@ -43,6 +45,23 @@ to_json(Req, #{view := peers,owner := Owner} = State) ->
 to_json(Req, #{torrent := T} = State) ->
     {json:encode(T), Req, State}.
 
+from_json(Req0,#{view := sources,owner := Owner} = State) ->
+    case edl_api_json:read_body(Req0,min(32768,edl_api_json:max_body())) of
+        {ok,Body,Req} ->
+            Result = case edl_api_json:decode_json(Body) of
+                {ok,#{<<"peers">> := List} = M} when map_size(M) =:= 1 ->
+                    case edl_api_downloads:sources(List) of
+                        {ok,Peers} -> edl_api_tasks:run(Owner,cowboy_req:binding(id,Req),{add_sources,Peers});
+                        Error -> Error
+                    end;
+                _ -> {error,invalid_sources}
+            end,
+            case Result of
+                {ok,Added} -> edl_api_json:reply(Req,State,200,Added);
+                {error,E} -> edl_api_json:reply_error(Req,State,E)
+            end;
+        {error,E} -> edl_api_json:reply_error(Req0,State,E)
+    end;
 from_json(Req0, #{torrent := _} = State) ->
     Id = cowboy_req:binding(id, Req0),
     case edl_api_json:read_body(Req0, edl_api_json:max_body()) of

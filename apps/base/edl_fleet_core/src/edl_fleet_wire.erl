@@ -65,6 +65,19 @@ valid(op,#{<<"ref">> := R,<<"action">> := <<"update">>,
         andalso is_integer(Offset) andalso Offset >= 0 andalso Offset < Size
         andalso Offset rem 45000 =:= 0 andalso is_binary(Chunk)
         andalso byte_size(Chunk) =:= 4*((min(45000,Size-Offset)+2) div 3);
+valid(op,#{<<"ref">> := R,<<"action">> := <<"add_sources">>,
+           <<"args">> := #{<<"id">> := Id,<<"peers">> := Peers} = A} = M) ->
+    map_size(M) =:= 3 andalso map_size(A) =:= 2 andalso hex(R,32) andalso hex(Id,32)
+        andalso is_list(Peers) andalso Peers =/= [] andalso length(Peers) =< 256
+        andalso lists:all(fun([H,P]) -> text(H,15) andalso is_integer(P) andalso P>0 andalso P=<65535;
+                             (_) -> false end,Peers);
+valid(op,#{<<"ref">> := R,<<"action">> := Action,<<"args">> := A} = M)
+  when Action =:= <<"get_ed2k">>; Action =:= <<"set_ed2k">> ->
+    map_size(M) =:= 3 andalso hex(R,32) andalso is_map(A) andalso
+        case Action of
+            <<"get_ed2k">> -> map_size(A) =:= 0;
+            <<"set_ed2k">> -> map_size(A) =:= 3
+        end;
 valid(op,#{<<"ref">> := R,<<"action">> := <<"mkdir">>,
            <<"args">> := #{<<"path">> := P,<<"name">> := N} = A} = M) ->
     map_size(M) =:= 3 andalso map_size(A) =:= 2 andalso hex(R,32)
@@ -75,7 +88,9 @@ valid(op,#{<<"ref">> := R,<<"action">> := Action,<<"args">> := #{<<"id">> := Id}
   when Action =:= <<"peer_network">>; Action =:= <<"peer_details">> ->
     map_size(M) =:= 3 andalso hex(R,32) andalso task_id(Id) andalso
         (map_size(A) =:= 1 orelse A =:= #{<<"id">> => Id, <<"discovery">> => true}
-        orelse A =:= #{<<"id">> => Id, <<"discovery">> => true, <<"failure_counts">> => true});
+        orelse A =:= #{<<"id">> => Id, <<"discovery">> => true, <<"failure_counts">> => true}
+        orelse A =:= #{<<"id">> => Id, <<"discovery">> => true, <<"failure_counts">> => true,
+                       <<"ed2k_controls">> => true});
 valid(op,#{<<"ref">> := R,<<"action">> := Action,
            <<"args">> := #{<<"id">> := Id,<<"dir">> := Dir,<<"name">> := Name,
                            <<"size">> := Size} = A} = M)
@@ -225,6 +240,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       auto_update => maps:get(<<"auto_update">>,Hello,false) =:= true,
                       host_filesystem => maps:get(<<"host_filesystem">>,Hello,false) =:= true,
                       choose_folder => maps:get(<<"choose_folder">>,Hello,false) =:= true,
+                      ed2k_controls => maps:get(<<"ed2k_controls">>,Hello,false) =:= true,
                       peer_details => maps:get(<<"peer_details">>,Hello,false) =:= true,
                       failure_counts => maps:get(<<"failure_counts">>,Hello,false) =:= true,
                       peer_discovery => maps:get(<<"peer_discovery">>,Hello,false) =:= true,

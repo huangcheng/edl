@@ -141,7 +141,7 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
             {reply, {error, {invalid_magnet, Reason}}, S}
     end;
 handle_call({add_url, Url, Opts}, _From, #{config := Config} = S) ->
-    case url_download(Url) of
+    case url_download(Url,Opts) of
         {ok, Protocol, Module, Id, Extra} ->
             case ets:member(?TABLE, Id) of
                 true ->
@@ -367,13 +367,16 @@ parse_torrent(TorrentBin) ->
         _:_ -> {error, invalid_torrent}
     end.
 
-url_download(<<"ed2k:", _/binary>> = Url) ->
+url_download(<<"ed2k:", _/binary>> = Url,Opts) ->
     case edl_ed2k_link:download(Url) of
         {ok, #{hash := Hash} = File} ->
-            {ok, ed2k, edl_ed2k_download, edl_hex:encode(Hash), File};
+            case edl_ed2k:merge_sources(maps:get(peers,File),maps:get(seed_peers,Opts,[])) of
+                {ok,Peers} -> {ok, ed2k, edl_ed2k_download, edl_hex:encode(Hash), File#{peers := Peers}};
+                Error -> Error
+            end;
         Error -> Error
     end;
-url_download(Url) ->
+url_download(Url,_) ->
     case url_protocol(Url) of
         {ok, Protocol, Module} ->
             {ok, Canonical} = edl_url:canonical(Url),

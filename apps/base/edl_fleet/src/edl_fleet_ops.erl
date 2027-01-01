@@ -56,13 +56,15 @@ execute(#{<<"ref">> := Ref, <<"args">> := Args} = Request,Capacity) ->
         _ -> fail(Ref,too_large)
     end.
 
-errors() -> [task_changed,collision_unavailable,update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
+errors() -> [invalid_sources,source_limit,ed2k_unavailable,discovery_failed,task_changed,collision_unavailable,update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
              delete_busy,delete_unowned,delete_shared,delete_changed,delete_denied,
              already_exists,unsupported,invalid_limits,invalid_url,node_drained,
              node_unavailable,no_node_match,invalid_torrent,invalid_magnet].
 
 fail(Ref,E) -> #{<<"ref">> => Ref, <<"error">> => atom_to_binary(E)}.
 
+run(<<"get_ed2k">>,_,_) -> edl_ed2k_discovery:settings();
+run(<<"set_ed2k">>,Args,_) -> edl_ed2k_discovery:configure(Args);
 run(<<"update">>,Args,_) -> edl_fleet_pause:part(Args);
 run(<<"mkdir">>,#{<<"path">> := Path,<<"name">> := Name},_) ->
     edl_fleet_fs:create(Path,Name);
@@ -158,6 +160,8 @@ run(Action,#{<<"id">> := Id} = M,_) ->
                 ok -> {ok,#{<<"removed">> => Id}};
                 Error -> Error
             end;
+        <<"add_sources">> ->
+            edl_engine:add_sources(Id,lists:map(fun peer/1,maps:get(<<"peers">>,M)));
         <<"peer_network">> -> network_reply(M,edl_engine:peer_network(Id));
         <<"peer_details">> -> network_reply(M,edl_engine:peer_details(Id));
         <<"files">> -> files(edl_engine:get_files(Id));
@@ -190,6 +194,8 @@ start(<<"magnet">>,Data,Opts) -> edl_engine:add_magnet(Data,Opts);
 start(<<"torrent">>,Data,Opts) -> edl_engine:add(base64:decode(Data),Opts).
 
 %% Older controllers require an exact set of response keys.
+network_reply(#{<<"ed2k_controls">> := true},Result) -> Result;
+network_reply(_,{ok,#{protocol := ed2k} = View}) -> {ok,maps:remove(discovery,View)};
 network_reply(#{<<"failure_counts">> := true},Result) -> Result;
 network_reply(#{<<"discovery">> := true},{ok,#{discovery := D} = View}) ->
     {ok,View#{discovery := maps:without([failures,rotations],D)}};
@@ -247,6 +253,15 @@ utf8(B) ->
         _ -> unicode:characters_to_binary(B,latin1)
     end.
 
+unpack(#{<<"action">> := <<"add_sources">>,<<"args">> := #{<<"peers">> := Peers}},
+       #{<<"result">> := #{<<"added">> := N} = R})
+  when map_size(R) =:= 1,is_integer(N),N>=0,N=<length(Peers) -> {ok,R};
+unpack(#{<<"action">> := A},#{<<"result">> := R})
+  when A =:= <<"get_ed2k">>; A =:= <<"set_ed2k">> ->
+    case edl_ed2k_discovery:valid_reply(R) of
+        true -> {ok,R};
+        false -> {error,node_unavailable}
+    end;
 unpack(_,#{<<"error">> := E}) ->
     case [A || A <- errors(),atom_to_binary(A) =:= E] of
         [A] -> {error,A};
@@ -325,6 +340,8 @@ valid_network(#{<<"protocol">> := Proto,<<"rows">> := Rows,<<"total">> := Total,
         andalso length(lists:usort([maps:get(<<"number">>,R) || R <- Rows])) =:= length(Rows);
 valid_network(_,_) -> false.
 
+valid_discovery(<<"ed2k">>,#{<<"discovery">> := D}) ->
+    edl_ed2k_discovery:valid_health(D);
 valid_discovery(<<"bittorrent">>,#{<<"discovery">> := D}) when is_map(D) ->
     valid_metrics(maps:without([<<"failures">>,<<"rotations">>],D),
                   [<<"tracker_peers">>,<<"dht_peers">>,<<"attempts">>,

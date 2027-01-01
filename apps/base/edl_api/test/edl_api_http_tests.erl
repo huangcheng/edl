@@ -31,6 +31,8 @@ api_test_() ->
           {"list remains responsive during a large resume check",
            {timeout,20,fun() -> checking_snapshot(Port,Dir) end}},
           {"v2 magnet resumes from authenticated metadata", fun() -> v2_resume(Port, Dir) end},
+          {"ed2k discovery settings refresh a running transfer",
+           {timeout,20,fun() -> ed2k_discovery(Port,Dir) end}},
           {"ed2k URL downloads from a loopback share", {timeout, 20, fun() -> ed2k_transfer(Port, Dir) end}},
           {"add, list, pause, resume, delete", {timeout, 30, fun() -> lifecycle(Port) end}},
           {"error responses", {timeout, 30, fun() -> errors(Port) end}},
@@ -1030,6 +1032,47 @@ ed2k_lifecycle(Port, ReqId) ->
                  [{maps:get(<<"type">>, E), maps:get(<<"state">>, E, undefined)} ||
                      E = #{<<"protocol">> := <<"ed2k">>} <- Events, maps:get(<<"id">>, E) =:= Id]).
 
+ed2k_discovery(Port,Dir) ->
+    Local = {127,0,0,1},
+    Host = list_to_binary(inet:ntoa(Local)),
+    {ok,Group} = gen_tcp:listen(0,[{ip,Local},{active,false}]),
+    {ok,Remote} = inet:port(Group),
+    {ok,Probe} = gen_tcp:listen(0,[{ip,Local}]),
+    {ok,Listen} = inet:port(Probe),
+    gen_tcp:close(Probe),
+    application:set_env(edl_ed2k,listen_ip,Local),
+    API = "/api/ed2k",
+    Set = fun(Map) -> post(Port,API,"application/json",json:encode(Map),[]) end,
+    Off = #{listen_port => 0,servers => [],kad_bootstrap => []},
+    Active = #{listen_port => Listen,servers => [[Host,Remote]],kad_bootstrap => [[Host,Remote]]},
+    Hash = edl_hex:encode(edl_md4:hash(<<"abc">>)),
+    Link = <<"ed2k://|file|discover.bin|3|",Hash/binary,"|/">>,
+    Path = "/api/downloads/" ++ binary_to_list(Hash),
+    try
+        {200,#{<<"editable">> := true,<<"listen_port">> := 0}} = get(Port,API),
+        {400,_} = Set(Active#{listen_port := 0}),
+        {400,_} = Set(Active#{servers := [[<<"bad host">>,Remote]]}),
+        {400,_} = Set(Active#{extra => true}),
+        {201,_} = post(Port,"/api/downloads","application/json",json:encode(#{url => Link,dir => Dir}),[]),
+        {200,#{<<"total">> := 0,<<"discovery">> := #{<<"listening">> := false}}} = get(Port,Path++"/peers"),
+        {200,#{<<"health">> := #{<<"listening">> := true,<<"kad_state">> := <<"bootstrapping">>}}} = Set(Active),
+        {ok,Socket} = gen_tcp:accept(Group,3000),
+        {ok,_} = gen_tcp:recv(Socket,0,3000),
+        {200,#{<<"server">> := true,<<"kad">> := true,
+               <<"discovery">> := #{<<"server_state">> := <<"waiting_login">>}}} = get(Port,Path++"/peers"),
+        {200,#{<<"listen_port">> := Listen,<<"servers">> := [[Host,Remote]]}} = get(Port,API),
+        {409,_} = Set(Active#{listen_port := Remote}),
+        {200,#{<<"listen_port">> := Listen,<<"health">> := #{<<"listening">> := true}}} = get(Port,API),
+        gen_tcp:close(Socket),
+        {200,#{<<"health">> := #{<<"listening">> := false}}} = Set(Off),
+        {200,#{<<"server">> := false,<<"kad">> := false,<<"total">> := 0}} = get(Port,Path++"/peers")
+    after
+        Set(Off),
+        delete(Port,Path),
+        gen_tcp:close(Group),
+        application:unset_env(edl_ed2k,listen_ip)
+    end.
+
 ed2k_transfer(Port, Dir) ->
     Hash = edl_md4:hash(<<"abc">>),
     Id = edl_hex:encode(Hash),
@@ -1067,6 +1110,31 @@ ed2k_transfer(Port, Dir) ->
             {201,_} = post(Port,"/api/downloads","application/json",Fresh,[]),
             ok = wait_state(Port,Id,<<"seeding">>,100),
             {ok,<<"abc">>} = file:read_file(filename:join(Dir,<<"received (1).bin">>)),
+            {204,_} = delete(Port,Path),
+            Direct = [[list_to_binary(inet:ntoa({127,0,0,1})),binary_to_integer(Tcp)]],
+            Submit = fun(Endpoint,Params) ->
+                post(Port,Endpoint,"application/json",json:encode(Params),[])
+            end,
+            New = #{url => <<"ed2k://|file|seeded.bin|3|",Id/binary,"|/">>,dir => Dir,
+                    collision => <<"keep_both">>},
+            {400,_} = Submit("/api/downloads",New#{peers => [[<<"::1">>,1]]}),
+            {201,_} = Submit("/api/downloads",New#{peers => Direct}),
+            ok = wait_state(Port,Id,<<"seeding">>,100),
+            {ok,<<"abc">>} = file:read_file(filename:join(Dir,<<"seeded.bin">>)),
+            {409,_} = Submit(Path++"/sources",#{peers => Direct}),
+            {204,_} = delete(Port,Path),
+            {201,_} = Submit("/api/downloads",New#{url := <<"ed2k://|file|live.bin|3|",Id/binary,"|/">>}),
+            ok = wait_state(Port,Id,<<"downloading">>,100),
+            {200,_} = Submit(Path++"/pause",#{}),
+            {400,_} = Submit(Path++"/sources",#{peers => []}),
+            {400,_} = Submit(Path++"/sources",#{peers => [[256,0,0,1,1]]}),
+            {400,_} = Submit(Path++"/sources",#{peers => [[<<"::1">>,1]]}),
+            {200,#{<<"added">> := 1}} = Submit(Path++"/sources",#{peers => Direct++Direct}),
+            {200,#{<<"added">> := 0}} = Submit(Path++"/sources",#{peers => Direct}),
+            {200,#{<<"state">> := <<"paused">>,<<"sources">> := #{<<"total">> := 1}}} = get(Port,Path),
+            {200,_} = Submit(Path++"/resume",#{}),
+            ok = wait_state(Port,Id,<<"seeding">>,100),
+            {ok,<<"abc">>} = file:read_file(filename:join(Dir,<<"live.bin">>)),
             {204,_} = delete(Port,Path)
         after
             edl_ed2k_listen:stop(Listen)

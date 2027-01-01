@@ -106,6 +106,7 @@ run({delegated,Owner,Exec},Id,Action) when Action =:= remove; Action =:= pause; 
         Error -> Error
     end;
 %% External peers belong to the executor during fetch-back.
+run({delegated,_,Exec},Id,{add_sources,_} = Op) -> run(Exec,Id,Op);
 run({delegated,_,Exec},Id,Op) when Op =:= peer_network; Op =:= peer_details -> run(Exec,Id,Op);
 run({delegated,Owner,_},Id,Action) -> run(Owner,Id,Action);
 run(local,Id,Action) ->
@@ -116,6 +117,7 @@ run(local,Id,Action) ->
         resume -> edl_engine:resume(Id);
         remove -> edl_engine:remove(Id);
         remove_files -> edl_engine:remove_files(Id);
+        {add_sources,Peers} -> edl_engine:add_sources(Id,Peers);
         peer_network -> edl_engine:peer_network(Id);
         peer_details -> edl_engine:peer_details(Id);
         files -> edl_engine:get_files(Id);
@@ -132,6 +134,8 @@ run(local,Id,Action) ->
     end;
 run(Node,Id,Action) ->
     {Op,Args} = case Action of
+        {add_sources,Peers} ->
+            {add_sources,#{<<"peers">> => [[list_to_binary(inet:ntoa(IP)),P] || {IP,P} <- Peers]}};
         {set_files,L} -> {set_files,#{<<"changes">> => [[I,atom_to_binary(P)] || {I,P} <- L]}};
         {limits,M} -> {limits,maps:from_list([{atom_to_binary(K),V} || {K,V} <- maps:to_list(M)])};
         A -> {A,#{}}

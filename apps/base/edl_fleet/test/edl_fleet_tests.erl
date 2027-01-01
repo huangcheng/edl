@@ -39,6 +39,8 @@ mesh() ->
             [#{id := Id,install_method := Method,platform := Platform}] =
                 [N || #{name := <<"a">>} = N <- edl_fleet_registry:nodes()],
             [Other] = [I || #{id := I} <- edl_fleet_registry:nodes(),I =/= Id],
+            ?assertMatch({ok,#{<<"health">> := #{<<"listening">> := false}}},
+                         edl_fleet_registry:request(Id,get_ed2k,#{})),
             Folder = filename:absname(Dir),
             {ok,_} = edl_fleet_registry:call({default_folder,Other,Folder}),
             {ok,_} = edl_fleet_registry:call({default_folder,Id,Folder}),
@@ -395,6 +397,39 @@ migration_confirmation_test() ->
         after gen_server:stop(edl_fleet_upgrade) end
     after file:del_dir_r(Dir) end.
 
+ed2k_live_sources_test() ->
+    Id = binary:copy(<<"a">>,32),
+    Host = list_to_binary(inet:ntoa({127,0,0,1})),
+    Folder = <<"test-source-",(edl_hex:encode(crypto:strong_rand_bytes(8)))/binary>>,
+    ok = file:make_dir(Folder),
+    ets:new(edl_downloads,[named_table,public]),
+    {ok,Pid} = edl_ed2k_download:start_link(#{id => Id,dir => Folder,state_dir => Folder,
+        hash => edl_md4:hash(<<"abc">>),name => <<"test.bin">>,size => 3}),
+    try
+        ok = edl_ed2k_download:pause(Pid),
+        ets:insert(edl_downloads,{Id,Pid,ed2k,undefined}),
+        Call = fun(Action,Args) ->
+            Op = #{<<"ref">> => Id,<<"action">> => Action,<<"args">> => Args#{<<"id">> => Id}},
+            {ok,Frame} = edl_fleet_wire:encode(op,Op),
+            {ok,op,Wire,<<>>} = edl_fleet_wire:decode(Frame),
+            {ok,Back} = edl_fleet_wire:encode(op_reply,edl_fleet_ops:execute(Wire,1)),
+            {ok,op_reply,Reply,<<>>} = edl_fleet_wire:decode(Back),
+            edl_fleet_ops:unpack(Op,Reply)
+        end,
+        {ok,#{<<"added">> := 1}} = Call(<<"add_sources">>,#{<<"peers">> => [[Host,4662]]}),
+        {ok,Legacy} = Call(<<"peer_network">>,#{<<"discovery">> => true,<<"failure_counts">> => true}),
+        ?assertNot(maps:is_key(<<"discovery">>,Legacy)),
+        {ok,#{<<"total">> := 1,<<"discovery">> := Health,<<"rows">> := [Row]}} =
+            Call(<<"peer_network">>,#{<<"discovery">> => true,<<"failure_counts">> => true,
+                                      <<"ed2k_controls">> => true}),
+        ?assertNot(maps:is_key(<<"ip">>,Row)),
+        ?assert(edl_ed2k_discovery:valid_health(Health))
+    after
+        edl_ed2k_download:stop(Pid),
+        ets:delete(edl_downloads),
+        file:del_dir_r(Folder)
+    end.
+
 peer_network_reply_test() ->
     Op = #{<<"action">> => <<"peer_network">>},
     Row = #{number => 2,state => queued,transport => tcp,incoming => false,received => 42,
@@ -403,6 +438,9 @@ peer_network_reply_test() ->
              dropped => 0,kad => true,server => false,rows => [Row]},
     Unpack = fun(V) -> edl_fleet_ops:unpack(Op,json:decode(iolist_to_binary(json:encode(#{result => V})))) end,
     ?assertMatch({ok,#{<<"rows">> := [#{<<"rank">> := 9}]}},Unpack(View)),
+    Health = edl_ed2k_discovery:health(),
+    ?assertMatch({ok,#{<<"discovery">> := Health}},Unpack(View#{discovery => Health})),
+    ?assertEqual({error,node_unavailable},Unpack(View#{discovery => Health#{host => <<"extra">>}})),
     BT = #{protocol => bittorrent,connected => 0,connecting => 0,total => 0,seeds => 0,
            trackers => 1,tracker => ok,next_announce => 1800,private => false,
            dht => true,pex => true,rows => []},
@@ -455,6 +493,13 @@ legacy_peer_network_test() ->
             edl_fleet_registry:handle_call({request,Id,op,Op,2000},self(),State)),
         ?assertEqual({reply,{error,peer_network_unavailable},State},
             edl_fleet_registry:handle_call({request,Id,op,Details,2000},self(),State)),
+        Request = Op#{<<"action">> := <<"get_ed2k">>,<<"args">> := #{}},
+        ?assertEqual({reply,{error,ed2k_unavailable},State},
+            edl_fleet_registry:handle_call({request,Id,op,Request,2000},self(),State)),
+        Start = #{<<"ref">> => Id,<<"args">> => #{<<"type">> => <<"url">>,<<"data">> => <<"ed2k:test">>,
+                   <<"peers">> => [[<<"source">>,1234]]}},
+        ?assertEqual({reply,{error,ed2k_unavailable},State},
+            edl_fleet_registry:handle_call({request,Id,task_start,Start,2000},self(),State)),
         receive {request,op,Op} -> error(sent_to_old_worker) after 0 -> ok end
     after ets:delete(edl_fleet_nodes) end.
 

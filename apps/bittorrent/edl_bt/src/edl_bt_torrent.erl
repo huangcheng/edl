@@ -26,7 +26,9 @@
 -define(MAX_DISCOVERY_RETRY, 300000).
 -define(MAX_OUTSTANDING, 32).   %% max in-flight block requests per peer
 -define(ROTATE_IDLE, 120000).
--define(MAX_ACTIVE, 6).         %% max pieces being assembled at once
+-define(BASE_ACTIVE, 6).
+-define(MAX_ACTIVE, 24).
+-define(ACTIVE_BYTES, 16 * 1024 * 1024).
 -define(MAX_SERVE_BLOCK, 16384).
 -define(MAX_SERVE_INFLIGHT, 64).
 -define(READERS, 4).                        %% long-lived block readers, each with its own fd cache
@@ -70,6 +72,12 @@
     config :: map(),
     announce_enabled :: boolean(),
     announce_urls = [] :: [binary()],
+    tracker_tiers = [] :: [[binary()]],
+    tracker_url = undefined,
+    private = false :: boolean(),
+    announce_remaining = [],
+    announce_event = none,
+    announce_pid = undefined,
     announce_idx = 0 :: non_neg_integer(),
     announce_timer :: reference() | undefined,
     announce_in_flight = false :: boolean(),
@@ -204,7 +212,7 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         announce_key = rand:uniform(16#7FFFFFFF),
         source = maps:get(source, Spec, undefined),
         collision = maps:get(collision,Spec,undefined),
-        seed_peers = SeedPeers,
+        seed_peers = lists:sublist(SeedPeers, ?MAX_TRIED),
         fleet_role = maps:get(fleet_role,Spec,undefined),
         metainfo = MI,
         dht = Announce andalso whereis(edl_bt_dht_node) =/= undefined
@@ -232,6 +240,7 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
                 hashes = #{},
                 piece_count = 0,
                 left = 16#7FFFFFFF,
+                tracker_tiers = [[T] || T <- Trackers],
                 announce_urls = Trackers,
                 metadata = Metadata,
                 sweep_timer = SweepTimer,
@@ -271,6 +280,12 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
     Total = maps:get(total_size, MI),
     Hashes = maps:from_list(
         lists:zip(lists:seq(0, PieceCount - 1), maps:get(hashes, MI))),
+    Tiers = case {Base#state.tracker_tiers, MI} of
+        {[], #{announce_tiers := Parsed}} -> shuffle_tiers(Parsed);
+        {[], _} -> [[U] || U <- edl_bt_metainfo:announce_urls(MI)];
+        {Existing, _} -> Existing
+    end,
+    Private = maps:get(private, MI, false),
     State0 = Base#state{
         info_hash = case Base#state.fallback_from of
             undefined -> maps:get(info_hash, MI);
@@ -278,19 +293,19 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
         end,
         metainfo = MI,
         web_seeds = case application:get_env(edl_bt, web_seeds, true) of
+            true when Private -> maps:get(web_seeds, MI, []);
             true -> maps:get(web_seeds, Base#state.topics, maps:get(web_seeds, MI, []));
             _ -> []
         end,
-        announce_urls = edl_bt_metainfo:announce_urls(MI),
+        tracker_tiers = Tiers, announce_urls = lists:append(Tiers),
         hashes = Hashes,
         piece_count = PieceCount,
         left = Total
     },
     %% BEP-27: a private torrent never touches the DHT or PEX, not even a
     %% magnet that turned out private once its metadata arrived
-    Private = maps:get(private, MI, false),
     State1 = (case Private of
-                  true -> dht_off(State0);
+                  true -> private_swarm(State0);
                   false -> State0
               end)#state{pex = not Private},
     case edl_bt_storage:new(MI, State1#state.dir) of
@@ -442,7 +457,10 @@ finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := 
         true ->
             case magnet_info(Raw, Trackers, S) of
                 {need_layers, Plan, Private} ->
-                    S0 = case Private of true -> dht_off(S); false -> S end,
+                    S0 = case Private of
+                        true -> schedule_initial_announce(private_swarm(S));
+                        false -> S
+                    end,
                     Meta = (S0#state.metadata)#{layer_plan => layer_plan(Plan), layers => #{}},
                     self() ! connect_seeds,
                     request_metadata(S0#state{metadata = Meta, pex = not Private});
@@ -450,8 +468,8 @@ finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := 
                     edl_events:notify(#{<<"type">> => <<"metadata_completed">>,
                                        <<"id">> => Id,
                                        <<"info_hash">> => edl_hex:encode(InfoHash)}),
-                    S1 = notify_state(S#state{announce_urls = lists:usort(edl_bt_metainfo:announce_urls(MI) ++ Trackers),
-                                               status = checking, error = undefined}),
+                    Clean = suspend_dht(cancel_announce(S)),
+                    S1 = notify_state(Clean#state{status = checking, error = undefined}),
                     {ok, S2} = init_from_metainfo(MI, S1, S#state.sweep_timer, S#state.choke_timer),
                     S3 = S2#state{metadata = undefined, peers = apply_pending_bitfields(S2)},
                     lists:foldl(fun advertise_fast/2, S3, maps:keys(S3#state.peers));
@@ -831,17 +849,13 @@ handle_call(pause, _From, #state{status = paused} = S) ->
     {reply, ok, S};
 handle_call(pause, _From, S) ->
     WasChecking = S#state.checking,
-    S1 = stop_web(stop_peers(S#state{status = paused})),
-    cancel_timer(S#state.announce_timer),
+    S1 = suspend_dht(cancel_announce(stop_web(stop_peers(S#state{status = paused})))),
     cancel_timer(S#state.choke_timer),
-    flush_announce(),
     case WasChecking of
         true -> ok;
         false -> ok = fire_announce(S1, stopped)
     end,
-    cancel_timer(S#state.dht_timer),
-    S2 = S1#state{announce_timer = undefined, choke_timer = undefined, dht_timer = undefined,
-                  retry_at = undefined},
+    S2 = S1#state{choke_timer = undefined, retry_at = undefined},
     {reply, ok, notify_state(publish_status(checkpoint(S2)))};
 handle_call(resume, _From, #state{status = Status} = S) when Status =/= paused, Status =/= error ->
     {reply, ok, S};
@@ -865,7 +879,7 @@ handle_call(resume, _From, #state{status = error, metainfo = undefined} = S) ->
 handle_call(resume, _From, #state{status = error} = S) ->
     %% a failed check (or a crashed worker) is retried from scratch
     cancel_timer(S#state.choke_timer),
-    S1 = notify_state(publish_status(start_check(S#state{status = paused}))),
+    S1 = notify_state(publish_status(start_check(suspend_dht(cancel_announce(S#state{status = paused}))))),
     {reply, ok, S1#state{choke_timer = undefined}};
 handle_call(resume, _From, S) ->
     Status = case S#state.verified >= S#state.piece_count of
@@ -910,9 +924,8 @@ handle_info(refill_peers, #state{tracker_spares = Spares} = S) ->
 handle_info(connect_seeds, S) ->
     %% seeds are wanted both while fetching metadata and while downloading
     {noreply, case S#state.status of
-        downloading -> web_pump(maybe_connect(S#state.seed_peers, S));
-        metadata -> maybe_connect(S#state.seed_peers, S);
-        _ -> S
+        downloading -> web_pump(retry_seeds(S));
+        _ -> retry_seeds(S)
     end};
 handle_info({output_layout,Name,Storage}, S) ->
     Readers = case map_size(S#state.readers) of
@@ -945,6 +958,8 @@ handle_info({piece_written, Pid, Index, Result}, #state{writing = Writing} = S) 
         _ ->
             {noreply, S}
     end;
+handle_info({timeout, Ref, {announce, Event}}, #state{announce_timer = Ref} = S) ->
+    handle_info({announce, Event}, S#state{announce_timer = undefined});
 handle_info({announce, _Event}, #state{announce_in_flight = true} = S) ->
     {noreply, S};
 handle_info({announce, _}, #state{status = Status} = S)
@@ -953,23 +968,19 @@ handle_info({announce, _}, #state{status = Status} = S)
 handle_info({announce, _Event}, #state{announce_urls = []} = S) ->
     {noreply, S};
 handle_info({announce, Event}, S) ->
-    {noreply, do_announce(Event, S#state{announce_timer = undefined})};
-handle_info({announce_result, Result}, #state{announce_ref = Ref} = S) ->
-    _ = demonitor_ref(Ref),
-    {noreply, handle_announce_result(Result,
-                                     S#state{announce_in_flight = false,
-                                            announce_ref = undefined})};
-handle_info({announce_result, _Result}, S) ->
-    {noreply, S#state{announce_in_flight = false}};
+    {noreply, do_announce(Event, S)};
+handle_info({announce_result, Pid, Result}, #state{announce_pid = Pid} = S) when is_pid(Pid) ->
+    demonitor_ref(S#state.announce_ref),
+    {noreply, handle_announce_result(Result, clear_announce(S))};
+handle_info({announce_result, _, _}, S) ->
+    {noreply, S};
 %% BEP-5: one get_peers lookup, which also announces us to every node that
 %% answers; the peers it finds are connected like tracker peers. Only while
 %% DHT use is on: a lookup that was already running when a magnet turned out
 %% private has its answer dropped (BEP-27).
-handle_info(dht_tick, #state{dht = true, status = Status} = S)
+handle_info({timeout, Ref, dht_tick}, #state{dht_timer = Ref, dht = true, status = Status} = S)
   when Status =/= paused, Status =/= checking, Status =/= error ->
     {noreply, schedule_dht(?DHT_INTERVAL, lookup_peers(edl_bt_listener:port(), S))};
-handle_info(dht_tick, S) ->
-    {noreply, S#state{dht_timer = undefined}};
 handle_info({dht_peers, InfoHash, Peers}, #state{dht = true, info_hash = InfoHash, status = Status} = S)
   when Status =:= downloading; Status =:= metadata; Status =:= seeding ->
     Count = case S#state.dht_peers of null -> 0; N -> N end,
@@ -1054,18 +1065,7 @@ handle_info({'DOWN', Ref, process, _, Reason}, #state{proof_jobs = Jobs} = S)
     end,
     {noreply, S#state{proof_jobs = Remaining}};
 handle_info({'DOWN', Ref, process, _Pid, Reason}, #state{announce_ref = Ref} = S) ->
-    S1 = S#state{announce_in_flight = false, announce_ref = undefined},
-    case Reason of
-        normal ->
-            {noreply, S1};
-        _ ->
-            logger:info("edl[~s] announce worker crashed: ~0p", [S1#state.id, Reason]),
-            S2 = case S1#state.status of
-                paused -> S1;
-                _ -> schedule_announce(?ANNOUNCE_RETRY, none, S1)
-            end,
-            {noreply, S2}
-    end;
+    {noreply, handle_announce_result({error, {announce_crashed, Reason}}, clear_announce(S))};
 handle_info({'DOWN', Ref, process, _Worker, Reason}, #state{check_ref = Ref} = S) ->
     %% the result message normally arrives first and clears check_ref; a
     %% DOWN that still matches means the worker died before reporting
@@ -1092,7 +1092,7 @@ handle_info({'DOWN', Ref, process, Worker, Reason}, #state{writing = Writing} = 
 handle_info(sweep, #state{status = paused} = S) ->
     {noreply, S#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)}};
 handle_info(sweep, #state{status = metadata} = S) ->
-    S1 = dht_serving(maybe_fallback(S)),
+    S1 = retry_seeds(maybe_fallback(prune_tried(S, now_ms()))),
     {noreply, request_metadata(S1#state{sweep_timer = erlang:send_after(?SWEEP_INTERVAL, self(), sweep)})};
 handle_info(sweep, S) ->
     Now = now_ms(),
@@ -1118,9 +1118,9 @@ handle_info(sweep, S) ->
         fun(_Index, {Blocks, Requested}) ->
             {Blocks, filter_requests(Requested, fun({_, T}) -> Now - T < ?REQUEST_TIMEOUT end)}
         end, S0#state.active),
-    Tried = maps:filter(fun(_,Until) -> Until > Now end,S0#state.tried),
-    Ready = maybe_fallback(rotate_idle(release_unused(Paced#state{active = Active2,tried = Tried}),Now)),
-    S1 = retry_discovery(arm_discovery(Ready),Now),
+    Pruned = prune_tried(Paced#state{active = Active2}, Now),
+    Ready = maybe_fallback(rotate_idle(release_unused(Pruned),Now)),
+    S1 = retry_discovery(arm_discovery(retry_seeds(Ready)),Now),
     %% Released blocks may now be picked up by other peers.
     S2 = maps:fold(fun(Pid, _Peer, Acc) -> need_work(Pid, Acc) end, S1, S1#state.peers),
     S3 = publish_status(maybe_pex(dht_serving(S2), Now)),
@@ -1140,13 +1140,11 @@ maybe_fallback(#state{status = Status, peers = Peers, writing = Writes,
     case (case MI of undefined -> Topics; _ -> MI end) of
         #{hybrid := true, info_hash_v2 := V2} ->
             fire_announce(S, stopped),
-            cancel_timer(S#state.announce_timer),
-            flush_announce(),
-            _ = dht_serving(S),
+            Clean = suspend_dht(cancel_announce(S)),
             self() ! connect_seeds,
-            S1 = S#state{info_hash = edl_bt_v2_hash:truncate(V2), fallback_from = Old,
+            S1 = Clean#state{info_hash = edl_bt_v2_hash:truncate(V2), fallback_from = Old,
                          tried = #{}, tracker_spares = [], dht_spares = [], active = #{}, contributors = #{}, blocks_left = undefined,
-                         announce_timer = undefined, announce_idx = 0},
+                         announce_timer = undefined, announce_idx = 0, tracker_url = undefined},
             publish_status(schedule_dht(0, schedule_initial_announce(S1)));
         _ -> S
     end;
@@ -1253,7 +1251,7 @@ arm_choke_timer(#state{choke_timer = Old}) ->
     erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick).
 
 set_error_status(S) ->
-    S#state{status = error}.
+    suspend_dht(cancel_announce(S#state{status = error})).
 
 handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, status = Status} = S) ->
     Max = maps:get(max_peers, Config, 30),
@@ -1262,7 +1260,10 @@ handle_peer_ready(Pid, Handshake, Addr, #state{peers = Peers, config = Config, s
     %% connections, and beyond max_peers the socket is closed at once
     Transport = maps:get(transport,Handshake,tcp),
     Permit = Transport =/= fleet orelse (fleet_allowed(S) andalso (Known orelse fleet_count(Peers)<4)),
-    case Permit andalso (Known orelse (Status =/= paused andalso maps:size(Peers) < Max)) of
+    %% A late outgoing handshake from a discarded swarm is never an inbound peer.
+    IncomingAllowed = not maps:get(outbound,Handshake,false) andalso
+                      Status =/= paused andalso maps:size(Peers) < Max,
+    case Permit andalso (Known orelse IncomingAllowed) of
         false ->
             edl_bt_peer:stop(Pid),
             S;
@@ -1348,7 +1349,7 @@ our_extended_handshake(#state{pex = Pex} = S) ->
            end,
     %% the private flag of a magnet is unknown until its metadata arrives;
     %% advertising ut_pex leaks nothing, the exchange itself stays gated
-    M = case Pex orelse S#state.status =:= metadata of
+    M = case Pex orelse (S#state.status =:= metadata andalso not S#state.private) of
             true -> #{<<"ut_metadata">> => ?UT_METADATA, <<"ut_pex">> => ?UT_PEX};
             false -> #{<<"ut_metadata">> => ?UT_METADATA}
         end,
@@ -1482,17 +1483,72 @@ apply_choke(Pid, #{am_choking := Choking}, ShouldUnchoke, S) ->
 %% Announcing
 %%-----------------------------------------------------------------------------
 
-do_announce(Event, #state{announce_urls = Urls, announce_idx = Idx} = S) ->
-    Url = lists:nth((Idx rem length(Urls)) + 1, Urls),
-    Params = announce_params(S, Event),
+%% BEP-12 shuffles each tier once. A successful URL moves to the front
+%% of its own tier, never ahead of a higher-priority tier.
+shuffle_tiers(Tiers) ->
+    [[U || {_,U} <- lists:sort([{rand:uniform(),Url} || Url <- Tier])] || Tier <- Tiers].
+
+promote_tracker(#state{tracker_tiers = []} = S) -> S;
+promote_tracker(#state{tracker_tiers = Tiers, tracker_url = Url} = S) ->
+    Next = [case lists:member(Url,Tier) of
+                true -> [Url | lists:delete(Url,Tier)];
+                false -> Tier
+            end || Tier <- Tiers],
+    S#state{tracker_tiers = Next, announce_urls = lists:append(Next)}.
+
+%% Once a magnet reveals a private info dictionary, discard every
+%% unverified address, including manual seeds and pending uTP hints.
+private_swarm(#state{private = true} = S) -> S;
+private_swarm(S) ->
+    Clean = disconnect_swarm(suspend_dht(cancel_announce(S))),
+    Clean#state{private = true, dht = false, pex = false, seed_peers = [], dht_peers = null}.
+
+disconnect_swarm(S) ->
+    %% A socket owner may still be inside connect, unable to handle a stop cast.
+    [exit(Pid, shutdown) || Pid <- maps:keys(S#state.peers)],
+    stop_peers(S#state{tried = #{}, utp_candidates = #{}, tracker_peers = null}).
+
+tracker_order(#state{private = true, tracker_url = Current, announce_error = undefined,
+                     announce_urls = Urls}) when is_binary(Current) ->
+    lists:uniq([Current | Urls]);
+tracker_order(#state{announce_urls = Urls}) ->
+    lists:uniq(Urls).
+
+do_announce(Event, S) ->
+    cancel_timer(S#state.announce_timer),
+    try_tracker(Event, tracker_order(S), S#state{announce_timer = undefined}).
+
+try_tracker(Event, [Url | Rest], #state{announce_idx = Idx, tracker_url = Old} = S) ->
+    %% BEP-27 forbids mixing swarms even during tracker failover.
+    Next = case S#state.private andalso Old =/= undefined andalso Old =/= Url of
+        true -> disconnect_swarm(S);
+        false -> S
+    end,
+    WireEvent = case Old =/= undefined andalso Old =/= Url andalso Event =:= none of
+        true -> started;
+        false -> Event
+    end,
+    Params = announce_params(Next, WireEvent),
     Parent = self(),
     {Worker, Ref} = erlang:spawn_monitor(fun() ->
         Result = try edl_bt_announcer:announce(Url, Params)
                  catch Class:Reason -> {error, {announce_crashed, {Class, Reason}}} end,
-        Parent ! {announce_result, Result}
+        Parent ! {announce_result, self(), Result}
     end),
-    _ = Worker,
-    S#state{announce_in_flight = true, announce_idx = Idx + 1, announce_ref = Ref}.
+    Next#state{announce_in_flight = true, announce_idx = Idx + 1, announce_ref = Ref,
+               announce_pid = Worker, tracker_url = Url, announce_remaining = Rest, announce_event = WireEvent}.
+
+clear_announce(S) ->
+    S#state{announce_in_flight = false, announce_ref = undefined, announce_pid = undefined}.
+
+cancel_announce(S) ->
+    cancel_timer(S#state.announce_timer),
+    demonitor_ref(S#state.announce_ref),
+    case S#state.announce_pid of
+        undefined -> ok;
+        Pid -> exit(Pid, kill)
+    end,
+    clear_announce(S#state{announce_timer = undefined, announce_remaining = [], announce_event = none}).
 
 handle_announce_result({ok, _Resp}, #state{status = paused} = S) ->
     publish_status(S#state{announce_error = undefined});
@@ -1509,17 +1565,20 @@ handle_announce_result({ok, Resp}, S) ->
         At when S#state.dht -> At;
         At -> max(At,Allowed)
     end,
-    S1 = schedule_announce(IntervalMs, none, S#state{retry_at = Retry}),
+    Promoted = promote_tracker(S#state{announce_remaining = [], announce_event = none}),
+    S1 = schedule_announce(IntervalMs, none, Promoted#state{retry_at = Retry}),
     S2 = connect_tracker(Addrs, S1#state{announce_error = undefined, interval = IntervalMs,
                          tracker_peers = length(Addrs), tracker_allowed = Allowed}),
     publish_status(S2);
 handle_announce_result({error, Reason}, #state{status = paused} = S) ->
     logger:info("edl[~s] announce failed: ~0p", [S#state.id, Reason]),
     publish_status(S#state{announce_error = Reason});
+handle_announce_result({error, _}, #state{announce_remaining = [_|_] = More} = S) ->
+    try_tracker(S#state.announce_event, More, S);
 handle_announce_result({error, Reason}, S) ->
     logger:info("edl[~s] announce failed (~0p); retrying in ~ps",
                 [S#state.id, Reason, ?ANNOUNCE_RETRY div 1000]),
-    S1 = schedule_announce(?ANNOUNCE_RETRY, none, S),
+    S1 = schedule_announce(?ANNOUNCE_RETRY, S#state.announce_event, S),
     publish_status(S1#state{announce_error = Reason}).
 
 schedule_announce(_DelayMs, _Event, #state{status = Status} = S)
@@ -1527,10 +1586,11 @@ schedule_announce(_DelayMs, _Event, #state{status = Status} = S)
     S;
 schedule_announce(DelayMs, Event, #state{announce_timer = Old} = S) ->
     cancel_timer(Old),
-    S#state{announce_timer = erlang:send_after(DelayMs, self(), {announce, Event})}.
+    S#state{announce_timer = erlang:start_timer(DelayMs, self(), {announce, Event})}.
 
 schedule_initial_announce(S) ->
-    Fresh = arm_discovery(S#state{retry_at = undefined, retry_delay = ?DISCOVERY_RETRY,
+    Idle = cancel_announce(S),
+    Fresh = arm_discovery(Idle#state{retry_at = undefined, retry_delay = ?DISCOVERY_RETRY,
                                 tracker_allowed = undefined, tracker_peers = null, dht_peers = null,
                                 attempts = 0, handshake_failures = 0, failure_counts = #{}, rotations = 0}),
     case S#state.announce_enabled andalso S#state.announce_urls =/= [] of
@@ -1543,12 +1603,6 @@ cancel_timer(Timer) -> erlang:cancel_timer(Timer), ok.
 
 demonitor_ref(undefined) -> ok;
 demonitor_ref(Ref) -> erlang:demonitor(Ref, [flush]), ok.
-
-flush_announce() ->
-    receive
-        {announce, _Event} -> flush_announce()
-    after 0 -> ok
-    end.
 
 clamp_interval(Interval, MinInterval) ->
     I = valid_interval(Interval, 1800),
@@ -1579,7 +1633,7 @@ announce_params(#state{info_hash = IH, peer_id = PeerId,
     }.
 
 %% One-shot fire-and-forget announce (stopped/completed events).
-fire_announce(#state{announce_enabled = true, announce_urls = [Url | _]} = S, Event) ->
+fire_announce(#state{announce_enabled = true, tracker_url = Url} = S, Event) when is_binary(Url) ->
     Params = announce_params(S, Event),
     _ = spawn(fun() ->
         try edl_bt_announcer:announce(Url, Params)
@@ -1652,9 +1706,7 @@ search_for_peers(#state{retry_delay = Delay,tracker_allowed = Allowed} = S,Now) 
          Now >= Allowed andalso not S#state.announce_in_flight andalso
          S#state.announce_error =:= undefined of
         true ->
-            cancel_timer(S#state.announce_timer),
-            flush_announce(),
-            do_announce(none, S2#state{announce_timer = undefined});
+            do_announce(none, S2);
         false -> S2
     end.
 
@@ -1676,23 +1728,20 @@ schedule_dht(_DelayMs, #state{status = Status} = S)
     S;
 schedule_dht(DelayMs, S) ->
     cancel_timer(S#state.dht_timer),
-    S#state{dht_timer = erlang:send_after(DelayMs, self(), dht_tick)}.
+    S#state{dht_timer = erlang:start_timer(DelayMs, self(), dht_tick)}.
 
-dht_off(#state{dht = true, info_hash = InfoHash} = S) ->
+suspend_dht(#state{dht = true, info_hash = Hash} = S) ->
     cancel_timer(S#state.dht_timer),
-    _ = dht_call(fun() -> edl_bt_dht_node:serving(InfoHash, []) end),
-    S#state{dht = false, dht_timer = undefined};
-dht_off(S) ->
-    S.
-
-dht_call(Fun) ->
-    try Fun() catch exit:_ -> {error, dht_down} end.
+    edl_bt_dht_node:withdraw(Hash, self()),
+    S#state{dht_timer = undefined, dht_spares = []};
+suspend_dht(S) -> S.
 
 %% Our connected peers are swarm peers: a get_peers for this torrent names
 %% them before the peers announced to the node.
-dht_serving(#state{dht = true, info_hash = InfoHash, peers = Peers} = S) ->
+dht_serving(#state{dht = true, info_hash = InfoHash, peers = Peers, status = Status} = S)
+  when Status =:= downloading; Status =:= seeding ->
     Addrs = [Addr || #{addr := Addr} = P <- maps:values(Peers), nameable(P)],
-    _ = dht_call(fun() -> edl_bt_dht_node:serving(InfoHash, Addrs) end),
+    edl_bt_dht_node:serving_async(InfoHash, Addrs),
     S;
 dht_serving(S) ->
     S.
@@ -1828,6 +1877,18 @@ fill_slots(Rest, #state{peers = Peers} = S, _, Max, _) when map_size(Peers) >= M
     S#state{tracker_spares = lists:sublist(Rest, ?TRACKER_PEERS)};
 fill_slots([Addr|Rest], S, Connected, Max, Now) ->
     fill_slots(Rest, maybe_connect_one(Addr, S, Connected, Now), Connected, Max, Now).
+
+prune_tried(#state{tried = Tried} = S, Now) ->
+    S#state{tried = maps:filter(fun(_,Until) -> Until > Now end, Tried)}.
+
+%% Explicit peers are independent of the tracker/DHT announce option.
+%% The same per-address cooldown and connection cap cover every sweep.
+retry_seeds(#state{seed_peers = []} = S) -> S;
+retry_seeds(#state{private = true} = S) -> S;
+retry_seeds(#state{status = metadata, seed_peers = Seeds} = S) -> maybe_connect(Seeds, S);
+retry_seeds(#state{status = downloading, seed_peers = Seeds} = S) ->
+    case wanted_mask(S) of 0 -> S; _ -> maybe_connect(Seeds, S) end;
+retry_seeds(S) -> S.
 
 maybe_connect(Addrs, #state{status = Status} = S) when Status =:= paused; Status =:= checking ->
     _ = Addrs,
@@ -1976,10 +2037,24 @@ release_unused(#state{active = Active,contributors = Sources} = S) ->
             S#state{active = Keep,contributors = maps:without(Lost,Sources),blocks_left = undefined}
     end.
 
+%% Size the working set in whole pieces from the peers' measured request
+%% windows. Count pieces handed off for verification until the writer
+%% returns. A single oversized piece must always be able to make progress.
+active_limit(#state{metainfo = #{piece_length := PL}, peers = Peers, writing = Writing} = S) ->
+    Demand = maps:fold(fun
+        (_, #{ready := true, choking := false, bitfield := Bits} = Peer, N) when Bits =/= 0 ->
+            N + request_limit(Peer, S);
+        (_, _, N) -> N
+    end, 0, Peers),
+    Blocks = edl_bt_piece:block_count(PL),
+    Needed = max(?BASE_ACTIVE, (Demand + Blocks - 1) div Blocks),
+    Budget = max(1, ?ACTIVE_BYTES div PL),
+    max(0, min(?MAX_ACTIVE, min(Budget, Needed)) - map_size(Writing)).
+
 %% At capacity, an idle partial piece unavailable from any willing peer
 %% may yield its slot. Keep it if no alternative can actually be requested.
-make_room(PeerHave,Now,#state{active = Active,peers = Peers,writing = Writing} = S)
-  when map_size(Active) >= ?MAX_ACTIVE ->
+make_room(PeerHave,Now,Limit,#state{active = Active,peers = Peers,writing = Writing} = S)
+  when Limit > 0, map_size(Active) >= Limit ->
     Idle = [{map_size(B),I} || {I,{B,R}} <- maps:to_list(Active),map_size(R) =:= 0],
     case Idle of
         [] -> S;
@@ -2004,7 +2079,7 @@ make_room(PeerHave,Now,#state{active = Active,peers = Peers,writing = Writing} =
                             contributors = maps:remove(Victim,S#state.contributors)}
             end
     end;
-make_room(_,_,S) -> S.
+make_room(_,_,_,S) -> S.
 
 update_peer(Pid, Fun, #state{peers = Peers} = S) when is_function(Fun, 1) ->
     case maps:find(Pid, Peers) of
@@ -2151,7 +2226,7 @@ do_peer_msg(Pid, {dht_port, Port}, #state{dht = true, peers = Peers} = S)
   when is_integer(Port), Port > 0, Port =< 65535 ->
     case maps:find(Pid, Peers) of
         {ok, #{transport := fleet}} -> ok;
-        {ok, #{addr := {Ip, _}}} -> _ = dht_call(fun() -> edl_bt_dht_node:add_node(Ip, Port) end);
+        {ok, #{addr := {Ip, _}}} -> edl_bt_dht_node:add_node_async(Ip, Port);
         error -> ok
     end,
     S;
@@ -2518,7 +2593,10 @@ pick_blocks(Pid, Want, #state{peers = Peers} = Initial) ->
                    {Rejected, Until} when Until > Now -> Available band bnot (1 bsl Rejected);
                    _ -> Available
                end,
-    #state{active = Active} = S = make_room(PeerHave,Now,Initial),
+    %% If demand shrank, an unavailable piece can still yield its slot
+    %% immediately. Let the other partial pieces drain without opening more.
+    Limit = max(active_limit(Initial), map_size(Initial#state.active)),
+    #state{active = Active} = S = make_room(PeerHave,Now,Limit,Initial),
     {Endgame, S1} = endgame(S),
     {Taken1, Active1} =
         lists:foldl(
@@ -2541,8 +2619,8 @@ pick_blocks(Pid, Want, #state{peers = Peers} = Initial) ->
     Remaining = Want - length(Taken1),
     ActiveCount = maps:size(Active1),
     {Taken2, Active2} =
-        case Remaining > 0 andalso ActiveCount < ?MAX_ACTIVE of
-            true -> open_new_pieces(Pid, Remaining, Active1, PeerHave, Now, S, Endgame);
+        case Remaining > 0 andalso ActiveCount < Limit of
+            true -> open_new_pieces(Pid, Remaining, Active1, PeerHave, Now, S, Endgame, Limit);
             false -> {[], Active1}
         end,
     {Taken1 ++ Taken2, S1#state{active = Active2}}.
@@ -2588,15 +2666,15 @@ mark_requested(Index, Blocks, Pid, Now, Active) ->
         end, Requested, Blocks),
     maps:put(Index, {BlocksMap, Requested2}, Active).
 
-open_new_pieces(Pid, Want, Active, PeerHave, Now, S, Endgame) ->
+open_new_pieces(Pid, Want, Active, PeerHave, Now, S, Endgame, Limit) ->
     Eligible = PeerHave band wanted_mask(S),
     case Eligible of
         0 -> {[], Active};
-        _ -> open_ranked(Pid, Want, Active, Eligible, Now, S, Endgame)
+        _ -> open_ranked(Pid, Want, Active, Eligible, Now, S, Endgame, Limit)
     end.
 
 open_ranked(Pid, Want, Active, Eligible, Now,
-            #state{piece_count = Count, writing = Writing, peers = Peers} = S, Endgame) ->
+            #state{piece_count = Count, writing = Writing, peers = Peers} = S, Endgame, Limit) ->
     Suggested = maps:get(suggested, maps:get(Pid, Peers), undefined),
     %% Shifting a torrent-sized integer for every peer and index copies
     %% the remaining words. Index bytes instead. Peers covering every
@@ -2612,7 +2690,7 @@ open_ranked(Pid, Want, Active, Eligible, Now,
                      not recently_failed(S, Index, Now)],
     Sorted = lists:keysort(2, Candidates),
     lists:foldl(
-        fun({Index, _Availability}, {Taken, Acc}) when length(Taken) < Want, map_size(Acc) < ?MAX_ACTIVE ->
+        fun({Index, _Availability}, {Taken, Acc}) when length(Taken) < Want, map_size(Acc) < Limit ->
             PieceSize = wire_size(S, Index),
             Free = [{Index, B, L}
                     || {B, L} <- free_blocks(PieceSize, #{}, #{}, Want - length(Taken),
@@ -2984,23 +3062,25 @@ finish_checkpoint(#state{resume_ref = Ref}) ->
 
 terminate(Reason, #state{storage = Storage} = S) when is_map(Storage) ->
     finish_checkpoint(checkpoint(S)),
-    cancel_timer(S#state.announce_timer),
+    _ = cancel_announce(S),
     cancel_timer(S#state.sweep_timer),
     cancel_timer(S#state.choke_timer),
-    _ = dht_off(S),
+    _ = suspend_dht(S),
     _ = stop_web(S),
     _ = stop_peers(S),
     [Reader ! stop || Reader <- maps:keys(S#state.readers)],
     _ = edl_bt_storage:close(Storage),
-    case Reason of
-        normal -> fire_announce(S, stopped);
-        shutdown -> fire_announce(S, stopped);
-        _ -> ok
-    end,
-    ok;
-terminate(_Reason, S) ->
-    _ = dht_off(S),
-    ok.
+    final_announce(Reason, S);
+terminate(Reason, S) ->
+    _ = cancel_announce(S),
+    _ = suspend_dht(S),
+    _ = stop_peers(S),
+    final_announce(Reason, S).
+
+final_announce(_, #state{status = paused}) -> ok;
+final_announce(Reason, S) when Reason =:= normal; Reason =:= shutdown ->
+    fire_announce(S, stopped);
+final_announce(_, _) -> ok.
 
 code_change(_OldVsn, S, _Extra) ->
     {ok, S}.
@@ -3327,7 +3407,8 @@ discovery_announce(Peers) ->
         ok = gen_tcp:send(Sock,["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
             integer_to_list(byte_size(Body)),"\r\n\r\n",Body]),
         gen_tcp:close(Sock),
-        Result = receive {announce_result,{ok,_}} = Reply -> Reply after 2000 -> error(no_response) end,
+        Worker = Started#state.announce_pid,
+        Result = receive {announce_result,Worker,{ok,_}} = Reply -> Reply after 2000 -> error(no_response) end,
         {noreply,Done} = handle_info(Result,Started),
         ?assertNot(Done#state.announce_in_flight),
         cancel_timer(Done#state.announce_timer)
@@ -3406,8 +3487,27 @@ disjoint_peers_test() ->
     ?assertEqual(6,map_size(Next#state.active)),
     ?assertEqual(5,map_size(Next#state.contributors)),
     ?assertNot(is_map_key(0,Next#state.contributors)),
-    ?assertEqual(Partial,(make_room(0,now_ms(),Alone))#state.active),
-    ?assertEqual(Partial,(make_room(64,now_ms(),S#state{active = Partial}))#state.active).
+    Shrunk = Alone#state{active = Partial#{6 => {#{0 => received},#{}}}, peers = #{self() => Other#{bitfield => 128}}},
+    {[{7,0,16384}],Replaced} = pick_blocks(self(),1,Shrunk),
+    ?assertEqual(7,map_size(Replaced#state.active)),
+    ?assertEqual(Partial,(make_room(0,now_ms(),active_limit(Alone),Alone))#state.active),
+    ?assertEqual(Partial,(make_room(64,now_ms(),active_limit(S),S#state{active = Partial}))#state.active).
+
+active_limit_test() ->
+    P = #{ready => true, choking => false, bitfield => 1, window => 32},
+    Peers = maps:from_list([{I, P} || I <- lists:seq(1, 12)]),
+    S = #state{metainfo = #{piece_length => 262144}, peers = Peers, down_limiter = unlimited},
+    ?assertEqual(24, active_limit(S)),
+    ?assertEqual(6, active_limit(S#state{peers = #{one => P}})),
+    ?assertEqual(6, active_limit(S#state{peers = maps:map(fun(_,V) -> V#{ready => false} end, Peers)})),
+    ?assertEqual(6, active_limit(S#state{peers = maps:map(fun(_,V) -> V#{choking => true} end, Peers)})),
+    ?assertEqual(12, active_limit(S#state{peers = maps:map(fun(_,V) -> V#{reqq => 16} end, Peers)})),
+    Big = S#state{metainfo = #{piece_length => 4194304}},
+    ?assertEqual(4, active_limit(Big)),
+    ?assertEqual(3, active_limit(Big#state{writing = #{0 => busy}})),
+    Huge = S#state{metainfo = #{piece_length => 33554432}},
+    ?assertEqual(1, active_limit(Huge)),
+    ?assertEqual(0, active_limit(Huge#state{writing = #{0 => busy}})).
 
 adaptive_window_test() ->
     S = #state{down_limiter = unlimited},
@@ -3512,8 +3612,9 @@ announce_timeout_retry() ->
         {ok, _} = gen_tcp:recv(First, 0, 2000),
         %% Let the production httpc timeout expire, then advance just
         %% the retry timer to avoid sleeping through the backoff.
+        FirstWorker = Started#state.announce_pid,
         Failed = receive
-            {announce_result, {error, {http_error, timeout}}} = Error -> Error
+            {announce_result, FirstWorker, {error, {http_error, timeout}}} = Error -> Error
         after 19000 -> error(no_timeout) end,
         gen_tcp:close(First),
         {noreply, Ready} = handle_info(Failed, Started),
@@ -3526,8 +3627,9 @@ announce_timeout_retry() ->
         ok = gen_tcp:send(Second, ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ",
                                     integer_to_list(byte_size(Body)), "\r\n\r\n", Body]),
         gen_tcp:close(Second),
+        NextWorker = Retry#state.announce_pid,
         Success = receive
-            {announce_result, {ok, _}} = Result -> Result
+            {announce_result, NextWorker, {ok, _}} = Result -> Result
         after 2000 -> error(no_retry) end,
         {noreply, Done} = handle_info(Success, Retry),
         ?assertEqual(undefined, Done#state.announce_error),
@@ -3536,6 +3638,54 @@ announce_timeout_retry() ->
     after
         gen_tcp:close(Listener)
     end.
+
+tracker_order_test() ->
+    Tiers = [[<<"a">>,<<"b">>],[<<"c">>,<<"d">>]],
+    ?assertEqual(Tiers, [lists:sort(T) || T <- shuffle_tiers(Tiers)]),
+    Promoted = promote_tracker(#state{tracker_tiers = Tiers, tracker_url = <<"d">>}),
+    ?assertEqual([[<<"a">>,<<"b">>],[<<"d">>,<<"c">>]],Promoted#state.tracker_tiers),
+    Expected = [<<"a">>,<<"b">>,<<"d">>,<<"c">>],
+    ?assertEqual(Expected, Promoted#state.announce_urls),
+    ?assertEqual(Expected, tracker_order(Promoted)),
+    Private = Promoted#state{private = true},
+    ?assertEqual([<<"d">>,<<"a">>,<<"b">>,<<"c">>], tracker_order(Private)),
+    ?assertEqual(Expected, tracker_order(Private#state{announce_error = timeout})).
+
+late_announce_test() ->
+    Old = spawn(fun() -> receive stop -> ok end end),
+    Monitor = monitor(process,Old),
+    OldTimer = make_ref(),
+    S = #state{announce_ref = Monitor, announce_pid = Old, announce_in_flight = true},
+    Clean = cancel_announce(S),
+    ?assertNot(Clean#state.announce_in_flight),
+    New = Clean#state{announce_in_flight = true, announce_pid = self(), announce_ref = make_ref()},
+    ?assertEqual({noreply,New},handle_info({announce_result,Old,{ok,#{}}},New)),
+    ?assertEqual({noreply,Clean},handle_info({timeout,OldTimer,{announce,started}},Clean)).
+
+direct_retry_test() ->
+    {ok,L} = gen_tcp:listen(0,[binary,{ip,loopback},{active,false}]),
+    {ok,Addr} = inet:sockname(L),
+    S = #state{seed_peers = [Addr],config = #{max_peers => 1},announce_enabled = false,
+               piece_count = 1,peer_id = <<0:160>>,info_hash = <<1:160>>},
+    try
+        [begin
+             Failed = failed_dial(Addr,econnrefused,S#state{status = Status}),
+             Until = maps:get(Addr,Failed#state.tried),
+             ?assertEqual(Failed,retry_seeds(prune_tried(Failed,Until-1))),
+             Ready = prune_tried(Failed,Until),
+             Dial = retry_seeds(Ready),
+             ?assertEqual(1,Dial#state.attempts),
+             ?assertEqual(Dial,retry_seeds(Dial)),
+             {ok,Sock} = gen_tcp:accept(L,2000),
+             {ok,Hello} = gen_tcp:recv(Sock,68,2000),
+             ?assertEqual(68,byte_size(Hello)),
+             gen_tcp:close(Sock),
+             stop_peers(Dial)
+         end || Status <- [metadata,downloading]],
+        [?assertEqual(0,(retry_seeds(State))#state.attempts) || State <-
+            [S#state{status = paused},S#state{status = error},S#state{status = seeding},
+             S#state{status = downloading,selected = 0},S#state{status = downloading,private = true}]]
+    after gen_tcp:close(L) end.
 
 announce_down_test() ->
     Ref = make_ref(),

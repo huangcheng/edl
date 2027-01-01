@@ -25,7 +25,7 @@
 
 -export([start_link/0, start_link/1]).
 -export([add_node/2, add_node/3, announce/2, announce/3, announce/4, port/0, port/1, serving/2, serving/3,
-         status/0, status/1, lookup_async/3]).
+         status/0, status/1, lookup_async/3, serving_async/2, withdraw/2, add_node_async/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(ALPHA, 3).
@@ -127,6 +127,10 @@ add_node(Addr, Port) when tuple_size(Addr) =:= 8 ->
 add_node(Addr, Port) ->
     add_node(edl_bt_dht_node, Addr, Port).
 
+add_node_async(Addr, Port) ->
+    Node = case tuple_size(Addr) of 8 -> edl_bt_dht_node6; _ -> edl_bt_dht_node end,
+    gen_server:cast(Node, {add_node, Addr, Port}).
+
 -spec add_node(gen_server:server_ref(), addr(), inet:port_number()) -> ok | {error, term()}.
 add_node(Server, Addr, Port) ->
     gen_server:call(Server, {add_node, Addr, Port}).
@@ -146,7 +150,15 @@ announce(InfoHash, Port, Client) ->
 %% Torrents must remain responsive when the node is busy. Passing no
 %% port performs get_peers without a second announce_peer publication.
 lookup_async(InfoHash,Port,Client) ->
-    Msg = {announce,InfoHash,Port,Client},
+    cast_nodes({announce,InfoHash,Port,Client}).
+
+serving_async(InfoHash, Peers) ->
+    cast_nodes({serving, InfoHash, Peers}).
+
+withdraw(InfoHash, Client) ->
+    cast_nodes({withdraw, InfoHash, Client}).
+
+cast_nodes(Msg) ->
     also_v6(Msg),
     gen_server:cast(edl_bt_dht_node,Msg).
 
@@ -355,7 +367,20 @@ handle_call({add_node, Addr, Port}, _From, S) when is_tuple(Addr), is_integer(Po
 handle_call(_Other, _From, S) ->
     {reply, {error, bad_request}, S}.
 
-handle_cast(Msg, S) when element(1,Msg) =:= serving; element(1,Msg) =:= announce ->
+%% A paused torrent must not publish from a late get_peers reply.
+%% Outstanding transactions retain their own timeouts and lookup_answer
+%% ignores references that no longer exist.
+handle_cast({withdraw, Hash, Owner}, #state{lookups = Lookups, serving = Serving} = S) ->
+    Keep = maps:filter(fun
+        (_, #lookup{info_hash = IH, client = Client, timer = Timer})
+          when IH =:= Hash, Client =:= Owner ->
+            erlang:cancel_timer(Timer),
+            false;
+        (_, _) -> true
+    end, Lookups),
+    {noreply, S#state{lookups = Keep, serving = maps:remove(Hash, Serving)}};
+handle_cast(Msg, S) when element(1,Msg) =:= serving; element(1,Msg) =:= announce;
+                         element(1,Msg) =:= add_node ->
     {reply,_,Next} = handle_call(Msg,undefined,S),
     {noreply,Next};
 handle_cast(_Msg, S) ->

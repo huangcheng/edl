@@ -1,6 +1,7 @@
 """Exercise the generated release without installing a service."""
 
 import base64
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import http.client
 import http.server
@@ -1087,6 +1088,31 @@ def check_hybrid_discovery(command, work, host, port, options):
                     daemon.wait(timeout=5)
 
 
+@contextmanager
+def local_tracker(host, peer_port):
+    peer = socket.inet_aton(host) + peer_port.to_bytes(2, "big")
+    body = b"d8:intervali120e5:peers6:" + peer + b"e"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer((host, 0), Handler) as tracker:
+        thread = threading.Thread(target=tracker.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://{host}:{tracker.server_port}/announce".encode()
+        finally:
+            tracker.shutdown()
+            thread.join()
+
+
 def check_libtorrent(work, host, port):
     """Optional independent BEP-52 transfer with no external discovery."""
     try:
@@ -1125,12 +1151,17 @@ def check_libtorrent(work, host, port):
         else:
             raise RuntimeError("release libtorrent seeder unavailable")
         conn = http.client.HTTPConnection(host, port, timeout=5)
-        try:
-            body = {"peers": [[host, session.listen_port()]]}
+        with closing(conn), ExitStack() as cleanup:
+            cleanup.callback(session.remove_torrent, handle)
             if name == "magnet":
-                body["magnet"] = "magnet:?xt=urn:btmh:1220" + str(info.info_hashes().v2)
+                body = {"peers": [[host, session.listen_port()]],
+                        "magnet": "magnet:?xt=urn:btmh:1220" + str(info.info_hashes().v2)}
             else:
-                body["torrent"] = base64.b64encode(metadata).decode()
+                url = cleanup.enter_context(local_tracker(host, session.listen_port()))
+                top = lt.bdecode(metadata)
+                top.pop(b"announce-list", None)
+                top[b"announce"] = url
+                body = {"torrent": base64.b64encode(lt.bencode(top)).decode()}
             conn.request("POST", "/api/downloads", json.dumps(body),
                          {"Content-Type": "application/json"})
             response = conn.getresponse()
@@ -1151,9 +1182,6 @@ def check_libtorrent(work, host, port):
             if Path(work, filename).read_bytes() != payload:
                 raise RuntimeError("release libtorrent content mismatch")
             print("release libtorrent " + name + " transfer passed", flush=True)
-        finally:
-            conn.close()
-            session.remove_torrent(handle)
 
 
 def check_aria2(work, host, port, options):
@@ -1196,8 +1224,9 @@ def check_aria2(work, host, port, options):
         else:
             raise RuntimeError("release reference seeder unavailable")
         conn = http.client.HTTPConnection(host, port, timeout=5)
-        try:
-            body = {"torrent": base64.b64encode(torrent).decode(), "peers": [[host, peer_port]]}
+        with local_tracker(host, peer_port) as url, closing(conn):
+            tracked = b"d8:announce%d:" % len(url) + url + b"4:info" + info + b"e"
+            body = {"torrent": base64.b64encode(tracked).decode()}
             conn.request("POST", "/api/downloads", json.dumps(body), {"Content-Type": "application/json"})
             response = conn.getresponse()
             if response.status != 201:
@@ -1214,8 +1243,6 @@ def check_aria2(work, host, port, options):
             if Path(work, "check.bin").read_bytes() != payload:
                 raise RuntimeError("release reference transfer content failed")
             print("release aria2 encrypted transfer passed", flush=True)
-        finally:
-            conn.close()
     finally:
         if proc.poll() is None:
             proc.terminate()

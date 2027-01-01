@@ -152,6 +152,30 @@ fallback, honoring the peer cap and retry cooldown. Clear the list on
 pause, completion or hybrid fallback. Private and unclassified swarms do
 not retain spare addresses (BEP-27).
 
+Worker 0.8.12 adds the following M3 and M7 checks.
+
+- [BEP-12](https://www.bittorrent.org/beps/bep_0012.html) keeps the
+  metainfo tier boundaries. Shuffle within tiers once and promote each
+  successful tracker inside its own tier. Try alternate URLs immediately
+  on failure and apply the retry delay after exhausting the list.
+- [BEP-27](https://www.bittorrent.org/beps/bep_0027.html) keeps private
+  transfers on one tracker until failure. Drop peers and cached addresses
+  before switching. When a magnet authenticates private metadata, retire
+  all pre-verification connections and restrict outgoing peers to the tracker.
+- [BEP-3](https://www.bittorrent.org/beps/bep_0003.html) announce results
+  belong to a single worker and timer. A late result cannot replace the
+  new `started` event on resume. Direct peer retries share the existing
+  connection limits and cooldowns during metadata and payload retrieval.
+- [BEP-5](https://www.bittorrent.org/beps/bep_0005.html) lookups and
+  locally served peers are withdrawn on pause, removal and swarm changes
+  for both address families. Remote nodes expire prior announcements on
+  their own schedule.
+- The peer scheduler sizes its piece window from available request slots,
+  piece length and pending writes. The normal floor is six pieces and the
+  ceiling is 24. A 16 MiB payload budget reduces both for large pieces,
+  allowing one oversized piece. Tests cover a shrinking window, a peer
+  with disjoint pieces and the request limits advertised by peers.
+
 ### BitTorrent reliability lab
 
 The 0.8.10 worker adds these M3 and M7 regression checks.
@@ -664,6 +688,14 @@ server + direct peer transfers, Kad sources, source exchange, sharing.
 New pure app `apps/ed2k/edl_ed2k_core` mirroring `edl_bt_core`; behavior
 app `apps/ed2k/edl_ed2k` provides the network processes. Working design
 and delivery order: [ED2K.md](ED2K.md).
+
+Worker 0.8.11 adds operator controls to M8. The API merges link and explicit
+IPv4 sources, accepts additional sources without recreating the transfer
+and reports server login and Kad routing health. Public listening and
+sharing remain opt-in per worker. Fleet negotiates these operations with
+`ed2k_controls`. HTTP loopback tests cover paused source injection, file
+verification, live discovery changes and rollback on a busy port. Older
+workers retain their original peer reports.
 
 ### 8.1 Codecs and hashing (offline)
 

@@ -140,7 +140,7 @@ recv(Sock, Tid) ->
 -define(NET_TEST(Name), {timeout, 20, [{??Name, [fun Name/0]}]}).
 
 node_test_() ->
-    [?NET_TEST(t_ipv6), ?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_token),
+    [?NET_TEST(t_ipv6), ?NET_TEST(t_announce), ?NET_TEST(t_serving), ?NET_TEST(t_withdraw), ?NET_TEST(t_token),
      ?NET_TEST(t_spoofed_source), ?NET_TEST(t_full_bucket), ?NET_TEST(t_id_persistence),
      ?NET_TEST(t_port_publish), ?NET_TEST(t_learn_ip),
      ?NET_TEST(t_busy), ?NET_TEST(t_status)].
@@ -488,6 +488,28 @@ t_learn_ip() ->
         end
     after
         stop(A),
+        cleanup()
+    end.
+
+%% Hold both lookups at an unresponsive router. Withdrawal must remove
+%% only this torrent's entry and prevent a late result reaching its owner.
+t_withdraw() ->
+    {Router,Port} = raw(),
+    {ok,Local} = inet:getaddr("localhost",inet),
+    A = start(edl_bt_dht_node, [{Local,Port}], #{tx_timeout => 500}),
+    try
+        ok = wait(fun() -> maps:get(lookups,status(A)) =:= 0 end,5000),
+        ok = edl_bt_dht_node:serving_async(?IH, [{Local,Port}]),
+        ok = edl_bt_dht_node:lookup_async(?IH,Port,self()),
+        ok = edl_bt_dht_node:lookup_async(?IH2,Port,self()),
+        ?assertMatch(#{lookups := 2,serving := [?IH]},status(A)),
+        ok = edl_bt_dht_node:withdraw(?IH,self()),
+        ?assertMatch(#{lookups := 1,serving := []},status(A)),
+        receive {dht_peers,?IH2,[]} -> ok after 5000 -> error(no_result) end,
+        receive {dht_peers,?IH,_} -> error(stale_lookup) after 0 -> ok end
+    after
+        stop(A),
+        gen_udp:close(Router),
         cleanup()
     end.
 

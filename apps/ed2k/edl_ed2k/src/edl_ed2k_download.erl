@@ -289,6 +289,23 @@ handle_call(resume, _From, S = #state{state = paused, paused_state = PS}) ->
     {reply, ok, publish(schedule_tick(share_partial(S1)))};
 handle_call(resume, _From, S) ->
     {reply, ok, S};
+handle_call({manual_sources,Peers},_From,#state{state = State,selecting = undefined} = S)
+  when State =:= checking; State =:= downloading; State =:= paused ->
+    case edl_ed2k:merge_sources([],Peers) of
+        {ok,[_|_] = Valid} ->
+            Known = S#state.sources,
+            New = [K || K <- Valid, not maps:is_key(K,Known)],
+            Slots = maps:get(max_sources,S#state.config)-map_size(Known)+count_in_state(dropped,S),
+            case length(New) =< Slots of
+                true ->
+                    Next = add_sources_list(S,New),
+                    {reply,{ok,#{<<"added">> => length(New)}},publish(Next)};
+                false -> {reply,{error,source_limit},S}
+            end;
+        _ -> {reply,{error,invalid_sources},S}
+    end;
+handle_call({manual_sources,_},_,S) ->
+    {reply,{error,task_changed},S};
 handle_call({add_sources, List}, _From, S) ->
     S1 = add_sources_list(S, List),
     {reply, ok, maybe_schedule(S1)};
@@ -329,7 +346,8 @@ handle_cast(_Msg, S) ->
 
 handle_info({'DOWN',Ref,process,_,{destination,{ok,Name}}},#state{selecting = {Ref,Opts}}) ->
     Options = maps:remove(collision,maps:get(opts,Opts)),
-    {ok,S} = init(Opts#{name => Name,original => maps:get(name,Opts),opts => Options}),
+    Fresh = case maps:get(engine,Opts,false) of true -> edl_ed2k:options(Opts); false -> Opts end,
+    {ok,S} = init(Fresh#{name => Name,original => maps:get(name,Opts),opts => Options}),
     {noreply,S};
 handle_info({'DOWN',Ref,process,_,_},#state{selecting = {Ref,_}} = S) ->
     {noreply,publish(S#state{selecting = undefined,state = error,last_error = invalid_destination})};
@@ -337,6 +355,22 @@ handle_info(Message, S) ->
     {noreply, Next} = on_info(Message, S),
     {noreply, publish(Next)}.
 
+%% The worker can replace its public discovery subtree without replacing
+%% a download, its open store or the sockets of direct sources.
+on_info(refresh_discovery,#state{engine = true,selecting = undefined} = S) ->
+    cancel_discovery(S),
+    #{kad := Kad,my_port := Port,my_hash := Client} = edl_ed2k:identity(),
+    Share = whereis(edl_ed2k_share),
+    Next = (detach_server(S))#state{kad = Kad,kad_timer = undefined,share = Share,
+        config = (S#state.config)#{my_port := Port,my_hash := Client}},
+    case S#state.state of
+        seeding ->
+            case Share =/= S#state.share of true -> maybe_add_to_share(Next); false -> ok end,
+            {noreply,discover(Next)};
+        Phase when Phase =:= downloading; Phase =:= checking ->
+            {noreply,discover(share_partial(attach_server(Next,whereis(edl_ed2k_server))))};
+        _ -> {noreply,Next}
+    end;
 on_info({timeout,Ref,fleet},#state{fleet_job = {timer,Ref}} = S) ->
     {noreply,fleet(S#state{fleet_job = undefined})};
 on_info({'DOWN',Ref,process,Pid,Result},#state{fleet_job = {Pid,Ref}} = S) ->

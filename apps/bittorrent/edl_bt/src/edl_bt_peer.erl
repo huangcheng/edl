@@ -42,6 +42,7 @@ init([outbound, TorrentPid, Spec]) ->
         sock => undefined,
         buf => [],
         buf_size => 0,
+        outbound => true,
         stage => connect,
         last_recv => now_ms(),
         tick_timer => erlang:send_after(?TICK_INTERVAL, self(), tick),
@@ -254,7 +255,8 @@ finish_handshake(Handshake, #{sock := Sock, torrent := TorrentPid} = S) ->
     case edl_bt_socket:peername(Sock) of
         {ok, Addr} ->
             Transport = case Sock of {utp,_,_} -> utp; {fleet,_,_} -> fleet; _ -> tcp end,
-            TorrentPid ! {peer_ready, self(), Handshake#{transport => Transport}, Addr},
+            TorrentPid ! {peer_ready, self(), Handshake#{transport => Transport,
+                                                        outbound => maps:get(outbound,S,false)}, Addr},
             {ok, S#{pending := []}};
         {error, Reason} ->
             %% the peer went away between its handshake and now

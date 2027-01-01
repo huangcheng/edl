@@ -135,12 +135,29 @@ relay_wire_test() ->
     Hello = #{<<"proto">> => 1,<<"node_id">> => A,<<"key">> => Key},
     ?assertMatch({ok,<<18:16,0:16,_/binary>>},edl_fleet_data_wire:encode(data_hello,Hello)).
 
+ed2k_controls_test() ->
+    Id = binary:copy(<<"a">>,32),
+    Peer = [list_to_binary(inet:ntoa({127,0,0,1})),4662],
+    Args = #{<<"id">> => Id,<<"peers">> => [Peer]},
+    Request = #{<<"ref">> => Id,<<"action">> => <<"add_sources">>,<<"args">> => Args},
+    Profile = #{<<"listen_port">> => 0,<<"servers">> => [],<<"kad_bootstrap">> => []},
+    lists:foreach(fun(Op) ->
+        {ok,<<8:16,0:16,_/binary>> = Frame} = edl_fleet_wire:encode(op,Op),
+        ?assertEqual({ok,op,Op,<<>>},edl_fleet_wire:decode(Frame))
+    end,[Request,Request#{<<"action">> := <<"set_ed2k">>,<<"args">> := Profile},
+          Request#{<<"action">> := <<"get_ed2k">>,<<"args">> := #{}}]),
+    [?assertEqual({error,invalid_payload},edl_fleet_wire:encode(op,
+        Request#{<<"args">> := Args#{<<"peers">> := Invalid}}))
+        || Invalid <- [[],[[<<"host">>,0]],lists:duplicate(257,Peer)]].
+
 installation_hints_test() ->
     H = #{<<"proto">> => 1,<<"node_id">> => binary:copy(<<"a">>,32),
           <<"token">> => binary:copy(<<"b">>,64),<<"name">> => <<"test">>,
           <<"labels">> => #{},<<"protocols">> => [<<"http">>],
           <<"capacity">> => 1,<<"version">> => <<"1">>},
     ?assertMatch({ok,#{install_method := null,platform := null}},edl_fleet_wire:hello(H)),
+    ?assertMatch({ok,#{ed2k_controls := false}},edl_fleet_wire:hello(H)),
+    ?assertMatch({ok,#{ed2k_controls := true}},edl_fleet_wire:hello(H#{<<"ed2k_controls">> => true})),
     lists:foreach(fun({Method,Platform}) ->
         Report = H#{<<"install_method">> => Method,<<"platform">> => Platform},
         ?assertMatch({ok,#{install_method := Method,platform := Platform}},

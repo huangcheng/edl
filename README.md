@@ -165,7 +165,7 @@ exposed.
 | `edl_bt.utp` | `false` | Enable uTP on the peer port over UDP and prefer it for peers advertising uTP via PEX |
 | `edl_engine.encryption` | `disabled` | Peer obfuscation mode, one of `disabled`, `enabled` or `required` |
 | `edl_bt.listen_ipv6` | `true` | Also listen on IPv6 when available. Both families share the pending handshake and torrent peer caps |
-| `edl_bt.web_seeds` | `true` | Allow HTTP(S) web seeds supplied by metainfo or magnet links, including private torrents |
+| `edl_bt.web_seeds` | `true` | Allow HTTP(S) web seeds from metainfo and public magnets |
 | `edl_ftp.starttls` | `false` | Request an optional TLS upgrade for `ftp://` URLs. Use `ftps://` to require encryption |
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |
 | `edl_engine.upload_slots` | `4` | BT upload slots used by the choking algorithm |
@@ -277,6 +277,10 @@ by verification. Peer numbers are temporary labels.
   counts, Kad configuration and server attachment. Rows include queue
   rank when known, seconds until a retry or slot timeout, failure count
   and bad parts. Upload traffic is accounted for at task level.
+  Starting with 0.8.11 the optional `discovery` object reports `listening`,
+  `server_state`, `server_attempts` (failures since login), `kad_state` and
+  `kad_contacts`. A server client can be attached while disconnected or
+  logging in. These health counters contain no endpoint addresses.
 
 A missing or unsupported task returns 404. A connected worker without
 the `peer_network` capability returns 409. An unavailable worker returns
@@ -400,6 +404,9 @@ which handler owns it.
 | GET/POST | `/api/fleet/tokens` | List unused enrollment IDs or mint a single-use token returned once |
 | GET/POST | `/api/fleet/pair` | Check pairing availability or sign an approved worker key and return a certificate-bound enrollment grant |
 | GET | `/api/openapi.json` | OpenAPI 3.1 description |
+| GET/POST | `/api/ed2k` | Inspect or replace public discovery settings on a standalone or download-capable server. A control-only server returns 403. |
+| GET/POST | `/api/fleet/nodes/:id/ed2k` | Inspect or replace the selected worker's ed2k settings. Requires the `ed2k_controls` capability. |
+| POST | `/api/downloads/:id/sources` | Add direct sources to a live or paused ed2k task. Send `peers` and select the owner with `?node=` for Fleet tasks. |
 | GET/PATCH | `/api/config` | download folder and global bandwidth limits (KiB/s; 0 = unlimited; applies to downloads added afterwards) |
 | GET | `/api/downloads` | list all downloads with status (503 when the engine is down) |
 | POST | `/api/downloads` | add a download (JSON below, raw `.torrent` body, or a magnet link); 409 when it already exists |
@@ -484,6 +491,38 @@ use FIFO scheduling. With `EDL_ED2K_SECURE_IDENT_FILE`, only peers that
 prove their key earn credit. Use a separate legacy identity solely for
 this protocol. Protect the state directory as private data.
 
+**Finding ed2k sources.** With worker 0.8.11 or later, the optional
+`peers` array of IPv4 address and port pairs is merged with the link's
+sources at creation. The dashboard shows **Waiting for sources** when
+a downloading task has no remaining candidates. The API state stays
+`downloading` for compatibility. Retry timers need a known source.
+
+Open **Download details → Peer network → Add direct sources** to supply
+addresses to the same task. The API accepts `{"peers":[["<IPv4>",4662]]}`
+with 1–256 entries and returns `{"added":1}` for one new source. Duplicate
+addresses are ignored. The worker checks the 500-source limit before
+applying the batch. A paused download stays paused. Added sources belong
+to the live task and are not written into the original link.
+
+**Public discovery settings.** In **Settings → Worker download settings**
+choose a worker and expand **ed2k discovery**. Supply trusted ED2K server
+or Kad bootstrap endpoints, one per line, and choose a listening port.
+For a container, publish TCP and, if using Kad, UDP on the same port.
+The JSON API replaces the configuration in one request. For example
+`{"listen_port":4662,"servers":[["<host>",4661]],"kad_bootstrap":[]}`
+enables server discovery. Each list accepts up to 20 host and port pairs.
+Use a listening port from 1024 through 65535. An empty list disables
+that discovery method. To disable both, send
+`{"listen_port":0,"servers":[],"kad_bootstrap":[]}`.
+
+Changes apply to all ed2k tasks on that worker. The worker saves the
+profile in `ed2k-discovery.json` under its state directory and refreshes
+its listeners without restarting downloads. A port conflict returns 409
+and restores the previous profile. GET includes `health` and `editable`.
+When the deployment manages discovery or sets a shared directory, the
+dashboard cannot replace those settings. A saved port that is busy at
+startup leaves discovery offline until the operator reapplies settings.
+
 **Sharing is opt-in.** Setting a nonzero ed2k listen port accepts TCP
 connections on all IPv4 interfaces. It shares completed ed2k downloads
 and verified parts of active downloads. AICH links wait for the complete
@@ -525,11 +564,28 @@ the v1 hash for hybrids and the first 20 bytes of SHA-256 for v2-only
 downloads. Magnet downloads verify peer-supplied piece layers against the
 file roots and revalidate cached layers before reuse.
 
+The worker follows tracker tiers in `announce-list`. It shuffles each tier
+once, tries higher tiers first and moves a successful tracker to the front
+of its tier. If all trackers fail, the worker waits a minute before retrying.
+For a private torrent the worker stays with the working tracker until it
+fails, then disconnects its peers before switching. Only the private
+tracker can supply outgoing peer addresses. Manual peers, DHT, PEX and
+Fleet peer discovery are disabled once the private flag is known.
+
+While a magnet's metadata is unknown, discovery can use its trackers,
+direct peers and DHT. If the metadata identifies a private torrent, the
+worker discards those connections and starts fresh with the tracker.
+Use the original private `.torrent` to keep discovery private from the start.
+A failed direct peer handshake becomes eligible for retry after one minute
+on the next 15-second sweep, even with tracker announcements disabled.
+Pausing withdraws locally served DHT peers and cancels pending lookups.
+Resuming starts a fresh announce.
+
 Web seeds can supply missing pieces via BEP-19 `url-list`, magnet
 `ws`, or single-file BEP-17 `httpseeds`. The daemon contacts up to four
 seeds concurrently, verifies every piece and backs off for five minutes
-after three failures. These URLs can cause outbound HTTP requests even
-for private torrents. Disable `edl_bt.web_seeds` to prevent those requests.
+after three failures. Private torrents use only web seeds supplied by the
+original metainfo. Disable `edl_bt.web_seeds` to prevent those requests.
 
 Use `ftps://` for explicit TLS on port 21. The client requires `AUTH TLS`
 before login, verifies the server certificate, and requires `PBSZ 0` and
@@ -740,6 +796,8 @@ only applies to BitTorrent peers.
 | Area | Status |
 |---|---|
 | BEP-3 core protocol (metainfo, tracker, peer wire) | ✅ |
+| [BEP-12 multitracker](https://www.bittorrent.org/beps/bep_0012.html) | Ordered tiers, shuffle, promotion and failover |
+| [BEP-27 private torrents](https://www.bittorrent.org/beps/bep_0027.html) | Tracker-only peer discovery and isolation on failover |
 | BEP-23 compact tracker peer lists | ✅ |
 | BEP-15 UDP tracker protocol | ✅ |
 | BEP-20 peer ID conventions (`-ED0001-…`) | ✅ |

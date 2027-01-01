@@ -154,6 +154,12 @@ handle_call({request,Id,{recover,Task},#{<<"args">> := #{<<"dir">> := Dir}} = Ms
         _ -> {reply,{error,task_changed},S}
     end;
 handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
+    Ed2kControl = case Msg of
+        #{<<"action">> := Op} -> lists:member(Op,[<<"add_sources">>,<<"get_ed2k">>,<<"set_ed2k">>]);
+        #{<<"args">> := #{<<"type">> := <<"url">>,<<"data">> := <<"ed2k:",_/binary>>,
+                          <<"peers">> := [_|_]}} -> true;
+        _ -> false
+    end,
     case ets:lookup(edl_fleet_nodes,Id) of
         [] -> {reply,{error,node_not_found},S};
         [{_,#{connected := false}}] -> {reply,{error,node_unavailable},S};
@@ -170,6 +176,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"remove_files">>,
                      map_get(remove_files,N) =/= true ->
             {reply,{error,delete_failed},S};
+        [{_,N}] when Ed2kControl,
+                     not is_map_key(ed2k_controls,N) orelse map_get(ed2k_controls,N) =/= true ->
+            {reply,{error,ed2k_unavailable},S};
         [{_,N}] when map_get(<<"action">>,Msg) =:= <<"peer_details">>,
                      not is_map_key(peer_details,N) orelse map_get(peer_details,N) =/= true ->
             %% A pre-0.8.5 worker rejects unknown actions at the frame boundary.
@@ -182,9 +191,11 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
                map_get(<<"action">>,Msg) =:= <<"peer_details">>),
               not is_map_key(<<"discovery">>,map_get(<<"args">>,Msg)) ->
             Discovery = (maps:get(<<"args">>,Msg))#{<<"discovery">> => true},
-            Args = case maps:get(failure_counts,Capabilities,false) of
-                true -> Discovery#{<<"failure_counts">> => true};
-                false -> Discovery
+            Args = case Capabilities of
+                #{ed2k_controls := true, failure_counts := true} ->
+                    Discovery#{<<"failure_counts">> => true,<<"ed2k_controls">> => true};
+                #{failure_counts := true} -> Discovery#{<<"failure_counts">> => true};
+                _ -> Discovery
             end,
             handle_call({request,Id,Type,Msg#{<<"args">> := Args},Timeout},From,S);
         [{_,N}] when is_map_key(parts,Msg),
@@ -586,6 +597,7 @@ send_request(Id,Action,Args) ->
         remove_files -> {op,Base#{<<"action">> => <<"remove_files">>},30000};
         update -> {op,Base#{<<"action">> => <<"update">>},12000};
         choose_folder -> {op,Base#{<<"action">> => <<"choose_folder">>},55000};
+        set_ed2k -> {op,Base#{<<"action">> => <<"set_ed2k">>},10000};
         mkdir -> {op,Base#{<<"action">> => <<"mkdir">>},5000};
         fs_list -> {op,Base#{<<"action">> => <<"fs_list">>},5000};
         _ -> {op,Base#{<<"action">> => atom_to_binary(Action)},2000}

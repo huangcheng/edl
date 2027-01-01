@@ -2,7 +2,7 @@
 -module(edl_engine).
 
 -export([add/2, add_magnet/2, add_url/2, list/0, status/1, pause/1, resume/1, remove/1, remove_files/1,
-         history_file/5,peer_network/1,peer_details/1, get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1, allow_folders/1,
+         history_file/5,peer_network/1,peer_details/1,add_sources/2, get_files/1, set_files/2, set_limits/2, get_config/0, set_config/1, allow_folder/1, allow_folders/1,
          subscribe/0, unsubscribe/0]).
 
 %% Add a torrent from raw .torrent bytes.
@@ -66,7 +66,11 @@ peer_details(Id) ->
             try gen_server:call(Pid,peer_network,1500) of
                 {ok,#{protocol := Protocol,rows := Rows} = Network} ->
                     Sorted = lists:sort(fun(A,B) -> peer_order(A) =< peer_order(B) end,Rows),
-                    {ok,Network#{rows := lists:sublist(Sorted,100)}};
+                    View = Network#{rows := lists:sublist(Sorted,100)},
+                    case Protocol of
+                        ed2k -> {ok,View#{discovery => edl_ed2k_discovery:health()}};
+                        _ -> {ok,View}
+                    end;
                 _ -> {error,unsupported}
             catch
                 exit:{noproc,_} -> {error,not_found};
@@ -74,6 +78,17 @@ peer_details(Id) ->
             end;
         [] -> {error,not_found};
         _ -> {error,unsupported}
+    catch error:badarg -> {error,{engine_unavailable,registry}} end.
+
+add_sources(Id,Peers) ->
+    try ets:lookup(edl_downloads,Id) of
+        [{_,Pid,ed2k,_}] ->
+            try gen_server:call(Pid,{manual_sources,Peers},2000)
+            catch exit:{noproc,_} -> {error,not_found};
+                  exit:_ -> {error,node_unavailable}
+            end;
+        [] -> {error,not_found};
+        _ -> {error,invalid_sources}
     catch error:badarg -> {error,{engine_unavailable,registry}} end.
 
 peer_order(#{state := State,pending := Pending,number := Number}) ->

@@ -26,6 +26,15 @@
         "requestBody":{"content":{"application/json":{"schema":{"type":"object","additionalProperties":false}}}},
         "responses":{"200":{"description":"Locally selected path or null on cancel"},"400":{"description":"Invalid request"},"403":{"description":"Folder unavailable"},"404":{"description":"Unsupported worker"},"429":{"description":"Picker busy"},"503":{"description":"Worker unavailable"}}}
     },
+    "/api/ed2k": {
+      "get":{"summary":"Read local ed2k discovery settings","responses":{"200":{"$ref":"#/components/responses/DiscoverySettings"},"403":{"description":"Control-only server"}}},
+      "post":{"summary":"Replace local ed2k discovery settings","requestBody":{"$ref":"#/components/requestBodies/Discovery"},"responses":{"200":{"$ref":"#/components/responses/DiscoverySettings"},"400":{"$ref":"#/components/responses/BadRequest"},"403":{"description":"Control-only server"},"409":{"description":"Deployment managed or failed to apply"}}}
+    },
+    "/api/fleet/nodes/{id}/ed2k": {
+      "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+      "get":{"summary":"Read worker ed2k discovery settings","responses":{"200":{"$ref":"#/components/responses/DiscoverySettings"},"409":{"description":"Unsupported worker"}}},
+      "post":{"summary":"Replace worker ed2k discovery settings","requestBody":{"$ref":"#/components/requestBodies/Discovery"},"responses":{"200":{"$ref":"#/components/responses/DiscoverySettings"},"400":{"$ref":"#/components/responses/BadRequest"},"409":{"description":"Unavailable or failed to apply"}}}
+    },
     "/api/fleet/nodes/{id}/default_folder": {
       "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
       "post": {"summary":"Save the default directory for new Fleet downloads on this worker",
@@ -126,6 +135,12 @@
       "parameters": [{"$ref": "#/components/parameters/Id"}, {"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "post": {"summary": "Remove the task and its exclusively created files on the owner", "responses": {"200": {"description": "Removed"}, "404": {"$ref": "#/components/responses/NotFound"}, "409":{"description":"Deletion refused or failed"}, "503":{"description":"Worker unavailable"}}}
     },
+    "/api/downloads/{id}/sources": {
+      "parameters":[{"$ref":"#/components/parameters/Id"},{"name":"node","in":"query","schema":{"type":"string"}}],
+      "post":{"summary":"Add direct IPv4 sources to an existing ed2k download",
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["peers"],"additionalProperties":false,"properties":{"peers":{"type":"array","minItems":1,"maxItems":256,"items":{"$ref":"#/components/schemas/Endpoint"}}}}}}},
+        "responses":{"200":{"description":"Number of new unique sources","content":{"application/json":{"schema":{"type":"object","required":["added"],"properties":{"added":{"type":"integer","minimum":0,"maximum":256}}}}}},"400":{"$ref":"#/components/responses/BadRequest"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"description":"Source limit, unsupported worker or task changed"}}}
+    },
     "/api/downloads/{id}/peers": {
       "parameters": [{"$ref":"#/components/parameters/Id"},{"name":"node","in":"query","schema":{"type":"string"},"description":"Owner ID for federated downloads"}],
       "get": {"summary":"Anonymous BitTorrent peers or ed2k download sources","responses":{
@@ -169,10 +184,23 @@
       "Id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
     },
     "responses": {
+      "DiscoverySettings":{"description":"Worker discovery settings and live status","content":{"application/json":{"schema":{"allOf":[{"$ref":"#/components/schemas/Ed2kSettings"},{"type":"object","required":["editable","health"],"properties":{"editable":{"type":"boolean"},"health":{"$ref":"#/components/schemas/Ed2kHealth"}}}]}}}},
       "BadRequest": {"description": "Bad request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "NotFound": {"description": "Not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
     },
+    "requestBodies":{"Discovery":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Ed2kSettings"}}}}},
     "schemas": {
+      "Endpoint":{"type":"array","minItems":2,"maxItems":2,"prefixItems":[{"type":"string","maxLength":253},{"type":"integer","minimum":1,"maximum":65535}]},
+      "Ed2kSettings":{"type":"object","required":["listen_port","servers","kad_bootstrap"],"properties":{
+        "listen_port":{"oneOf":[{"const":0},{"type":"integer","minimum":1024,"maximum":65535}]},
+        "servers":{"type":"array","maxItems":20,"items":{"$ref":"#/components/schemas/Endpoint"}},
+        "kad_bootstrap":{"type":"array","maxItems":20,"items":{"$ref":"#/components/schemas/Endpoint"}}
+      }},
+      "Ed2kHealth":{"type":"object","additionalProperties":false,
+        "required":["listening","server_state","server_attempts","kad_state","kad_contacts"],
+        "properties":{"listening":{"type":"boolean"},"server_state":{"enum":["off","connecting","waiting_login","connected","disconnected","unavailable"]},
+          "server_attempts":{"type":"integer","minimum":0},"kad_state":{"enum":["off","active","bootstrapping","unavailable"]},"kad_contacts":{"type":"integer","minimum":0}}},
+
       "FleetSummary": {"type":"object","properties":{"enabled":{"type":"boolean"},"role":{"type":"string"},"nodes":{"type":"integer"},"connected_nodes":{"type":"integer"},"tokens":{"type":"integer"}}},
       "FleetNode": {"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"labels":{"type":"object"},"connected":{"type":"boolean"},"drained":{"type":"boolean"},"revoked":{"type":"boolean"},"capacity":{"type":"integer"},"tasks":{"type":"integer"},"protocols":{"type":"array","items":{"type":"string"}}}},
       "FleetToken": {"type":"object","properties":{"id":{"type":"string"},"token":{"type":"string","writeOnly":false},"expires_at":{"type":"integer"}}},
@@ -202,7 +230,7 @@
           "seeds":{"type":"integer"},"trackers":{"type":"integer"},
           "tracker":{"enum":["none","off","waiting","announcing","ok","failed"]},
           "next_announce":{"type":["integer","null"],"description":"Seconds until next scheduled announce"},
-          "discovery":{
+          "discovery":{"oneOf":[{"$ref":"#/components/schemas/Ed2kHealth"},{
             "type":"object","additionalProperties":false,
             "description":"BitTorrent discovery counters for the current run. Missing on older workers.",
             "required":["tracker_peers","dht_peers","attempts","handshake_failures","next_retry"],
@@ -222,7 +250,7 @@
                 }},
               "next_retry":{"type":["integer","null"],"minimum":0,"description":"Seconds before an early peer discovery retry is eligible"}
             }
-          },
+          }]},
           "dht":{"type":"boolean"},"pex":{"type":"boolean"},"private":{"type":["boolean","null"]},
           "queued":{"type":"integer"},"retrying":{"type":"integer"},"dropped":{"type":"integer"},
           "kad":{"type":"boolean"},"server":{"type":"boolean"},
