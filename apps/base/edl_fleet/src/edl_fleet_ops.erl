@@ -280,7 +280,7 @@ snapshots() ->
 summary(Row) ->
     D = edl_destination:report(Row),
     Fields = [id,protocol,restartable,collision,name,dir,info_hash,state,progress,pieces,have,downloaded,uploaded,
-              left,total_size,peers,fleet_peers,download_limit,upload_limit,announce_interval,
+              left,total_size,peers,fleet_peers,web_seed_count,download_limit,upload_limit,announce_interval,
               metadata_size,metadata_pieces,metadata_have,info_hash_v2,parts,parts_have,
               upload_rate,download_rate,sources,chunks,mirrors,done,
               active_requests,connection_limit,retry_attempt,retry_delay,http_issue],
@@ -393,12 +393,24 @@ valid_network(#{<<"protocol">> := Proto,<<"rows">> := Rows,<<"total">> := Total,
         <<"ed2k">> -> Counts ++ [<<"queued">>,<<"retrying">>,<<"dropped">>,<<"kad">>,<<"server">>];
         _ -> []
     end,
-    valid_discovery(Proto,View) andalso
-        valid_metrics(maps:without([<<"rows">>,<<"protocol">>,<<"discovery">>],View),Fields)
+    valid_discovery(Proto,View) andalso valid_web_seeds(Proto,View) andalso
+        valid_metrics(maps:without([<<"rows">>,<<"protocol">>,<<"discovery">>,<<"web_seeds">>],View),Fields)
         andalso Connected+Connecting =< Total andalso length(Rows) =:= min(100,Total)
         andalso lists:all(fun(Row) -> valid_peer(Proto,Row,Action) end,Rows)
         andalso length(lists:usort([maps:get(<<"number">>,R) || R <- Rows])) =:= length(Rows);
 valid_network(_,_) -> false.
+
+valid_web_seeds(<<"bittorrent">>,#{<<"web_seeds">> := Seeds}) when is_list(Seeds),length(Seeds) =< 64 ->
+    lists:all(fun({I,#{<<"number">> := N,<<"kind">> := Kind,<<"received">> := Bytes,
+                       <<"active">> := Busy,<<"retry_in">> := Retry} = Row}) ->
+        map_size(Row) =:= 5 andalso N =:= I andalso
+        (Kind =:= <<"piece">> orelse Kind =:= <<"file">>) andalso metric(<<"received">>,Bytes)
+        andalso is_boolean(Busy) andalso (Retry =:= null orelse
+            (not Busy andalso is_integer(Retry) andalso Retry > 0 andalso Retry =< 86400));
+        (_) -> false
+    end,lists:enumerate(Seeds)) andalso
+        length([ok || #{<<"active">> := true} <- Seeds]) =< 4;
+valid_web_seeds(_,View) -> not maps:is_key(<<"web_seeds">>,View).
 
 valid_discovery(<<"ed2k">>,#{<<"discovery">> := D}) ->
     edl_ed2k_discovery:valid_health(D);

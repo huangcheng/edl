@@ -44,6 +44,8 @@ run(Dir, Mode) ->
             fail ->
                 [?assertEqual({0,16383}, next_range()) || _ <- lists:seq(1,3)],
                 receive {range,_} -> error(seed_not_cooled_down) after 1400 -> ok end,
+                {ok,#{web_seeds := [#{active := false,retry_in := Delay}]}} = edl_engine:peer_details(Id),
+                ?assert(is_integer(Delay) andalso Delay > 0),
                 {ok, Hash} = edl_hex:decode(Id),
                 {ok,Socket} = gen_tcp:connect({127,0,0,1},edl_bt_listener:port(),[binary,{active,false}]),
                 try serve_peer(Socket,Hash,Data,PL)
@@ -52,12 +54,25 @@ run(Dir, Mode) ->
                 ok = edl_engine:set_limits(Id,#{down => 1}),
                 ?assertEqual({0,16383}, next_range()),
                 timer:sleep(250),
-                ?assertMatch(#{downloaded := 0}, edl_engine:status(Id)),
+                ?assertMatch(#{downloaded := 0,web_seed_count := 1}, edl_engine:status(Id)),
+                ?assertMatch({ok,#{rows := [],web_seeds := [#{active := true,retry_in := null}]}},
+                             edl_engine:peer_network(Id)),
                 ok = edl_engine:pause(Id),
+                ?assertMatch({ok,#{web_seeds := [#{active := false}]}},edl_engine:peer_details(Id)),
                 ok = edl_engine:set_limits(Id,#{down => 0}),
                 ok = edl_engine:resume(Id)
         end,
         await_seed(Id,100),
+        {ok,#{web_seeds := [Row]}} = edl_engine:peer_network(Id),
+        ?assertMatch({ok,#{web_seeds := [Row]}},edl_engine:peer_details(Id)),
+        ?assertEqual([active,kind,number,received,retry_in],lists:sort(maps:keys(Row))),
+        ?assertMatch(#{number := 1,active := false},Row),
+        ?assertEqual(case Mode of whole -> piece; _ -> file end,maps:get(kind,Row)),
+        case Mode of
+            whole -> ?assertEqual(byte_size(Data),maps:get(received,Row));
+            retry -> ?assertEqual(byte_size(Data)+PL,maps:get(received,Row));
+            _ -> ok
+        end,
         ?assertEqual({ok,Data}, file:read_file(filename:join(Dir,Name)))
     after
         edl_engine:remove(Id),

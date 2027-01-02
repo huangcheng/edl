@@ -57,6 +57,7 @@
     utp_candidates = #{},
     web_seeds = [],
     web_jobs = #{},
+    web_received = #{},
     web_retry = #{},
     web_timer = undefined,
     web_cursor = 0,
@@ -852,9 +853,16 @@ handle_call(peer_spec, _From, S) ->
         reserved => edl_bt_listener:reserved(S#state.dht)
     }, S};
 handle_call({seed_bytes, Bytes}, {Pid, _}, #state{web_jobs = Jobs} = S)
-  when is_map_key(Pid, Jobs), Bytes > 0, Bytes =< 4096 ->
-    {Granted, Next} = allow_down(S, Bytes),
-    {reply, Granted, Next};
+  when is_map_key(Pid, Jobs), is_integer(Bytes), Bytes > 0, Bytes =< 4096 ->
+    %% The HTTP stream retries this call until granted. Count payload once,
+    %% including bytes later rejected during piece verification.
+    case allow_down(S, Bytes) of
+        {true, Next} ->
+            Seed = maps:get(Pid,Jobs),
+            Counts = maps:update_with(Seed,fun(N) -> N+Bytes end,Bytes,S#state.web_received),
+            {reply,true,Next#state{web_received = Counts}};
+        {false, Next} -> {reply,false,Next}
+    end;
 handle_call(get_files, _From, #state{metainfo = undefined} = S) ->
     %% no file list until the metadata arrived
     {reply, {error, unsupported}, S};
@@ -3114,10 +3122,25 @@ peer_network(#state{peers = Peers,piece_count = Count,active = Active} = S) ->
     #{protocol => bittorrent,total => length(Rows),connected => Ready,
       connecting => length(Rows)-Ready,seeds => length([ok || #{seed := true} <- Rows]),
       trackers => length(S#state.announce_urls),tracker => Tracker,next_announce => Next,
-      discovery => discovery_status(S),
+      discovery => discovery_status(S),web_seeds => web_seed_rows(S),
       dht => S#state.dht,pex => S#state.pex,
       private => case S#state.metainfo of undefined -> null; M -> maps:get(private,M,false) end,
       rows => Rows}.
+
+%% BEP 17 and 19 sources have no peer handshake. Keep them out of swarm
+%% counts, and never publish URLs, which may carry private credentials.
+web_seed_rows(#state{web_seeds = Seeds,web_jobs = Jobs,web_retry = Retry,web_received = Counts}) ->
+    Now = now_ms(),
+    Active = maps:values(Jobs),
+    [begin
+         Busy = lists:member(Seed,Active),
+         Wait = case maps:find(Seed,Retry) of
+             {ok,{_,Until}} when Until > Now, not Busy -> (Until-Now+999) div 1000;
+             _ -> null
+         end,
+         #{number => I,kind => Kind,active => Busy,
+           received => maps:get(Seed,Counts,0),retry_in => Wait}
+     end || {I,{Kind,_} = Seed} <- lists:enumerate(Seeds)].
 
 discovery_status(#state{retry_at = At} = S) ->
     Retry = case is_integer(At) andalso discovery_needed(S) of
@@ -3202,6 +3225,7 @@ status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
         total_size => (case MI of #{total_size := T} -> T; _ -> 0 end),
         peers => maps:size(Peers),
         fleet_peers => fleet_count(Peers),
+        web_seed_count => length(S#state.web_seeds),
         download_limit => maps:get(down, Limits),
         upload_limit => maps:get(up, Limits),
         error => Error,

@@ -152,6 +152,13 @@ fallback, honoring the peer cap and retry cooldown. Clear the list on
 pause, completion or hybrid fallback. Private and unclassified swarms do
 not retain spare addresses (BEP-27).
 
+Worker 0.8.18 extends the M3 web seed checks.
+
+- [x] Report BEP-17 and BEP-19 HTTP activity separately from swarm peers.
+  Loopback transfers cover received bytes, verification failures, retry
+  delays and pause/resume. Fleet omits URLs and negotiates reporting with
+  the controller.
+
 Worker 0.8.16 adds the following M3 and M7 checks.
 
 - [x] A stalled public swarm can request additional peers under

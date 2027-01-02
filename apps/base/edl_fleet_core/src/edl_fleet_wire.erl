@@ -222,6 +222,7 @@ summary(#{<<"id">> := Id, <<"protocol">> := P, <<"state">> := State} = M) ->
 summary(_) -> false.
 
 field(K,_) when K =:= <<"id">>; K =:= <<"protocol">>; K =:= <<"state">> -> true;
+field(<<"web_seed_count">>,N) -> is_integer(N) andalso N >= 0 andalso N =< 64;
 field(<<"review_files">>,B) -> is_boolean(B);
 field(<<"restartable">>,B) -> is_boolean(B);
 field(<<"collision">>,B) -> B =:= <<"ask">> orelse B =:= <<"skip">>;

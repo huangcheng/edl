@@ -35,7 +35,7 @@ join(S,H,Cert,#{interval := Interval,timeout := Timeout} = Opts) ->
             Channel = channel(S,H),
             ok = send(S,admitted,Extra#{<<"etf">> => maps:get(<<"etf">>,H,false) =:= true,
                                   <<"session_id">> => binary:encode_hex(crypto:strong_rand_bytes(16)),
-                                  <<"local_queue">> => true,
+                                  <<"local_queue">> => true, <<"web_seed_stats">> => true,
                                   <<"review_files">> => true, <<"update_handoff">> => true, <<"collision">> => true, <<"http_diagnostics">> => true,<<"heartbeat_interval">> => Interval,<<"heartbeat_timeout">> => Timeout}),
             case Drained of true -> ok = send(Channel,drain,empty); false -> ok end,
             ok = ssl:setopts(S,[{active,once}]),

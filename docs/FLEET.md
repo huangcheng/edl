@@ -781,6 +781,12 @@ and `torrent_parts` in hello. Missing flags mean unsupported. Private
 HTTPS starts carry the validated header map only to the chosen worker.
 The control refuses a start requiring an unsupported feature with 409.
 
+In 0.8.18 the controller includes `web_seed_stats` in `admitted`. The worker
+then includes `web_seed_count` in BitTorrent snapshots and `web_seeds` in
+peer reports. These are numbered HTTP sources with no URLs or peer
+identities. The controller accepts up to 64 sources with at most four
+active. Workers omit both fields when the capability is absent.
+
 Worker 0.8.17 advertises `etf` and `review_files`. The latter permits metadata-only
 startup and paused file selection. A worker lacking it cannot accept a
 review request. The controller uses a row `offset` on `files` and

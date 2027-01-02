@@ -298,6 +298,16 @@ by verification. Peer numbers are temporary labels.
   the next announce when scheduled, DHT, PEX and the private flag (unknown
   while fetching metadata). Rows also show sent bytes, whether the peer
   has all pieces and both sides’ interest and choke flags.
+* In 0.8.18, BitTorrent status adds `web_seed_count`, the number of
+  configured HTTP sources. The peer endpoint lists them separately in
+  `web_seeds`, outside the peer counts and `rows`. A torrent can receive
+  data while `connected` is zero. Each source has a `number`, `kind`
+  (`piece` for [BEP 17](https://www.bittorrent.org/beps/bep_0017.html)
+  or `file` for [BEP 19](https://www.bittorrent.org/beps/bep_0019.html)),
+  `active`, `received` and `retry_in` (seconds or null). The byte counter
+  covers payload received during the current task process, including data
+  rejected by verification. Source URLs stay on the worker. Older workers
+  omit the fields, so a missing list means the sources are unknown.
 * ed2k reports download sources, including queued, retrying and dropped
   counts, Kad configuration and server attachment. Rows include queue
   rank when known, seconds until a retry or slot timeout, failure count

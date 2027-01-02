@@ -51,6 +51,13 @@ native_invalid_test() ->
                                 <<"result">> => #{<<"v">> => V}},[{minor_version,2}]))
     end,[self(),make_ref(),fun erlang:length/1,{a,b},unexpected,Deep,1 bsl 65,<<255>>]).
 
+web_seed_count_test() ->
+    Row = #{<<"id">> => binary:copy(<<"a">>,40),<<"state">> => <<"downloading">>,
+            <<"protocol">> => <<"bittorrent">>,<<"web_seed_count">> => 64},
+    {ok,B} = edl_fleet_wire:encode(snapshot,Row,etf),
+    ?assertEqual({ok,snapshot,Row,<<>>},edl_fleet_wire:decode(B,etf)),
+    [?assertNot(edl_fleet_wire:summary(Row#{<<"web_seed_count">> => N})) || N <- [-1,65,false,<<"1">>]].
+
 peer_discovery_test() ->
     Id = binary:copy(<<"a">>,40),
     Base = #{<<"ref">> => binary:copy(<<"b">>,32),<<"action">> => <<"peer_details">>},

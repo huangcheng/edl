@@ -232,6 +232,17 @@
           "protocol":{"enum":["bittorrent","ed2k"]},
           "total":{"type":"integer"},"connected":{"type":"integer"},"connecting":{"type":"integer"},
           "seeds":{"type":"integer"},"trackers":{"type":"integer"},
+          "web_seeds":{"type":"array","maxItems":64,
+            "description":"BitTorrent HTTP sources, separate from swarm peers. Absent on older workers.",
+            "items":{"type":"object","additionalProperties":false,
+              "required":["number","kind","active","received","retry_in"],
+              "properties":{
+                "number":{"type":"integer","minimum":1,"maximum":64},
+                "kind":{"enum":["file","piece"],"description":"BEP 19 file ranges or BEP 17 pieces"},
+                "active":{"type":"boolean","description":"A fetch or verification is in progress"},
+                "received":{"type":"integer","minimum":0,"description":"HTTP payload bytes in this run, including retries"},
+                "retry_in":{"type":["integer","null"],"minimum":1,"maximum":86400}
+              }}},
           "tracker":{"enum":["none","off","waiting","announcing","ok","failed"]},
           "next_announce":{"type":["integer","null"],"description":"Seconds until next scheduled announce"},
           "discovery":{"oneOf":[{"$ref":"#/components/schemas/Ed2kHealth"},{
@@ -363,6 +374,7 @@
           "total_size": {"type": "integer"},
           "peers": {"type": "integer"},
           "fleet_peers": {"type":"integer","minimum":0,"maximum":4},
+          "web_seed_count": {"type":"integer","minimum":0,"maximum":64,"description":"Number of configured BitTorrent web seeds"},
           "url": {"type": "string", "description": "Source URL (HTTP/FTP; credentials removed)"},
           "download_limit": {"type": "integer"},
           "upload_limit": {"type": "integer"},

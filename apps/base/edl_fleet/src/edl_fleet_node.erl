@@ -110,6 +110,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
             case Managed of true -> register(edl_fleet_channel,self()); false -> ok end,
             self() ! {refresh,S},
             try loop(edl_fleet_session:channel(S,Admission),#{review_files => maps:get(<<"review_files">>,Admission,false),
+                         web_seed_stats => maps:get(<<"web_seed_stats">>,Admission,false) =:= true,
                          collision => maps:get(<<"collision">>,Admission,false),
                          local_queue => maps:get(<<"local_queue">>,Admission,false),
                          handoff => maps:get(<<"update_handoff">>,Admission,false),
@@ -266,6 +267,10 @@ failed(S,R,E) ->
 
 %% Earlier controllers strictly reject unknown snapshot fields.
 compatible(#{<<"result">> := D} = M,State) -> M#{<<"result">> := compatible(D,State)};
+compatible(#{web_seeds := _} = M,#{web_seed_stats := false} = State) ->
+    compatible(maps:remove(web_seeds,M),State);
+compatible(#{<<"web_seed_count">> := _} = M,#{web_seed_stats := false} = State) ->
+    compatible(maps:remove(<<"web_seed_count">>,M),State);
 compatible(#{<<"review_files">> := _} = M,#{review_files := false} = State) ->
     compatible(maps:remove(<<"review_files">>,M),State);
 compatible(#{<<"restartable">> := _} = M,#{handoff := false} = State) ->
@@ -305,6 +310,21 @@ sync(S,#{previous := Previous} = State) ->
         false -> ok
     end,
     State#{previous := Rows,shared := Shared,removed => Removed}.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+web_seed_compatibility_test() ->
+    View = #{protocol => bittorrent,web_seeds => []},
+    Result = #{<<"result">> => View},
+    Summary = #{<<"protocol">> => <<"bittorrent">>,<<"web_seed_count">> => 0},
+    Legacy = #{web_seed_stats => false,http_diagnostics => true},
+    Current = Legacy#{web_seed_stats := true},
+    ?assertEqual(#{<<"result">> => #{protocol => bittorrent}},compatible(Result,Legacy)),
+    ?assertEqual(#{<<"protocol">> => <<"bittorrent">>},compatible(Summary,Legacy)),
+    ?assertEqual(Result,compatible(Result,Current)),
+    ?assertEqual(Summary,compatible(Summary,Current)).
+-endif.
 
 inventory(List,[]) -> List;
 inventory(List,Removed) ->

@@ -28,6 +28,8 @@ download(#{info_hash_v2 := V2} = D) when is_binary(V2) ->
 download(#{} = D) -> common_download(D);
 download(_) -> #{}.
 
+common_download(#{web_seed_count := N} = D) ->
+    (common_download(maps:remove(web_seed_count,D)))#{<<"web_seed_count">> => N};
 common_download(#{review_files := true} = D) ->
     (common_download(maps:remove(review_files,D)))#{<<"review_files">> => true};
 common_download(#{collision := Mode} = D) ->
