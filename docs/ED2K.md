@@ -75,11 +75,10 @@ Mirrors the BitTorrent rules so the engine's invariants hold unchanged:
    file waits for the first trustworthy hashset (§3.2) and otherwise
    starts from zero.
 3. **downloading.** Blocks are requested per source, written at their
-   offsets through the storage worker; a part is marked done when its
-   MD4 matches, and additionally against the AICH tree when the link
-   carries an AICH root. A failed part is re-requested from other
-   sources; a source that supplied a bad part is counted and dropped
-   after three.
+   offsets through the storage worker. A part is marked done when its
+   MD4 matches. The optional AICH root is checked at finalization.
+   Failed parts are requested from other sources. A source is dropped
+   after supplying three bad parts.
 4. **seeding.** Every part verified and the composed root hash equals
    the link's: the `.part` file is renamed to `<dir>/<name>`, the
    download enters the shared index and keeps serving.
@@ -170,6 +169,8 @@ part contributes to the AICH tree using the split rules in aMule
 Each part starts a fresh set of 180 KiB leaves. A link gives only the
 root, so a mismatch is detectable after all parts have been checked.
 The file keeps its partial name and the download enters the error state.
+Partial-file recovery via `OP_AICHREQUEST` and `OP_AICHANSWER` is not
+implemented.
 
 ### 3.2 Hashset acceptance
 

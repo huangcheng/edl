@@ -5,7 +5,7 @@
 -module(edl_bt_utp_stream).
 -behaviour(gen_server).
 -export([start/5]).
--export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2]).
+-export([init/1,handle_continue/2,handle_call/3,handle_cast/2,handle_info/2,terminate/2]).
 
 -define(WINDOW,262144).
 -define(MAX_SEND,2097152).
@@ -29,13 +29,17 @@ init([Owner,Sock,Addr,Id,Mode]) ->
         Peer when is_pid(Peer) ->
             S = Base#{peer := Peer,watch := monitor(process,Peer),phase => connecting,
                       id => add(Id,1),seq => 2,ack => 0,acked => 0},
-            {ok,syn(S)};
+            {ok,S,{continue,syn}};
         {syn,#{id := Remote,seq := Seq,ts := TS,window := W}} ->
             <<N:16>> = crypto:strong_rand_bytes(2),
             S = Base#{phase => accepting,id => Remote,seq => N,ack => Seq,acked => add(N,-1),
                       delay := (stamp()-TS) band 16#ffffffff,window := W},
-            {ok,state(S)}
+            {ok,S,{continue,state}}
     end.
+
+%% Release the UDP owner from gen_server:start before the first socket send.
+handle_continue(syn,S) -> {noreply,syn(S)};
+handle_continue(state,S) -> {noreply,state(S)}.
 
 handle_call(connected,From,#{phase := connecting} = S) -> {noreply,S#{reader := {connect,From}}};
 handle_call(connected,_,#{phase := established} = S) -> {reply,ok,S};
@@ -55,8 +59,9 @@ handle_cast(_,S) -> {noreply,S}.
 
 handle_info({'DOWN',_,process,P,_},#{owner := P} = S) -> {stop,normal,S};
 handle_info({'DOWN',R,process,_,_},#{watch := R} = S) -> close(S);
-handle_info({packet,#{type := reset}},S) -> {stop,normal,S};
-handle_info({packet,Packet},S) ->
+handle_info({packet,_,#{type := reset}},S) -> {stop,normal,S};
+handle_info({packet,Queued,Packet},S) ->
+    atomics:sub(Queued,1,1),
     case packet(Packet,S) of
         stop -> {stop,normal,S};
         Next -> {noreply,pump(Next)}

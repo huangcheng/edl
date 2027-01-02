@@ -142,6 +142,113 @@ wait(F) -> wait(F,100).
 wait(_,0) -> error(mesh_timeout);
 wait(F,N) -> case F() of true -> ok; false -> timer:sleep(50),wait(F,N-1) end.
 
+pending_writer_test() ->
+    Dir = <<"test-registry-",(edl_hex:encode(crypto:strong_rand_bytes(8)))/binary>>,
+    {ok,Registry} = edl_fleet_registry:start_link(#{state_dir => Dir,ttl => 30,max_tokens => 4,max_nodes => 3}),
+    try
+        Id = binary:copy(<<"a">>,32),
+        {ok,#{token := Token}} = edl_fleet_registry:call(mint),
+        Hello = #{<<"proto">> => 1,<<"token">> => Token,<<"node_id">> => Id,<<"name">> => <<"a">>,
+                  <<"labels">> => #{},<<"protocols">> => [<<"http">>],<<"capacity">> => 2,
+                  <<"version">> => <<"1">>,<<"local_queue">> => true},
+        {ok,false} = edl_fleet_registry:call({admit,Hello,binary:copy(<<"1">>,64)}),
+        {Writer,Tag} = hold_patch(Registry,Id,true),
+        {ok,#{token := Fresh}} = edl_fleet_registry:call(mint),
+        Other = Hello#{<<"node_id">> := binary:copy(<<"b">>,32),<<"token">> := Fresh},
+        Join = gen_server:send_request(Registry,{admit,Other,binary:copy(<<"2">>,64)}),
+        Replay = gen_server:send_request(Registry,{admit,Other#{<<"node_id">> := binary:copy(<<"c">>,32)},
+                                                  binary:copy(<<"3">>,64)}),
+        Patch = gen_server:send_request(Registry,{patch,Id,#{<<"labels">> => #{<<"a">> => <<"b">>}}}),
+        D = #{<<"id">> => binary:copy(<<"d">>,40),<<"protocol">> => <<"http">>,
+              <<"state">> => <<"downloading">>},
+        ok = edl_fleet_registry:call({frame,Id,task_list,[edl_fleet_records:row(D)]}),
+        ok = edl_fleet_registry:call({frame,Id,snapshot,D}),
+        ?assertEqual([{Id,D}],edl_fleet_registry:tasks()),
+        ?assertMatch({ok,#{tasks := 1,drained := false}},edl_fleet_registry:call({get,Id})),
+        ?assertEqual({error,invalid_request},edl_fleet_registry:call(unknown)),
+        ?assertEqual(timeout,gen_server:wait_response(Join,0)),
+        Writer ! finish,
+        receive {Tag,{ok,#{tasks := 1,drained := true}}} -> ok after 1000 -> error(no_commit) end,
+        receive drain -> ok after 1000 -> error(no_drain) end,
+        ?assertEqual({reply,{ok,false}},gen_server:wait_response(Join,1000)),
+        ?assertEqual({reply,{error,used_token}},gen_server:wait_response(Replay,1000)),
+        ?assertMatch({reply,{ok,#{drained := true,tasks := 1}}},gen_server:wait_response(Patch,1000)),
+        receive drain -> ok after 1000 -> error(no_drain) end,
+        %% A failed write must also release the queue without applying its patch.
+        {Failed,Ref} = hold_patch(Registry,Id,false),
+        Folder = gen_server:send_request(Registry,{default_folder,Id,<<"downloads">>}),
+        ?assertMatch({ok,#{drained := true}},edl_fleet_registry:call({get,Id})),
+        ?assertEqual(timeout,gen_server:wait_response(Folder,0)),
+        exit(Failed,kill),
+        receive {Ref,{error,node_unavailable}} -> ok after 1000 -> error(no_failure) end,
+        ?assertMatch({reply,{ok,#{default_pinned := true}}},gen_server:wait_response(Folder,1000)),
+        ?assertMatch({ok,#{drained := true}},edl_fleet_registry:call({get,Id}))
+    after
+        gen_server:stop(Registry),
+        file:del_dir_r(Dir)
+    end.
+
+hold_patch(Registry,Id,Drained) ->
+    Tag = make_ref(),
+    From = {self(),Tag},
+    Writer = spawn(fun() -> receive finish -> ok after 4000 -> exit(timeout) end end),
+    sys:replace_state(Registry,fun(S) ->
+        [{_,Node}] = ets:lookup(edl_fleet_nodes,Id),
+        S#{pending := {monitor(process,Writer),From,patch,Node#{drained := Drained}}}
+    end),
+    {Writer,Tag}.
+
+transient_frame_test_() -> {timeout,20,fun transient_frame/0}.
+
+transient_frame() ->
+    {ok,_} = application:ensure_all_started(ranch),
+    {ok,_} = application:ensure_all_started(ssl),
+    Root = public_key:pkix_test_root_cert("test-root",[{key,{rsa,2048,65537}}]),
+    Dir = <<"test-session-",(edl_hex:encode(crypto:strong_rand_bytes(8)))/binary>>,
+    Opts = #{interval => 15,timeout => 30,state_dir => Dir},
+    Transport = #{socket_opts => [{ip,loopback},{port,0},{verify,verify_peer},
+                                   {fail_if_no_peer_cert,true}|tls(Root)]},
+    true = register(edl_fleet_registry,self()),
+    try
+        {ok,_} = ranch:start_listener(test_session,ranch_ssl,Transport,edl_fleet_session,Opts),
+        Port = ranch:get_port(test_session),
+        #{address := {Host,Port},tls := TLS} = config(Dir,<<"a">>,Port,undefined,Root),
+        {ok,S} = ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer}|TLS],3000),
+        try
+            Id = binary:copy(<<"a">>,32),
+            ok = edl_fleet_session:send(S,hello,#{<<"node_id">> => Id}),
+            receive {'$gen_call',Join,{admit,_,_}} -> gen_server:reply(Join,{ok,false})
+            after 3000 -> error(no_join) end,
+            receive {'$gen_call',Addr,{frame,Id,address,_}} -> gen_server:reply(Addr,ok)
+            after 3000 -> error(no_address) end,
+            {ok,admitted,_} = edl_fleet_session:receive_frame(S,3000),
+            Task = binary:copy(<<"b">>,40),
+            D = #{<<"id">> => Task,<<"protocol">> => <<"http">>,
+                  <<"state">> => <<"downloading">>},
+            {ok,Snapshot} = edl_fleet_wire:encode(snapshot,D),
+            {ok,Peers} = edl_fleet_wire:encode(peers,#{<<"ref">> => Id,<<"alias">> => <<"bt:",Task/binary>>}),
+            {ok,Ping} = edl_fleet_wire:encode(ping,empty),
+            ok = ssl:send(S,[Snapshot,Peers,Ping]),
+            receive {'$gen_call',First,{frame,Id,snapshot,D}} ->
+                gen_server:reply(First,{error,node_unavailable})
+            after 3000 -> error(no_snapshot) end,
+            receive {'$gen_call',Lookup,{frame,Id,peers,_}} ->
+                gen_server:reply(Lookup,{error,node_unavailable})
+            after 3000 -> error(no_lookup) end,
+            ?assertEqual({ok,pong,empty},edl_fleet_session:receive_frame(S,3000)),
+            ok = ssl:send(S,Snapshot),
+            receive {'$gen_call',Second,{frame,Id,snapshot,D}} ->
+                gen_server:reply(Second,{error,invalid_frame})
+            after 3000 -> error(no_second_snapshot) end,
+            ?assertMatch({ok,error,#{<<"code">> := <<"invalid_frame">>}},
+                         edl_fleet_session:receive_frame(S,3000)),
+            ?assertEqual({error,closed},ssl:recv(S,0,3000))
+        after ssl:close(S) end
+    after
+        ranch:stop_listener(test_session),
+        unregister(edl_fleet_registry)
+    end.
+
 transport_policy_test() ->
     IP = {127,0,0,1},
     Keys = [{edl_fleet,role},{edl_fleet,enabled},{edl_api,auth_token},{edl_api,trusted_proxy}],

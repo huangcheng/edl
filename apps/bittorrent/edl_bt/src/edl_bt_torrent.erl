@@ -1894,8 +1894,13 @@ pex_flags(Bits, Count) ->
     end.
 
 peer_flags(Added, Count, Size) ->
-    << <<((pex_flags(Bits,Count)) bor (case Transport of utp -> 4; _ -> 0 end))>>
+    Utp = case utp_available(Size) of true -> 16#04; false -> 0 end,
+    << <<((pex_flags(Bits,Count)) bor (case Transport of utp -> Utp; _ -> 0 end))>>
        || {{Ip,_},{Bits,Transport}} <- Added, tuple_size(Ip) =:= Size >>.
+
+utp_available(Size) ->
+    Port = edl_bt_utp_owner:bound_port(Size),
+    Port > 0 andalso Port =:= edl_bt_listener:port().
 
 compact6(Peers) ->
     << <<A:16,B:16,C:16,D:16,E:16,F:16,G:16,H:16,Port:16>> ||
@@ -2023,7 +2028,7 @@ failed_dial(Addr,Reason,#state{tried = Tried,handshake_failures = Failed,failure
 
 start_peer(Addr, #state{info_hash = InfoHash, piece_count = Count, peer_id = PeerId,
                       have = Have, status = Status, dht = Dht,utp_candidates = Offered}) ->
-    Public = case maps:is_key(Addr,Offered) andalso whereis(edl_bt_utp_owner) =/= undefined of
+    Public = case maps:is_key(Addr,Offered) andalso utp_available(tuple_size(element(1,Addr))) of
         true -> utp;
         false -> tcp
     end,

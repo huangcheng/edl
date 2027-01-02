@@ -64,6 +64,19 @@ http_announce(Url, Params0) ->
 %% UDP trackers (BEP-15)
 %%-----------------------------------------------------------------------------
 
+%% BEP-15 uses 15 * 2^n seconds. Deliberately cap each phase at 59 s
+%% to try at 0, 15 and 45 s without stalling discovery on a dead tracker.
+%% Each announce gets a fresh connection ID. A longer ladder would need
+%% to reconnect before sending with an ID aged 60 s on the client.
+-define(UDP_SCHEDULE, {15000, 59000}).
+-define(UDP_TRIES, 8).
+
+-ifdef(TEST).
+udp_schedule(Params) -> maps:get(udp_schedule, Params, ?UDP_SCHEDULE).
+-else.
+udp_schedule(_) -> ?UDP_SCHEDULE.
+-endif.
+
 udp_announce(Url, Params) ->
     case uri_string:parse(Url) of
         #{host := Host, port := Port} when is_binary(Host), is_integer(Port), Port > 0 ->
@@ -105,37 +118,42 @@ udp_socket(Family, Host, Port, Params) ->
 
 udp_connect(Sock, Host, Port, Params) ->
     TId = transaction_id(),
-    case gen_udp:send(Sock, Host, Port, edl_bt_udp:connect_request(TId)) of
-        ok ->
-            case recv_matching(Sock, TId, 8000, fun edl_bt_udp:parse_connect/2) of
-                {ok, ConnId} ->
-                    udp_send_announce(Sock, Host, Port, ConnId, Params);
-                {error, _Reason} = Err ->
-                    Err
-            end;
-        {error, Reason} ->
-            {error, {udp_send, Reason}}
+    Request = edl_bt_udp:connect_request(TId),
+    case udp_request({Sock, Host, Port}, Request, TId, fun edl_bt_udp:parse_connect/2,
+                     udp_schedule(Params)) of
+        {ok, ConnId} -> udp_send_announce(Sock, Host, Port, ConnId, Params);
+        {error, _} = Err -> Err
     end.
 
 udp_send_announce(Sock, Host, Port, ConnId, Params) ->
     TId = transaction_id(),
     Req = maps:merge(Params, #{connection_id => ConnId, transaction_id => TId}),
-    case gen_udp:send(Sock, Host, Port, edl_bt_udp:announce_request(Req)) of
-        ok ->
-            Family = case tuple_size(Host) of 8 -> inet6; _ -> inet end,
-            recv_matching(Sock, TId, 8000,
-                          fun(Bin,Id) -> edl_bt_udp:parse_announce(Bin, Id, Family) end);
-        {error, Reason} ->
-            {error, {udp_send, Reason}}
-    end.
+    Family = case tuple_size(Host) of 8 -> inet6; _ -> inet end,
+    Parse = fun(Bin, Id) -> edl_bt_udp:parse_announce(Bin, Id, Family) end,
+    udp_request({Sock, Host, Port}, edl_bt_udp:announce_request(Req), TId, Parse,
+                udp_schedule(Params)).
 
 transaction_id() ->
     rand:uniform(16#7FFFFFFF).
 
-%% Receive packets until one matches TransactionId or Timeout (ms) passes.
-recv_matching(Sock, TransactionId, Timeout, Parse) ->
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    recv_loop(Sock, TransactionId, Deadline, Parse).
+%% Keep the encoded request and transaction ID stable for late replies.
+udp_request({Sock, Host, Port}, Request, TId, Parse, {Base, Budget}) ->
+    Send = fun() -> gen_udp:send(Sock, Host, Port, Request) end,
+    Deadline = erlang:monotonic_time(millisecond) + Budget,
+    udp_try(Send, Sock, TId, Parse, Base, Deadline, ?UDP_TRIES).
+
+udp_try(Send, Sock, TId, Parse, Wait, Deadline, Tries) ->
+    Now = erlang:monotonic_time(millisecond),
+    case Tries > 0 andalso Now < Deadline andalso Send() of
+        false -> {error, timeout};
+        {error, Reason} -> {error, {udp_send, Reason}};
+        ok ->
+            case recv_loop(Sock, TId, min(Now + Wait, Deadline), Parse) of
+                {error, timeout} ->
+                    udp_try(Send, Sock, TId, Parse, Wait * 2, Deadline, Tries - 1);
+                Result -> Result
+            end
+    end.
 
 recv_loop(Sock, TransactionId, Deadline, Parse) ->
     Now = erlang:monotonic_time(millisecond),

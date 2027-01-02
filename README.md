@@ -162,9 +162,9 @@ exposed.
 | `edl_engine.download_dir` | `"./downloads"` | default download directory |
 | `edl_engine.remember_last_dir` | `true` | remember an explicit per-download `dir` as the next default |
 | `edl_engine.listen_port` | `6881` | BT listen port (0 = ephemeral; actual port is advertised) |
-| `edl_bt.utp` | `false` | Enable uTP on the peer port over UDP and prefer it for peers advertising uTP via PEX |
+| `edl_bt.utp` | `false` | Prefer uTP for peers advertising it via PEX. If the shared IPv4 UDP port is busy, edl logs a warning and disables uTP for that run. TCP remains available. |
 | `edl_engine.encryption` | `disabled` | Peer obfuscation mode, one of `disabled`, `enabled` or `required` |
-| `edl_bt.listen_ipv6` | `true` | Also listen on IPv6 when available. Both families share the pending handshake and torrent peer caps |
+| `edl_bt.listen_ipv6` | `true` | Also listen on IPv6 when available. Both families share the pending handshake and torrent peer caps. uTP falls back to IPv4-only when the shared IPv6 UDP port is busy or IPv6 is unavailable. |
 | `edl_bt.web_seeds` | `true` | Allow HTTP(S) web seeds from metainfo and public magnets |
 | `edl_ftp.starttls` | `false` | Request an optional TLS upgrade for `ftp://` URLs. Use `ftps://` to require encryption |
 | `edl_engine.max_peers_per_torrent` | `30` | BT peer connection cap |

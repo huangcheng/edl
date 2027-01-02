@@ -7,10 +7,12 @@
 -export([start_link/1,call/1,nodes/0,set_default_folder/2,request/3,rules/0,local_id/0,tasks/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,format_status/1]).
 
+-define(CALL_TIMEOUT,5000).
+
 start_link(Opts) -> gen_server:start_link({local,?MODULE},?MODULE,Opts,[]).
 
 call(Op) ->
-    try gen_server:call(?MODULE,Op,5000)
+    try gen_server:call(?MODULE,Op,?CALL_TIMEOUT)
     catch exit:_ -> {error,node_unavailable} end.
 
 nodes() ->
@@ -60,7 +62,7 @@ init(Opts) ->
             ets:insert(edl_fleet_tasks,[T || {{I,_},_} = T <- Tasks,is_map_key(I,Active)]),
             edl_fleet_records:start(Dir,control,Control),
             {ok,Opts#{file => File,replay_key => ReplayKey,requests => #{},updates => #{},
-                       tokens => initial(Opts),pending => undefined}};
+                       tokens => initial(Opts),pending => undefined,writes => queue:new()}};
         _ -> {stop,invalid_registry}
     end.
 
@@ -296,8 +298,16 @@ handle_call({get,Id},_,S) ->
         [{_,N}] -> {ok,public(N)}
     end,
     {reply,Reply,S};
-handle_call(_,_,#{pending := Pending} = S) when Pending =/= undefined ->
-    {reply,{error,node_unavailable},S};
+%% Only these operations replace the nodes file. Revalidate the original
+%% request after commit so queued joins cannot spend the same token twice.
+handle_call({Op,_,_} = Call,From,#{pending := Pending,writes := Q,max_nodes := Max} = S)
+  when Pending =/= undefined, (Op =:= admit orelse Op =:= default_folder orelse Op =:= patch) ->
+    case queue:len(Q) < Max + 128 of
+        true ->
+            Until = erlang:monotonic_time(millisecond) + ?CALL_TIMEOUT,
+            {noreply,S#{writes := queue:in({Call,From,Until},Q)}};
+        false -> {reply,{error,node_unavailable},S}
+    end;
 handle_call({admit,Hello,Cert},From,S) ->
     case edl_fleet_wire:hello(Hello) of
         {ok,N} -> admit(N,maps:get(<<"token">>,Hello),Cert,From,S);
@@ -379,11 +389,26 @@ persist(#{id := Id} = New,Op,From,#{file := File} = S) ->
     end),
     {noreply,S#{pending := {Ref,From,Op,New}}}.
 
+next_write(#{writes := Q} = S) ->
+    case queue:out(Q) of
+        {empty,_} -> {noreply,S};
+        {{value,{Call,{Pid,_} = From,Until}},Rest} ->
+            Next = S#{writes := Rest},
+            case erlang:monotonic_time(millisecond) < Until andalso is_process_alive(Pid) of
+                false -> gen_server:reply(From,{error,node_unavailable}), next_write(Next);
+                true ->
+                    case handle_call(Call,From,Next) of
+                        {reply,Reply,S1} -> gen_server:reply(From,Reply), next_write(S1);
+                        {noreply,_} = Started -> Started
+                    end
+            end
+    end.
+
 handle_info({'DOWN',Ref,process,_,Reason},#{pending := {Ref,From,Op,N}} = S) ->
     S1 = S#{pending := undefined},
     case Reason of
-        normal -> {noreply,commit(Op,N,From,S1)};
-        _ -> gen_server:reply(From,{error,node_unavailable}), {noreply,S1}
+        normal -> next_write(commit(Op,N,From,S1));
+        _ -> gen_server:reply(From,{error,node_unavailable}), next_write(S1)
     end;
 handle_info({recover,Pid,Id,[{Task,Digest,Box}|Rest]},#{replay_key := Key} = S) ->
     Next = {recover,Pid,Id,Rest},

@@ -11,9 +11,8 @@ output or artifacts. See [Privacy is a hard constraint](#privacy-is-a-hard-const
 ## What this project is
 
 edl is a headless downloader daemon with one HTTP API (REST + SSE) for
-BitTorrent, ed2k, HTTP/HTTPS and FTP. BitTorrent v1, HTTP/HTTPS and FTP
-downloads work end to end behind the one API; ed2k has codecs only and
-DHT is a placeholder for later milestones.
+BitTorrent v1/v2 and hybrid torrents, ed2k, HTTP/HTTPS and FTP/FTPS.
+It supports distributed fleet management and an MCP server.
 
 - User-facing documentation: `README.md`
 - Milestone plans, specs and acceptance criteria: `docs/ROADMAP.md`
@@ -26,6 +25,10 @@ apps/
 ├── base/
 │   ├── edl_core/      shared basics: hex helpers, event bus
 │   ├── edl_engine/    download session, ETS registry, supervision
+│   ├── edl_fleet_core/ fleet wire formats, manifests and egress rules
+│   ├── edl_fleet/     controller, workers, direct and relayed transfers
+│   ├── edl_mcp_core/  MCP codecs and tool definitions
+│   ├── edl_mcp/       MCP server and tool dispatch
 │   ├── edl_api/       Cowboy REST + SSE handlers
 │   └── edl_daemon/    top-level release application
 ├── bittorrent/
@@ -33,10 +36,12 @@ apps/
 │   │                  piece math, HTTP/UDP tracker
 │   ├── edl_bt/        behavior: torrent/peer processes, announcer,
 │   │                  storage, inbound listener
-│   └── edl_bt_dht/    DHT placeholder (M7)
+│   └── edl_bt_dht/    IPv4 and IPv6 DHT (BEP-5/42 and BEP-32)
 ├── http/edl_http/     HTTP/HTTPS downloads (streamed, segmented, resume)
 ├── ftp/edl_ftp/       FTP downloads (EPSV/PASV, REST resume)
-└── ed2k/edl_ed2k/     ed2k placeholder (M8)
+└── ed2k/
+    ├── edl_ed2k_core/ links, hashes, wire formats and part metadata
+    └── edl_ed2k/      transfers, sharing, servers, peer exchange and Kad
 ```
 
 Dependency direction: protocol codecs are pure and dependency-free;
@@ -260,14 +265,12 @@ interoperable client, not a subset:
 
 ## Current status and next work
 
-- BitTorrent v1 core, HTTP/HTTPS and FTP downloads work end to end; inbound
-  peer listening, async resume hash-checking, streaming URL downloads and
-  magnet-only downloads (BEP-10/9 ut_metadata from tracker or seed peers)
-  have landed.
-- Still open in M3/M6/M7: rarest-first piece selection, HTTP redirects and
-  web seeds, FTP in CI on IPv6, DHT (BEP-5/42) and PEX (BEP-11).
-- ed2k has link/hash codecs only; DHT is a placeholder; see
-  `docs/ROADMAP.md` for the approved stage specs.
+- BitTorrent includes rarest-first selection, DHT, PEX, web seeds,
+  v2/hybrid downloads, uTP and MSE. ed2k supports direct transfers,
+  server and Kad discovery, and final AICH verification.
+- Open work includes AICH partial-file recovery, aMule `.part.met` 0xE0
+  compatibility checks, BEP-52 hybrid upgrade signaling, hosted CI,
+  Windows service verification and public NAT traversal verification.
 - Do not implement future milestones speculatively; follow the roadmap and
   keep each change within its milestone's acceptance criteria.
 

@@ -57,10 +57,10 @@ start_dht_node() ->
         true ->
             Port = application:get_env(edl_dht, port,
                                        application:get_env(edl_engine, listen_port, 6881)),
-            %% uTP has to use the advertised peer port. BEP-5 allows
-            %% announcing the DHT socket separately with a PORT message.
-            case whereis(edl_bt_utp_owner) =/= undefined andalso
-                 edl_bt_listener:port() =:= Port of
+            %% The listener and uTP owner start first. Only a bound uTP
+            %% socket takes precedence over the DHT default (listen_port).
+            %% BEP-5 PORT advertises the DHT node's own bound UDP port.
+            case Port > 0 andalso edl_bt_utp_owner:bound_port(4) =:= Port of
                 true -> edl_bt_dht_node:start_link(#{port => 0});
                 false -> edl_bt_dht_node:start_link()
             end;

@@ -8,7 +8,7 @@
 -module(edl_bt_listener).
 -behaviour(gen_server).
 
--export([start_link/0, port/0, reserved/1, accept_fleet/3, fleet_id/1]).
+-export([start_link/0, port/0, take_utp/0, reserved/1, accept_fleet/3, fleet_id/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(MAX_PENDING, 128).
@@ -34,18 +34,25 @@ reserved(Dht) ->
     Bit = case Dht of true -> 1; false -> 0 end,
     <<0:40, 16#10:8, 0:8, (Bit bor 4):8>>.
 
+%% Called from the registered owner's init/1. On owner restart there is
+%% no reservation left and it binds directly to the current TCP port.
+take_utp() ->
+    gen_server:call(?MODULE, take_utp).
+
 init([]) ->
-    ConfigPort = application:get_env(edl_engine, listen_port, 6881),
+    %% A one_for_one restart of the listener can leave the UDP owner alive.
+    ConfigPort = case edl_bt_utp_owner:bound_port(4) of
+        0 -> application:get_env(edl_engine, listen_port, 6881);
+        Bound -> Bound
+    end,
     case open_listener(ConfigPort, 10) of
-        {ok, Sock, Actual} ->
-            start_acceptors(Sock, Actual);
+        {ok, _} = Ok -> Ok;
         {error, Reason} when ConfigPort =/= 0 ->
             logger:warning("edl: configured listen port ~p unavailable (~0p); "
                            "falling back to an ephemeral port",
                            [ConfigPort, Reason]),
-            case open_listener(0, 1) of
-                {ok, Sock, Actual} ->
-                    start_acceptors(Sock, Actual);
+            case open_listener(0, 10) of
+                {ok, _} = Ok -> Ok;
                 {error, Reason2} ->
                     {stop, {listen_error, Reason2}}
             end;
@@ -59,7 +66,19 @@ open_listener(Port, Attempts) when Attempts > 0 ->
     case gen_tcp:listen(Port, Opts) of
         {ok, Sock} ->
             {ok, Actual} = inet:port(Sock),
-            {ok, Sock, Actual};
+            %% Hold both sockets until the owner takes the UDP side. An
+            %% ephemeral TCP allocation alone says nothing about UDP.
+            case Port =:= 0 andalso application:get_env(edl_bt, utp, false)
+                 andalso whereis(edl_bt_utp_owner) =:= undefined of
+                true ->
+                    case edl_bt_utp_owner:reserve(Actual, Attempts) of
+                        Udp when (Udp =:= retry orelse map_size(Udp) =:= 0), Attempts > 1 ->
+                            gen_tcp:close(Sock),
+                            open_listener(0, Attempts - 1);
+                        Udp -> start_acceptors(Sock, Actual, Udp)
+                    end;
+                false -> start_acceptors(Sock, Actual, undefined)
+            end;
         {error, Reason} when Port > 0, Port < 65535, Attempts > 1 ->
             logger:warning("edl: cannot listen on port ~p (~0p); trying ~p",
                            [Port, Reason, Port + 1]),
@@ -75,7 +94,7 @@ open_listener(Port, Attempts) when Attempts > 0 ->
 %% Separate v6-only and v4 sockets preserve the address family. Each
 %% acceptor waits for admission before accepting again. This keeps the
 %% pending limit global and lets the owner drain reader monitors promptly.
-start_acceptors(V4, Port) ->
+start_acceptors(V4, Port, Udp) ->
     V6 = case application:get_env(edl_bt, listen_ipv6, true) of
         true ->
             case gen_tcp:listen(Port, [inet6,binary,{ipv6_v6only,true},{active,false},
@@ -89,7 +108,8 @@ start_acceptors(V4, Port) ->
     Sockets = [V4 | V6],
     [spawn_link(fun() -> accept(Owner, Sock) end) || Sock <- Sockets],
     persistent_term:put({edl, listen_port}, Port),
-    {ok, #{sockets => Sockets, port => Port, pending => 0, readers => #{}, ip_counts => #{}}}.
+    {ok, #{sockets => Sockets, port => Port, utp => Udp,
+           pending => 0, readers => #{}, ip_counts => #{}}}.
 
 accept(Owner, Listen) ->
     case gen_tcp:accept(Listen) of
@@ -120,6 +140,18 @@ handle_info({'DOWN', Ref, process, _Pid, _Reason},
     {noreply, S#{pending := erlang:max(0, Pending - 1),
                  readers := Readers2, ip_counts := Counts2}}.
 
+handle_call(take_utp, {Pid,_}, #{port := Port, utp := Udp} = S) ->
+    case whereis(edl_bt_utp_owner) of
+        Pid when Udp =:= undefined -> {reply, Port, S};
+        Pid ->
+            Sockets = maps:values(Udp),
+            Reply = case lists:all(fun(U) -> gen_udp:controlling_process(U, Pid) =:= ok end, Sockets) of
+                true -> Udp;
+                false -> lists:foreach(fun gen_udp:close/1, Sockets), #{}
+            end,
+            {reply, {Port,Reply}, S#{utp := undefined}};
+        _ -> {reply, {error,not_owner}, S}
+    end;
 handle_call({admit,Sock}, _From, S) ->
     case edl_bt_socket:peername(Sock) of
         {ok, {Ip,_}} ->

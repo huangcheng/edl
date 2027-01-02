@@ -17,9 +17,9 @@ establish a hosted CI result or interoperability with a reference client.
 | --- | --- |
 | M1–M2 | Existing codec and loopback suites cover the initial download path. |
 | M3–M4 | Loopback checks cover slot rotation, churn, a live 128 MiB resume check, sustained pacing and file-selection boundaries. |
-| M5 | Health, ping, remote console, log filtering, rotation and shutdown passed locally. An offline Linux container passed compilation, xref, release packaging, service unit verification and the entire packaged test including health and shutdown. The Windows service scripts passed syntax checks. A disposable VM routed its bounded crash output into a pipe in the log directory. Hosted CI and manual Windows service checks remain outstanding. |
+| M5 | Health, ping, remote console, log filtering, rotation and shutdown passed locally with an explicit node name. An offline Linux container passed compilation, xref, release packaging, service unit verification and the entire packaged test including health and shutdown. The Windows service scripts passed syntax checks. A disposable VM routed its bounded crash output into a pipe in the log directory. Hosted CI and manual Windows service checks remain outstanding. |
 | M6–M7 | Loopback coverage includes interrupted URL transfers, IPv6 FTP, trackerless metadata and private discovery rules. |
-| M8 | Direct transfers, low-ID callbacks, partial sharing, AICH, SX1/SX2, Kad source exchange, API and SSE are integrated. An isolated aMule transfer checks compressed blocks and signed credits. |
+| M8 | Direct transfers, low-ID callbacks, partial sharing, final AICH verification, SX1/SX2, Kad source exchange, API and SSE are integrated. An isolated aMule transfer checks compressed blocks and signed credits. |
 | M9 | Fast, v2 and hybrid tracker and DHT transitions work on loopback. The packaged daemon downloaded v2-only and hybrid files and a trackerless v2 magnet from libtorrent. |
 | M10 | Web seeds, IPv6 DHT, tracker and peer transport and explicit FTPS have loopback coverage. FTPS checks require TLS 1.2 session ID and TLS 1.3 ticket reuse across ports. uTP has loopback loss and fallback tests. An encrypted aria2 download passes. Credit accounting, persistence and queue promotion pass locally. BitTorrent negotiation matches an independent fixed transcript. Native part migration and eMule peer obfuscation pass locally. Server stream login, Kad TCP callbacks and a verified UDP callback from a separate helper pass on loopback. Public NAT traversal remains unverified. |
 | M11–M13 | The mesh, placement, remote actions and folders, HTTP mirrors and dual-era MCP have loopback coverage. Compact restart records support reconciliation. Static peers exchange HTTP and checksummed FTP data over mTLS. Two members exchange verified torrents directly and through a relay. The release covers HTTPS delegation, fetch-back and executor loss. The release also covers direct and relayed ed2k exchange. Encrypted restart of active direct assignments is opt-in. The enrollment-only test verifies drain persistence on restart locally. Windows enrollment awaits verification. The separate dashboard passed native and Compose browser workflows. |
@@ -246,7 +246,12 @@ Only an exit status of zero with the final endurance summary counts as a pass.
 - Announce workers always send a result (`try ... catch`) and the torrent
   handles the monitor `DOWN` to clear `announce_in_flight`; a tracker
   crash must never wedge announcing. Announce hardening: follow HTTP 3xx
-  (max 2), BEP-15 retransmit schedule (15 · 2^n s, max 8 tries).
+  (max 2). UDP connect and announce retry identical packets after
+  15 · 2^n seconds (n starts at 0, at most eight sends per phase).
+  We deliberately truncate the [BEP-15](https://www.bittorrent.org/beps/bep_0015.html)
+  ladder at 59 seconds per phase to bound tracker failover. Sends at
+  0, 15 and 45 seconds keep each fresh connection ID within its 60-second
+  client lifetime.
 - `edl_bt_peer` batches all messages decoded from one TCP read into one
   `{peer_msgs, Pid, [Msg]}` message to the torrent.
 
@@ -408,8 +413,10 @@ logging, environment configuration and remote diagnostics.
 
 **Release / remote ops**
 
-- `vm.args`: `-sname edl`, cookie sourced from a file with restrictive
-  permissions; `bin/edl ping`, `remote_console`, `stop` documented.
+- `bin/edl ping` and `remote_console` require a named node. The project
+  supplies no `vm.args`. [relx generates a default](https://rebar3.org/docs/deployment/releases/)
+  with a node name. Operators replacing those arguments must provide
+  `-name` or `-sname`.
 - `docs/operations.md`: install paths, service management, drop-in for
   extra writable dirs, log locations, data layout, upgrade/rollback,
   remote console.
@@ -425,7 +432,8 @@ logging, environment configuration and remote diagnostics.
       crash dump lands in log dir.
 - [x] Eunit tests for `edl_config` env precedence; README config table
       matches the code.
-- [x] Ping/remote_console/stop work against a running release.
+- [x] `ping`, `remote_console` and `stop` pass with the explicit node name
+      supplied by `packaging/test-release.py`.
 
 ---
 
@@ -753,8 +761,8 @@ workers retain their original peer reports.
   (9.7 MB parts, 180 KiB blocks); source table (server/Kad/peer
   exchange) with dedupe, per-source state and backoff; scheduling spreads
   requests across sources, prefers completing parts, caps in-flight
-  blocks per source (default 3); verifies parts (MD4, plus AICH when
-  available) before marking; writes through a per-download storage worker.
+  blocks per source (default 3). A per-download storage worker verifies
+  each part with MD4 and checks the optional AICH root at finalization.
 - `edl_ed2k_peer`: per-connection process — connect + hello exchange,
   request file metadata, hashset exchange, queue protocol (mirror peers
   queue us: track rank/wait time and retry; we queue remote peers FIFO
@@ -831,7 +839,9 @@ vectors and a three-node test with the publisher offline. The same-server
 rejects a different server endpoint. Partial sources use the
 [aMule part map](https://github.com/amule-project/amule/blob/master/src/PartFile.cpp#L1372)
 and [verified range check](https://github.com/amule-project/amule/blob/master/src/UploadClient.cpp#L286).
-AICH transfers wait for the full tree before publication.
+AICH transfers wait for the full tree before publication. Partial-file
+recovery is unimplemented. `OP_AICHREQUEST` and `OP_AICHANSWER` are
+defined but have no encoder, decoder or exchange.
 
 Out of scope: eMule credits, native `.part.met` import/export, protocol
 obfuscation, NAT traversal (M10).
@@ -933,7 +943,8 @@ See [BEP-19](https://www.bittorrent.org/beps/bep_0019.html),
 
 - **uTP (BEP-29):** transport behaviour for peer connections
   (`tcp | utp`); LEDBAT congestion control, framing/ack/timeout state
-  machine; outbound attempts then TCP fallback.
+  machine with TCP fallback. Ephemeral TCP and UDP ports are reserved
+  together. If UDP cannot bind, edl warns and runs without uTP.
 - **MSE/PE:** encrypted peer connections (DH key exchange, RC4 stream,
   payload obfuscation); `edl_engine.encryption = disabled | enabled |
   required`; plaintext fallback for `enabled`.
@@ -944,7 +955,12 @@ See [BEP-19](https://www.bittorrent.org/beps/bep_0019.html),
 - **IPv6:** tracker `peers6` (BEP-7), IPv6 peer connections, dual-stack
   listener, IPv6 DHT.
 - **ed2k extras:** eMule credits, `.part.met` import/export, protocol
-  obfuscation, firewall check, NAT traversal.
+  obfuscation, firewall check, NAT traversal. AICH partial-file recovery
+  remains open. edl reads and writes an inline hashset for 0xE0.
+  aMule's current [writer](https://github.com/amule-project/amule/blob/master/src/PartFile.cpp#L832-L840)
+  also includes it for [0xE0](https://github.com/amule-project/amule/blob/master/src/include/common/DataFileVersion.h#L32-L34).
+  Import and export with real aMule 0xE0 files remain unverified.
+  Tests cover 0xE1 split imports and 0xE2 large-file round trips.
 - **FTPS:** AUTH TLS for the FTP client.
 
 ---
@@ -1424,7 +1440,7 @@ mobile apps, and bundling into the edl release.
 | BEP-10 extension protocol | M7 |
 | BEP-9 ut_metadata, BEP-11 PEX | M7 |
 | BEP-5 DHT + BEP-42 security | M7 |
-| eD2k/eMule server + client protocol, AICH, MD4 | M8 (8.1–8.2) |
+| eD2k/eMule server + client protocol, AICH, MD4 | M8 (8.1–8.2) final AICH verification only, partial-file recovery open |
 | eMule Kad, source exchange, sharing | M8 (8.3) |
 | BEP-6 fast extension | M9.1 TCP negotiation, canonical sets and loopback tests |
 | BEP-52 BitTorrent v2 / hybrid | M9.2 file trees, dual digests, proof exchange, magnet cache and fallback tested on loopback |

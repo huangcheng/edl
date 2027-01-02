@@ -84,16 +84,18 @@ frames(S,Id,Buf,Last) ->
                 false -> ok
             end,
             frames(S,Id,Rest,Now);
-        {ok,Type,Msg,Rest} when Type =:= peers; Type =:= authorize ->
-            case edl_fleet_registry:call({frame,Id,Type,Msg}) of
-                {ok,Reply} -> ok = send(S,Type,Reply),frames(S,Id,Rest,Last);
-                _ -> error
-            end;
         {ok,event,#{<<"type">> := Special},_}
           when Special =:= <<"node_revoked">>; Special =:= <<"delegate_lost">> -> error;
-        {ok,Type,Msg,Rest} when Type =:= task_list; Type =:= snapshot; Type =:= event; Type =:= op_reply ->
+        {ok,Type,Msg,Rest} when Type =:= task_list; Type =:= snapshot; Type =:= event;
+                                Type =:= op_reply; Type =:= peers; Type =:= authorize ->
             case edl_fleet_registry:call({frame,Id,Type,Msg}) of
-                ok -> frames(S,Id,Rest,Last);
+                {ok,Reply} when Type =:= peers; Type =:= authorize ->
+                    ok = send(S,Type,Reply),
+                    frames(S,Id,Rest,Last);
+                ok when Type =/= peers, Type =/= authorize -> frames(S,Id,Rest,Last);
+                {error,node_unavailable} ->
+                    logger:info("Fleet registry unavailable, skipping control frame"),
+                    frames(S,Id,Rest,Last);
                 _ -> error
             end;
         _ -> error
