@@ -28,6 +28,8 @@ download(#{info_hash_v2 := V2} = D) when is_binary(V2) ->
 download(#{} = D) -> common_download(D);
 download(_) -> #{}.
 
+common_download(#{review_files := true} = D) ->
+    (common_download(maps:remove(review_files,D)))#{<<"review_files">> => true};
 common_download(#{collision := Mode} = D) ->
     (common_download(maps:remove(collision,D)))#{<<"collision">> => Mode};
 common_download(D) ->
@@ -92,6 +94,9 @@ status_for(node_not_found) -> 404;
 status_for(ed2k_unavailable) -> 409;
 status_for(discovery_failed) -> 409;
 status_for(source_limit) -> 409;
+status_for(selection_busy) -> 409;
+status_for(selection_required) -> 409;
+status_for(review_unavailable) -> 409;
 status_for(collision_unavailable) -> 409;
 status_for(delete_failed) -> 409;
 status_for(delete_busy) -> 409;

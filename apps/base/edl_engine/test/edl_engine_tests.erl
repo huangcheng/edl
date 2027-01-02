@@ -15,6 +15,8 @@ queue_restart() ->
         Torrent = edl_bt_test_lib:make_torrent(1024,crypto:strong_rand_bytes(2048)),
         {ok,BT} = edl_engine:add(Torrent,Opts),
         ok = wait_for_state(BT,downloading,50),
+        Review = edl_bt_test_lib:make_torrent(1024,crypto:strong_rand_bytes(3072)),
+        {ok,Pending} = edl_engine:add(Review,Opts#{review_files => true}),
         {ok,_} = edl_engine:set_files(BT,[{0,high}]),
         ok = edl_engine:pause(BT),
         Data = crypto:strong_rand_bytes(512),
@@ -31,6 +33,9 @@ queue_restart() ->
         ?assertEqual(nomatch,binary:match(Cipher,[Dir,Link,base64:encode(Link)])),
         restart_engine(),
         ok = file:delete(Bad),
+        ?assertMatch(#{state := paused,review_files := true},edl_engine:status(Pending)),
+        ?assertEqual({error,selection_required},edl_engine:resume(Pending)),
+        ok = edl_engine:remove(Pending),
         ?assertMatch(#{state := paused,download_limit := 80,upload_limit := 40},edl_engine:status(ED)),
         ?assertMatch(#{state := paused},edl_engine:status(BT)),
         ?assertMatch({ok,[{0,_,_,high}]},edl_engine:get_files(BT)),
@@ -399,7 +404,9 @@ magnet_test_() ->
          edl_bt_test_lib:rm_rf(Dir)
      end,
      fun({_StateDir, Dir}) ->
-         [{"magnet -> metadata over ut_metadata -> download; cache reuse",
+         [{"review a magnet before any destination file or payload request",
+           {timeout,30,fun() -> review_magnet(Dir) end}},
+          {"magnet -> metadata over ut_metadata -> download; cache reuse",
            {timeout, 90, fun() -> magnet_download(Dir) end}},
           {"BEP-52 authenticated magnet layers and restart",
            {timeout, 30, fun() -> v2_magnet(Dir) end}},
@@ -410,6 +417,42 @@ magnet_test_() ->
           {"BEP-52 hybrid verifies both digests without writing padding",
            {timeout, 45, fun() -> hybrid_padding(Dir) end}}]
      end}.
+
+review_magnet(Dir) ->
+    PL = 16384,
+    Data = crypto:strong_rand_bytes(3*PL),
+    Hashes = << <<(crypto:hash(sha,P))/binary>> || <<P:16384/binary>> <= Data >>,
+    Files = [#{<<"length">> => N,<<"path">> => [Name]} ||
+             {N,Name} <- [{PL+512,<<"media">>},{2*PL-512,<<"extra.html">>}]],
+    Info = #{<<"name">> => <<"review">>,<<"piece length">> => PL,
+             <<"files">> => Files,<<"pieces">> => Hashes},
+    Raw = edl_bt_bencode:encode_bin(Info),
+    Hash = crypto:hash(sha,Raw),
+    {ok,Peer} = edl_bt_test_peer:start(Hash,Data,PL,#{info_raw => Raw,capture => self()}),
+    try
+        Magnet = <<"magnet:?xt=urn:btih:",(edl_hex:encode(Hash))/binary>>,
+        Opts = #{dir => Dir,seed_peers => [edl_bt_test_peer:addr(Peer)],review_files => true},
+        {ok,Id} = edl_engine:add_magnet(Magnet,Opts),
+        ok = wait_for_state(Id,paused,150),
+        #{review_files := true,downloaded := 0} = edl_engine:status(Id),
+        {ok,[{0,[<<"media">>],_,normal},{1,[<<"extra.html">>],_,normal}]} = edl_engine:get_files(Id),
+        {error,selection_required} = edl_engine:resume(Id),
+        {ok,_} = edl_engine:set_files(Id,[{0,skip},{1,skip}]),
+        {error,selection_required} = edl_engine:resume(Id),
+        ?assertNot(filelib:is_dir(filename:join(Dir,<<"review">>))),
+        receive {requested_block,_,_} -> error(early_payload) after 200 -> ok end,
+        {ok,_} = edl_engine:set_files(Id,[{0,normal}]),
+        ok = edl_engine:resume(Id),
+        ok = wait_for_state(Id,completed,150),
+        ?assertEqual([0,1],lists:sort([requested_index(),requested_index()])),
+        ?assertEqual({ok,binary:part(Data,0,PL+512)},file:read_file(filename:join([Dir,<<"review">>,<<"media">>]))),
+        ?assertNot(filelib:is_file(filename:join([Dir,<<"review">>,<<"extra.html">>]))),
+        {ok,_} = edl_engine:set_files(Id,[{1,normal}]),
+        ok = wait_for_state(Id,seeding,150),
+        ?assertEqual({ok,binary:part(Data,PL+512,2*PL-512)},
+                     file:read_file(filename:join([Dir,<<"review">>,<<"extra.html">>]))),
+        ok = edl_engine:remove(Id)
+    after edl_bt_test_peer:stop(Peer) end.
 
 magnet_download(Dir) ->
     PieceLength = 32768,

@@ -249,6 +249,11 @@ once, using the final cause after transport fallback. `discovery.rotations`
 counts idle connections retired to make room for new peers. Older workers
 and controllers can still exchange the original discovery summary.
 
+Worker 0.8.17 adds metadata-first torrent review, selective output and
+negotiated Erlang control messages. Update the controller first. Older
+workers stay connected using JSON and require an update before reviewing
+new torrents in the dashboard.
+
 Worker 0.8.16 continues a stalled public torrent's tracker search even
 when the last tracker replied successfully. Each early search can try one
 unused URL in the torrent's tier order. It respects per-tracker minimum
@@ -615,6 +620,31 @@ download is in state `metadata` with `metadata_have` / `metadata_pieces`
 progress; peers come from the magnet's `tr` trackers, `x.pe` addresses,
 the DHT (BEP-5, when `edl_dht.enabled`) and the `peers` option.
 
+To review files before starting, include `"review_files":true` in a
+BitTorrent JSON request. The default remains immediate download. With
+review enabled the worker resolves a magnet using its normal peer sources.
+A magnet with no responsive metadata peers can stay in `metadata`. Once
+verified, the task reports `review_files: true`, `state: "paused"` and a
+nonzero `pieces` count. A supplied torrent can reach this state immediately.
+The worker has yet to open destination files or request payload blocks.
+
+Read `GET /api/downloads/:id/files` and use the returned indexes. Padding
+entries are hidden. Send a `PATCH` to that path with, for example,
+`{"files":[{"index":0,"priority":"normal"},{"index":1,"priority":"skip"}]}`.
+Unchanged entries keep their priorities. Confirm at least one priority even
+to accept all defaults. Then `POST /api/downloads/:id/resume`. An empty
+selection returns 409. Review and priorities survive a queue restart.
+For a Fleet task, append `?node=<owner-id>` to all three requests.
+The worker and controller must both support review. An unsupported worker
+returns 409. Review is unavailable for delegated downloads.
+
+The worker downloads and verifies whole pieces. If a piece crosses into a
+skipped file, the worker keeps the overlap in private state instead of
+creating that file under the destination. It removes this temporary data
+with the task. Progress and completion reflect the wanted pieces. The
+torrent size, verified byte count, tracker state and advertised availability
+continue to describe the complete swarm layout.
+
 For BitTorrent, `id` is the lowercase hex v1 hash when present, otherwise
 the full 64-digit v2 hash. Status includes `info_hash_v2` and
 `meta_version` (2) for v2 and hybrid downloads. `info_hash` remains
@@ -797,6 +827,12 @@ chooses the least loaded eligible member. Without either field,
 `control_only` selects the least loaded eligible worker or returns
 `409 no_node_match`. The combined `control` role defaults to local
 execution and merges member snapshots with its own downloads.
+Each worker opens one bidirectional control connection over mutual TLS.
+Peers that both advertise `etf` use the Erlang External Term Format for
+control messages. Older versions continue using JSON. No additional
+listener or distributed Erlang configuration is needed. See the
+[Fleet protocol](docs/FLEET.md#42-protocol-and-admission).
+
 Use `?node=<owner-id>` for detail, files, pause, resume, limits and removal.
 Ambiguous IDs return 409. An unknown target returns 404. A drained,
 offline or full target returns 409. An unreachable member returns 503 for

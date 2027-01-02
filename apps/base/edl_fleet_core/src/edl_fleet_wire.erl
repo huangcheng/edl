@@ -1,7 +1,7 @@
 %% docs/FLEET.md section 13.1. Reserved types remain errors until a
 %% handler can enforce their payload contract. No atom creation from JSON.
 -module(edl_fleet_wire).
--export([encode/2,decode/1,hello/1,labels/1,hex/2,artifact/1,select/3,task_id/1,summary/1,spec_digest/1,
+-export([encode/2,encode/3,decode/1,decode/2,hello/1,labels/1,hex/2,artifact/1,select/3,task_id/1,summary/1,spec_digest/1,
          torrent_start/1,torrent_part/3,assemble/3]).
 
 -define(MAX,65536).
@@ -11,36 +11,55 @@
                {task_start,6},{op,8},{op_reply,9},{snapshot,10},{event,11},
                {task_list,12},{drain,13},{undrain,14},{peers,15},{authorize,16},{error,17},{relay_open,24},{relay_ready,25},{torrent_part,28}]).
 
-encode(Type,Payload) ->
+encode(Type,Payload) -> encode(Type,Payload,json).
+
+encode(Type,Payload,Codec) ->
     case lists:keyfind(Type,1,?TYPES) of
         false -> {error,unknown_frame};
         {_,N} ->
             try
-                B = case Payload of empty -> <<>>; _ -> iolist_to_binary(json:encode(Payload)) end,
+                {Flags,B} = body(Payload,Codec),
                 case byte_size(B) =< ?MAX andalso valid(Type,Payload) of
-                    true -> {ok,<<N:16,0:16,(byte_size(B)):32,B/binary>>};
+                    true -> {ok,<<N:16,Flags:16,(byte_size(B)):32,B/binary>>};
                     false -> {error,invalid_payload}
                 end
             catch error:_ -> {error,invalid_payload} end
     end.
 
-decode(<<_:16,Flags:16,Len:32,_/binary>>) when Flags =/= 0; Len > ?MAX -> {error,bad_header};
-decode(<<N:16,0:16,Len:32,Data/binary>>) ->
+body(empty,_) -> {0,<<>>};
+body(Payload,etf) ->
+    %% Inventory and paged responses are sized for JSON. A near-limit
+    %% frame can still fit the established budget in the original format.
+    case edl_fleet_etf:encode(Payload) of
+        B when byte_size(B) =< ?MAX -> {1,B};
+        _ -> body(Payload,json)
+    end;
+body(Payload,json) -> {0,iolist_to_binary(json:encode(Payload))}.
+
+decode(B) -> decode(B,json).
+
+decode(<<_:16,F:16,N:32,_/binary>>,Codec)
+  when N > ?MAX; F > 1; F =:= 1, Codec =/= etf; F =:= 1, N =:= 0 -> {error,bad_header};
+decode(<<N:16,Flags:16,Len:32,Data/binary>>,_) ->
     case lists:keyfind(N,2,?TYPES) of
         false -> {error,unknown_frame};
         _ when byte_size(Data) < Len -> more;
         {Type,_} ->
             <<Body:Len/binary,Rest/binary>> = Data,
             try
-                P = case Body of <<>> -> empty; _ -> json:decode(Body) end,
+                P = case {Flags,Body} of
+                    {0,<<>>} -> empty;
+                    {0,_} -> json:decode(Body);
+                    {1,_} -> edl_fleet_etf:decode(Body)
+                end,
                 case valid(Type,P) of
                     true -> {ok,Type,P,Rest};
                     false -> {error,invalid_payload}
                 end
             catch error:_ -> {error,invalid_payload} end
     end;
-decode(B) when is_binary(B) -> more;
-decode(_) -> {error,invalid_frame}.
+decode(B,_) when is_binary(B) -> more;
+decode(_,_) -> {error,invalid_frame}.
 
 valid(T,empty) -> lists:member(T,[ping,pong,drain,undrain]);
 valid(hello,P) -> is_map(P);
@@ -203,6 +222,7 @@ summary(#{<<"id">> := Id, <<"protocol">> := P, <<"state">> := State} = M) ->
 summary(_) -> false.
 
 field(K,_) when K =:= <<"id">>; K =:= <<"protocol">>; K =:= <<"state">> -> true;
+field(<<"review_files">>,B) -> is_boolean(B);
 field(<<"restartable">>,B) -> is_boolean(B);
 field(<<"collision">>,B) -> B =:= <<"ask">> orelse B =:= <<"skip">>;
 field(<<"dir">>,B) -> is_binary(B) andalso byte_size(B) =< 8192;
@@ -241,6 +261,7 @@ hello(#{<<"proto">> := 1,<<"token">> := Token,<<"node_id">> := Id,<<"name">> := 
                       version => V,protocols => Protocols,
                       install_method => reported(Hello,<<"install_method">>,[<<"native">>,<<"docker">>]),
                       platform => reported(Hello,<<"platform">>,[<<"windows">>,<<"macos">>,<<"linux">>]),
+                      review_files => maps:get(<<"review_files">>,Hello,false) =:= true,
                       collision => maps:get(<<"collision">>,Hello,false) =:= true,
                       local_queue => maps:get(<<"local_queue">>,Hello,false) =:= true,
                       update_handoff => maps:get(<<"update_handoff">>,Hello,false) =:= true,

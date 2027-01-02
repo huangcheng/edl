@@ -31,7 +31,7 @@ The test verifies the bytes on the member and the offline snapshot after
 loss. REST covers label selection and actions. MCP accepts a member ID.
 Members publish compact snapshots and task lists. The control tracks up
 to 256 snapshots per member, 8 pending calls per session and 128 globally.
-The 64 KiB control payload limit includes base64 and JSON overhead.
+The 64 KiB control payload limit includes base64 and serialization overhead.
 The packaged test restarts the control with a live member, then with
 an offline member, then restarts the member without the task. The control
 restores compact placement records and flags missing tasks. The three-process test also exercises direct and relayed BitTorrent
@@ -110,11 +110,28 @@ and retains placement state. Workers own the file contents and peer sockets.
   the message types defined here — least privilege by construction — and
   avoids epmd, cookies and long-name operations on every device.
 - Framing is `edl_fleet_wire` (pure): an 8-byte header (type `u16`,
-  flags `u16`, length `u32`, big-endian), JSON payloads for control frames
+  flags `u16`, length `u32`, big-endian), JSON or ETF control payloads
   (64 KiB cap) and raw binary for data frames (1 MiB cap). Every decoded
   field is validated; unknown frame types are rejected.
 
 ### 4.2 Protocol and admission
+
+The worker initiates a single bidirectional connection. Both endpoints
+can send requests, responses and notifications while other requests are
+pending. Request references correlate replies. JSON remains the format
+for initial admission and relay handshakes. If `hello` offers `etf: true`
+and `admitted` confirms it, flag 1 selects an uncompressed
+[Erlang External Term Format](https://www.erlang.org/doc/apps/erts/erl_ext_dist.html)
+payload (minor version 2). Negotiation restarts on reconnect. Flag 0
+continues to carry empty frames and JSON, including individual replies
+whose ETF representation exceeds 64 KiB. All other flags are invalid.
+
+`edl_fleet_etf` accepts only UTF-8 binary keys and strings, maps with
+unique keys, proper lists, finite floats, integers below 2^64 in magnitude,
+and the atoms `true`, `false` and `null`. Nesting is limited to 24 levels.
+The decoder rejects compressed terms, process identifiers, references,
+functions and arbitrary atoms before dispatch. Frame validation and
+operation permissions are the same for both encodings.
 
 1. After the TLS handshake the node sends `hello`:
    `#{proto => 1, token, node_id, name, labels, protocols, capacity,
@@ -763,6 +780,17 @@ Workers from 0.7.0 advertise the optional boolean fields `http_headers`
 and `torrent_parts` in hello. Missing flags mean unsupported. Private
 HTTPS starts carry the validated header map only to the chosen worker.
 The control refuses a start requiring an unsupported feature with 409.
+
+Worker 0.8.17 advertises `etf` and `review_files`. The latter permits metadata-only
+startup and paused file selection. A worker lacking it cannot accept a
+review request. The controller uses a row `offset` on `files` and
+`set_files`, starting at zero. The worker returns `files` and a boolean
+`more`. Follow-up pages use read-only `files` and strictly increasing
+original indexes. The caller permits up to 128 pages and 10,000 entries.
+Above 3,000 changes the initial `set_files` carries `packed`, a base64
+sequence of four-byte records (24-bit big-endian index followed by one
+byte for skip 0, low 1, normal 2 or high 3). The entire selection is
+applied together. The dashboard checks the full reply before resuming.
 
 If an encoded torrent exceeds one frame, the control sends contiguous
 `torrent_part` frames (type 28) and one final `task_start`. Each part

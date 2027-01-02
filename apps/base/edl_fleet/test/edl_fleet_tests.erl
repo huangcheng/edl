@@ -198,9 +198,9 @@ hold_patch(Registry,Id,Drained) ->
     end),
     {Writer,Tag}.
 
-transient_frame_test_() -> {timeout,20,fun transient_frame/0}.
+transient_frame_test_() -> [{timeout,20,fun() -> transient_frame(Codec) end} || Codec <- [json,etf]].
 
-transient_frame() ->
+transient_frame(Codec) ->
     {ok,_} = application:ensure_all_started(ranch),
     {ok,_} = application:ensure_all_started(ssl),
     Root = public_key:pkix_test_root_cert("test-root",[{key,{rsa,2048,65537}}]),
@@ -216,17 +216,22 @@ transient_frame() ->
         {ok,S} = ssl:connect(Host,Port,[binary,{active,false},{verify,verify_peer}|TLS],3000),
         try
             Id = binary:copy(<<"a">>,32),
-            ok = edl_fleet_session:send(S,hello,#{<<"node_id">> => Id}),
+            Hello = case Codec of
+                json -> #{<<"node_id">> => Id};
+                etf -> #{<<"node_id">> => Id,<<"etf">> => true}
+            end,
+            ok = edl_fleet_session:send(S,hello,Hello),
             receive {'$gen_call',Join,{admit,_,_}} -> gen_server:reply(Join,{ok,false})
             after 3000 -> error(no_join) end,
             receive {'$gen_call',Addr,{frame,Id,address,_}} -> gen_server:reply(Addr,ok)
             after 3000 -> error(no_address) end,
-            {ok,admitted,_} = edl_fleet_session:receive_frame(S,3000),
+            {ok,admitted,Admission} = edl_fleet_session:receive_frame(S,3000),
+            ?assertEqual({fleet,S,Codec},edl_fleet_session:channel(S,Admission)),
             Task = binary:copy(<<"b">>,40),
             D = #{<<"id">> => Task,<<"protocol">> => <<"http">>,
                   <<"state">> => <<"downloading">>},
-            {ok,Snapshot} = edl_fleet_wire:encode(snapshot,D),
-            {ok,Peers} = edl_fleet_wire:encode(peers,#{<<"ref">> => Id,<<"alias">> => <<"bt:",Task/binary>>}),
+            {ok,Snapshot} = edl_fleet_wire:encode(snapshot,D,Codec),
+            {ok,Peers} = edl_fleet_wire:encode(peers,#{<<"ref">> => Id,<<"alias">> => <<"bt:",Task/binary>>},Codec),
             {ok,Ping} = edl_fleet_wire:encode(ping,empty),
             ok = ssl:send(S,[Snapshot,Peers,Ping]),
             receive {'$gen_call',First,{frame,Id,snapshot,D}} ->
@@ -240,8 +245,11 @@ transient_frame() ->
             receive {'$gen_call',Second,{frame,Id,snapshot,D}} ->
                 gen_server:reply(Second,{error,invalid_frame})
             after 3000 -> error(no_second_snapshot) end,
-            ?assertMatch({ok,error,#{<<"code">> := <<"invalid_frame">>}},
-                         edl_fleet_session:receive_frame(S,3000)),
+            Flag = case Codec of json -> 0; etf -> 1 end,
+            {ok,<<17:16,Flag:16,Len:32>> = Header} = ssl:recv(S,8,3000),
+            {ok,Body} = ssl:recv(S,Len,3000),
+            ?assertMatch({ok,error,#{<<"code">> := <<"invalid_frame">>},<<>>},
+                         edl_fleet_wire:decode(<<Header/binary,Body/binary>>,Codec)),
             ?assertEqual({error,closed},ssl:recv(S,0,3000))
         after ssl:close(S) end
     after

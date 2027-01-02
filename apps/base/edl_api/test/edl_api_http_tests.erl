@@ -516,8 +516,20 @@ api_features(Port) ->
         patch(Port, "/api/config", #{<<"max_download_rate">> => 0,
                                      <<"max_upload_rate">> => 0}),
 
-    %% Multi-file selection.
+    %% Review must hold even uploaded metadata before layout or resume.
     TorrentBin = multi_torrent(),
+    Review = #{torrent => base64:encode(TorrentBin),review_files => true},
+    {400,_} = post(Port,"/api/downloads","application/json",json:encode(Review#{review_files => 1}),[]),
+    {201,#{<<"id">> := Pending}} = post(Port,"/api/downloads","application/json",json:encode(Review),[]),
+    Path = "/api/downloads/" ++ binary_to_list(Pending),
+    {200,#{<<"state">> := <<"paused">>,<<"review_files">> := true}} = get(Port,Path),
+    {409,_} = post(Port,Path++"/resume","application/json",<<"{}">>,[]),
+    {200,#{<<"files">> := [_,_]}} = get(Port,Path++"/files"),
+    {200,_} = patch(Port,Path++"/files",#{files => [#{index => 1,priority => <<"skip">>}]}),
+    {200,_} = post(Port,Path++"/resume","application/json",<<"{}">>,[]),
+    {204,_} = delete(Port,Path),
+
+    %% Multi-file selection.
     {201, #{<<"id">> := Id}} = post(Port, "/api/downloads",
                                      "application/x-bittorrent", TorrentBin, []),
     {200, #{<<"files">> := Files}} =

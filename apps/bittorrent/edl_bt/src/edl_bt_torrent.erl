@@ -63,6 +63,8 @@
     fallback_from = undefined,
     source = undefined,
     restore_outputs = [],
+    review_files = false,
+    metadata_cache_ref = undefined,
     collision = undefined,
     output_name = undefined,
     proof_jobs = #{},
@@ -221,6 +223,7 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         announce_enabled = Announce,
         announce_key = rand:uniform(16#7FFFFFFF),
         source = maps:get(source, Spec, undefined),
+        review_files = maps:get(review_files,Spec,false),
         collision = maps:get(collision,Spec,undefined),
         seed_peers = lists:sublist(SeedPeers, ?MAX_TRIED),
         fleet_role = maps:get(fleet_role,Spec,undefined),
@@ -231,6 +234,7 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
         undefined -> {Base0,erlang:send_after(?CHOKE_INTERVAL, self(), choke_tick)};
         #{priorities := Priorities, limits := Limits, uploaded := Uploaded} ->
             {Base0#state{status = paused,priorities = Priorities,limits = Limits,uploaded = Uploaded,
+                         review_files = maps:get(review_files,Restore,false),
                          collision = maps:get(collision,Restore,undefined),
                          output_name = maps:get(output_name,Restore,undefined),
                          restore_outputs = maps:get(outputs,Restore,[])},undefined}
@@ -260,6 +264,8 @@ init([#{id := Id, metainfo := MI, dir := Dir, peer_id := PeerId,
             _ = publish_status(S),
             case Restore of
                 undefined -> {ok,start_metadata(S)};
+                _ when S#state.review_files, is_integer(map_get(size,Metadata)) ->
+                    {ok,start_metadata(S)};
                 _ -> {ok,S}
             end
     end.
@@ -333,13 +339,23 @@ init_from_metainfo(MI, Base, SweepTimer, ChokeTimer) ->
                 down_limiter = initial_limit(down,max_download_rate,State1),
                 up_limiter = initial_limit(up,max_upload_rate,State1)
             },
-            Checking = start_check(State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer}),
-            %% Keep the first inventory paused, even while verifying existing pieces.
-            Initial = case Base#state.status of
-                paused -> Checking#state{status = paused};
-                _ -> Checking
-            end,
-            {ok, publish_status(Initial)};
+            Ready = State#state{sweep_timer = SweepTimer, choke_timer = ChokeTimer},
+            case Ready#state.review_files of
+                true ->
+                    %% BEP 9 is complete. Stop discovery before opening any destination,
+                    %% probing existing files, or enabling peer and web seed requests.
+                    cancel_timer(ChokeTimer),
+                    Held = stop_peers(Ready#state{checking = false,status = paused,choke_timer = undefined}),
+                    {ok,notify_state(publish_status(Held))};
+                false ->
+                    Checking = start_check(Ready),
+                    %% Keep the first inventory paused, even while verifying existing pieces.
+                    Initial = case Base#state.status of
+                        paused -> Checking#state{status = paused};
+                        _ -> Checking
+                    end,
+                    {ok,publish_status(Initial)}
+            end;
         {error, Reason} ->
             {stop, {storage_error, Reason}}
     end.
@@ -390,6 +406,8 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
                    restore_outputs = Outputs,id = Id,collision = Policy,output_name = Local} = S) ->
     Parent = self(),
     ResumeDir = S#state.state_dir,
+    Priorities = S#state.priorities,
+    Mask = S#state.selected,
     Cache = case S#state.metadata of
         undefined -> none;
         Meta -> {S#state.state_dir, S#state.id, maps:get(info_raw,S#state.metainfo),
@@ -407,7 +425,8 @@ start_check(#state{storage = Storage, hashes = Hashes, piece_count = PieceCount,
             {ok,Name} ->
                 %% Keep the wire name intact for metadata exchange and web seeds.
                 {ok,Layout} = edl_bt_storage:new(MI#{name => Name},Dir),
-                Chosen = Layout#{owner => Parent},
+                PartFile = filename:join(ResumeDir,<<Id/binary,".selection">>),
+                Chosen = edl_bt_storage:select(Layout#{owner => Parent},Priorities,Mask,PartFile),
                 Parent ! {output_layout,Name,Chosen},
                 case edl_bt_storage:create_layout(Chosen) of
                     ok -> check_outputs(Chosen,Hashes,PieceCount,Outputs,ResumeDir);
@@ -479,7 +498,13 @@ finish_metadata(#state{metadata = #{pieces := Pieces, size := Size, trackers := 
                                        <<"id">> => Id,
                                        <<"info_hash">> => edl_hex:encode(InfoHash)}),
                     Clean = suspend_dht(cancel_announce(S)),
-                    S1 = notify_state(Clean#state{status = checking, error = undefined}),
+                    S1 = case Clean#state.review_files of
+                        true ->
+                            Cache = {Clean#state.state_dir,Id,Raw,maps:get(layers,S#state.metadata,undefined)},
+                            {_,CacheRef} = spawn_monitor(fun() -> cache_metadata(Cache) end),
+                            Clean#state{error = undefined,metadata_cache_ref = CacheRef};
+                        false -> notify_state(Clean#state{status = checking, error = undefined})
+                    end,
                     {ok, S2} = init_from_metainfo(MI, S1, S#state.sweep_timer, S#state.choke_timer),
                     S3 = S2#state{metadata = undefined, peers = apply_pending_bitfields(S2)},
                     lists:foldl(fun advertise_fast/2, S3, maps:keys(S3#state.peers));
@@ -715,7 +740,15 @@ hash_check(Storage, Hashes, PieceCount) ->
 hash_check(_Storage, _Hashes, Index, Count, Have, Verified, Bytes) when Index >= Count ->
     {ok, {Have, Verified, Bytes}};
 hash_check(Storage, Hashes, Index, Count, Have, Verified, Bytes) ->
-    case verify_piece(Storage, Index, maps:get(Index, Hashes)) of
+    Result = case maps:find(selected,Storage) of
+        {ok,Mask} ->
+            case edl_bt_piece:get(Mask,Index) of
+                true -> verify_piece(Storage,Index,maps:get(Index,Hashes));
+                false -> {error,skipped}
+            end;
+        error -> verify_piece(Storage,Index,maps:get(Index,Hashes))
+    end,
+    case Result of
         ok ->
             Size = piece_size(Storage, Index),
             hash_check(Storage, Hashes, Index + 1, Count,
@@ -793,6 +826,7 @@ handle_call(Query, _From, #state{fleet_role = undefined,source = {_,_,_} = Sourc
   when Query =:= queue_source; Query =:= paused_source, S#state.status =:= paused ->
     {reply,{ok,Source,#{dir => S#state.dir,announce => S#state.announce_enabled,
                           state => S#state.status,outputs => S#state.restore_outputs,
+                          review_files => S#state.review_files,
                           priorities => S#state.priorities,limits => S#state.limits,
                           output_name => S#state.output_name,collision => S#state.collision,
                           uploaded => S#state.uploaded}},S};
@@ -829,13 +863,15 @@ handle_call(get_files, _From, S) ->
 handle_call({set_files, _Changes}, _From, #state{metainfo = undefined} = S) ->
     {reply, {error, unsupported}, S};
 handle_call({set_files, Changes}, _From, S) when is_list(Changes) ->
-    case valid_file_changes(Changes, length(maps:get(files,S#state.metainfo))) of
+    Pads = maps:get(padding,S#state.metainfo,#{}),
+    case valid_file_changes(Changes, length(maps:get(files,S#state.metainfo))) andalso
+         not lists:any(fun({I,_}) -> is_map_key(I,Pads) end,Changes) of
         true ->
             S1 = S#state{priorities = lists:foldl(fun({I, P}, Acc) ->
                                                       maps:put(I, P, Acc)
                                               end, S#state.priorities, Changes)},
             S2 = S1#state{selected = selection(S1),blocks_left = undefined,web_cursor = 0},
-            {reply, {ok, files_list(S2)}, web_pump(refill(update_interests(release_unused(S2))))};
+            apply_selection(S,S2);
         false ->
             {reply, {error, invalid_file_changes}, S}
     end;
@@ -875,6 +911,15 @@ handle_call(resume, _From, #state{status = paused, metainfo = undefined} = S) ->
     S0 = S#state{status = metadata, announce_timer = undefined, choke_timer = ChokeTimer, tried = #{}},
     S1 = notify_state(publish_status(start_metadata(stop_peers(S0)))),
     {reply, ok, S1};
+handle_call(resume, _From, #state{review_files = true,metainfo = MI,priorities = P} = S)
+  when is_map(MI) ->
+    %% A queue restart or generic Resume must never implicitly select all.
+    case map_size(P) > 0 andalso S#state.selected =/= 0 of
+        false -> {reply,{error,selection_required},S};
+        true ->
+            Ready = S#state{review_files = false,tried = #{},choke_timer = arm_choke_timer(S)},
+            {reply,ok,notify_state(publish_status(start_check(Ready)))}
+    end;
 handle_call(resume, _From, #state{checking = true} = S) ->
     ChokeTimer = arm_choke_timer(S),
     S1 = S#state{status = checking, choke_timer = ChokeTimer},
@@ -947,6 +992,8 @@ handle_info({output_layout,Name,Storage}, S) ->
                                     reader_next = maps:keys(Readers)})};
 handle_info({resume_stamps,Stamps},S) ->
     {noreply,S#state{resume_stamps = Stamps}};
+handle_info({'DOWN',Ref,process,_,_},#state{metadata_cache_ref = Ref} = S) when is_reference(Ref) ->
+    {noreply,S#state{metadata_cache_ref = undefined}};
 handle_info({'DOWN',Ref,process,_,_},#state{resume_ref = Ref} = S) when is_reference(Ref) ->
     {noreply,S#state{resume_ref = undefined}};
 handle_info({hash_check_result, {ok, {Have, Verified, Bytes}}}, S) ->
@@ -1394,13 +1441,39 @@ new_peer(Addr, Ref) ->
       bitfield => 0, am_choking => true, am_interested => false,
       down => 0, up => 0, last_down => 0, last_up => 0, bad => 0}.
 
+apply_selection(#state{review_files = true},S) ->
+    {reply,{ok,files_list(S)},S};
+apply_selection(#state{checking = true,selected = Mask} = Old,S) when Mask =/= all, Mask =/= S#state.selected ->
+    {reply,{error,selection_busy},Old};
+apply_selection(#state{storage = Storage,writing = Writing,web_jobs = Jobs} = Old,S) ->
+    Omitted = maps:get(omitted,Storage,#{}),
+    Restore = lists:any(fun(I) -> maps:get(I,S#state.priorities,normal) =/= skip end,
+                        maps:keys(Omitted)),
+    case Restore of
+        false ->
+            {reply,{ok,files_list(S)},web_pump(refill(update_interests(release_unused(S))))};
+        true when Old#state.checking; map_size(Writing) > 0; map_size(Jobs) > 0 ->
+            {reply,{error,selection_busy},Old};
+        true ->
+            %% A formerly omitted boundary is now real output. Recheck the new
+            %% layout before advertising pieces or serving from old readers.
+            [Reader ! stop || Reader <- maps:keys(S#state.readers)],
+            Base = suspend_dht(cancel_announce(stop_peers(S))),
+            Reset = Base#state{have = 0,verified = 0,downloaded = 0,readers = #{},reader_next = [],
+                               serve_inflight = 0,resume_stamps = undefined,tried = #{}},
+            Checking = start_check(Reset),
+            Next = case Old#state.status of paused -> Checking#state{status = paused}; _ -> Checking end,
+            {reply,{ok,files_list(S)},notify_state(publish_status(Next))}
+    end.
+
 files_list(#state{metainfo = MI, priorities = Priorities} = S) ->
     Files = maps:get(files, MI),
     Name = local_name(S),
+    Pads = maps:get(padding,MI,#{}),
     [{Index, case Path of [] -> [Name]; _ -> Path end, Len,
       maps:get(Index, Priorities, normal)}
      || {Index, {Path, Len, _Off}}
-            <- lists:zip(lists:seq(0, length(Files) - 1), Files)].
+            <- lists:zip(lists:seq(0, length(Files) - 1), Files), not is_map_key(Index,Pads)].
 
 valid_file_changes(Changes, Count) ->
     lists:all(fun({I, P}) when is_integer(I), I >= 0, I < Count ->
@@ -1410,12 +1483,13 @@ valid_file_changes(Changes, Count) ->
 
 %% Build the union of the ranges belonging to selected files. A shared
 %% boundary belongs to each file, so one non-skipped file is sufficient.
-selection(#state{metainfo = #{files := Files,piece_length := PL},priorities = Priorities}) ->
+selection(#state{metainfo = #{files := Files,piece_length := PL} = MI,priorities = Priorities}) ->
+    Pads = maps:get(padding,MI,#{}),
     case lists:member(skip,maps:values(Priorities)) of
         false -> all;
         true ->
             lists:foldl(fun({I,{_,Len,Off}},Mask) ->
-                case Len > 0 andalso maps:get(I,Priorities,normal) =/= skip of
+                case Len > 0 andalso not is_map_key(I,Pads) andalso maps:get(I,Priorities,normal) =/= skip of
                     true ->
                         First = Off div PL,
                         Last = (Off+Len-1) div PL,
@@ -2516,6 +2590,11 @@ piece_written(Index, ok, #state{metainfo = MI} = S) ->
                        <<"piece">> => Index}),
     S2 = case S1#state.verified >= S1#state.piece_count of
         true -> complete(S1);
+        false when is_integer(S1#state.selected), S1#state.selected > 0,
+                   S1#state.selected band S1#state.have =:= S1#state.selected ->
+            edl_events:notify(#{<<"type">> => <<"download_completed">>,
+                                <<"id">> => S1#state.id, <<"protocol">> => <<"bittorrent">>}),
+            S1;
         false -> S1
     end,
     publish_status(run_choke_algorithm(update_interests(S2)));
@@ -3093,18 +3172,28 @@ status_map(#state{id = Id, metainfo = MI, status = Status, dir = Dir,
                   limits = Limits, metadata = Metadata,
                   announce_error = AnnounceError, interval = Interval} = S) ->
     InfoHash = primary_hash(S),
+    %% Report user progress over wanted pieces. Tracker left and the wire
+    %% bitfield still describe the complete torrent (BEP 3).
+    {Visible,Progress} = case S#state.selected of
+        Mask when is_integer(Mask), Mask > 0 ->
+            Remaining = wanted_mask(S),
+            State = case {Status,Remaining} of {downloading,0} -> completed; _ -> Status end,
+            {State,1.0 - available_count(Remaining) / available_count(Mask)};
+        _ -> {Status,case Count of 0 -> 0.0; _ -> Verified / Count end}
+    end,
     #{
         id => Id,
         protocol => bittorrent,
+        review_files => S#state.review_files,
         name => local_name(S),
         info_hash => edl_hex:encode(InfoHash),
         info_hash_v2 => case (case MI of undefined -> S#state.topics; _ -> MI end) of
                             #{info_hash_v2 := V2} -> edl_hex:encode(V2);
                             _ -> undefined
                         end,
-        state => Status,
+        state => Visible,
         dir => Dir,
-        progress => case Count of 0 -> 0.0; _ -> Verified / Count end,
+        progress => Progress,
         pieces => Count,
         have => Verified,
         downloaded => D,

@@ -1,7 +1,7 @@
 %% Node-side execution. Only an authenticated control session can call
-%% these operations. Never deserialize Erlang terms, module names or atoms.
+%% these operations. Never accept arbitrary terms, module names or atoms.
 -module(edl_fleet_ops).
--export([execute/2, snapshots/0, unpack/2, start_args/3, protocol/2, errors/0]).
+-export([execute/2, snapshots/0, unpack/2, start_args/3, protocol/2, errors/0, file_request/1]).
 
 protocol(<<"torrent">>,_) -> <<"bittorrent">>;
 protocol(<<"magnet">>,_) -> <<"bittorrent">>;
@@ -30,7 +30,7 @@ start_args(Type,Value,Opts) ->
         error -> HTTP
     end,
     Tuned = maps:fold(fun(Key,N,Acc) -> Acc#{atom_to_binary(Key) => N} end,
-                      Options,maps:with([connections,max_retries,http_headers,remember_credentials,collision],Opts)),
+                      Options,maps:with([connections,max_retries,http_headers,remember_credentials,collision,review_files],Opts)),
     WithRole = case maps:get(fleet_role,Opts,undefined) of
         undefined -> Tuned;
         {Role,Id} -> Tuned#{<<"fleet_role">> => [atom_to_binary(Role),Id]}
@@ -56,7 +56,7 @@ execute(#{<<"ref">> := Ref, <<"args">> := Args} = Request,Capacity) ->
         _ -> fail(Ref,too_large)
     end.
 
-errors() -> [invalid_sources,source_limit,ed2k_unavailable,discovery_failed,task_changed,collision_unavailable,update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
+errors() -> [selection_busy,selection_required,review_unavailable,invalid_sources,source_limit,ed2k_unavailable,discovery_failed,task_changed,collision_unavailable,update_unavailable,delete_failed,invalid_request,invalid_path,outside_roots,not_found,rate_limited,too_large,
              delete_busy,delete_unowned,delete_shared,delete_changed,delete_denied,
              already_exists,unsupported,invalid_limits,invalid_url,node_drained,
              node_unavailable,no_node_match,invalid_torrent,invalid_magnet].
@@ -91,7 +91,9 @@ run(<<"start">>,#{<<"type">> := Type, <<"data">> := Data, <<"peers">> := Peers,
                 orelse (protocol(Type,Data)=:= <<"ftp">> andalso map_size(maps:with([mirrors,connections,max_retries],HTTP)) =:= 0),
             Policy = maps:get(<<"collision">>,Request,undefined),
             true = Policy =:= undefined orelse edl_destination:valid(Policy),
-            Base0 = HTTP#{seed_peers => lists:map(fun peer/1,Peers),collision => Policy},
+            Review = maps:get(<<"review_files">>,Request,false),
+            true = Review =:= false orelse (Review =:= true andalso protocol(Type,Data) =:= <<"bittorrent">>),
+            Base0 = HTTP#{seed_peers => lists:map(fun peer/1,Peers),collision => Policy,review_files => Review},
             Base = case maps:find(<<"fleet_role">>,Request) of
                 {ok,[<<"proxy">>,Exec]} when Type =:= <<"url">> ->
                     true = edl_fleet_wire:hex(Exec,32),
@@ -164,13 +166,11 @@ run(Action,#{<<"id">> := Id} = M,_) ->
             edl_engine:add_sources(Id,lists:map(fun peer/1,maps:get(<<"peers">>,M)));
         <<"peer_network">> -> network_reply(M,edl_engine:peer_network(Id));
         <<"peer_details">> -> network_reply(M,edl_engine:peer_details(Id));
-        <<"files">> -> files(edl_engine:get_files(Id));
+        <<"files">> -> files(edl_engine:get_files(Id),M);
         <<"set_files">> ->
-            Changes = lists:map(fun([I,P]) when is_integer(I),I >= 0 ->
-                [Atom] = [K || K <- [skip,normal,high,low], atom_to_binary(K) =:= P],
-                {I,Atom}
-            end,maps:get(<<"changes">>,M)),
-            files(edl_engine:set_files(Id,Changes));
+            0 = maps:get(<<"offset">>,M,0),
+            Changes = file_changes(M),
+            files(edl_engine:set_files(Id,Changes),M);
         <<"limits">> ->
             L = maps:from_list([{K,maps:get(atom_to_binary(K),M)} || K <- [up,down],
                                 maps:is_key(atom_to_binary(K),M)]),
@@ -215,11 +215,57 @@ status(Id) ->
         Error -> Error
     end.
 
-files({ok,Files}) ->
-    {ok,#{<<"files">> => [#{<<"index">> => I, <<"path">> => utf8(iolist_to_binary(lists:join(<<"/">>,P))),
-                               <<"length">> => N, <<"priority">> => atom_to_binary(V)}
-                             || {I,P,N,V} <- Files]}};
-files(Error) -> Error.
+%% Keep a selection atomic even when a large list needs multiple replies.
+%% Each priority uses one byte and the original index uses three bytes.
+file_request(#{<<"changes">> := Changes}) when length(Changes) > 10000 ->
+    {error,too_large};
+file_request(#{<<"changes">> := Changes} = Args) when length(Changes) > 3000 ->
+    try
+        Packed = lists:map(fun([I,P]) when is_integer(I),I >= 0,I < (1 bsl 24) ->
+            <<I:24,(priority_code(P))>>
+        end,Changes),
+        {ok,(maps:remove(<<"changes">>,Args))#{<<"packed">> => base64:encode(iolist_to_binary(Packed))}}
+    catch error:_ -> {error,invalid_request} end;
+file_request(Args) -> {ok,Args}.
+
+priority_code(<<"skip">>) -> 0;
+priority_code(<<"low">>) -> 1;
+priority_code(<<"normal">>) -> 2;
+priority_code(<<"high">>) -> 3.
+
+priority(0) -> skip;
+priority(1) -> low;
+priority(2) -> normal;
+priority(3) -> high.
+
+file_changes(#{<<"packed">> := P,<<"offset">> := 0} = M) when not is_map_key(<<"changes">>,M) ->
+    B = base64:decode(P),
+    true = byte_size(B) > 0 andalso byte_size(B) =< 40000 andalso byte_size(B) rem 4 =:= 0,
+    [{I,priority(V)} || <<I:24,V>> <= B];
+file_changes(#{<<"changes">> := Changes} = M) when not is_map_key(<<"packed">>,M) ->
+    lists:map(fun([I,P]) when is_integer(I),I >= 0 -> {I,priority(priority_code(P))} end,Changes).
+
+files({ok,Files},#{<<"offset">> := Offset}) when is_integer(Offset),Offset >= 0 ->
+    case length(Files) of
+        N when N > 10000 -> {error,too_large};
+        N when Offset >= N -> {error,invalid_request};
+        _ -> file_page(lists:nthtail(Offset,Files),64000,[])
+    end;
+files({ok,Files},_) -> {ok,#{<<"files">> => lists:map(fun file_row/1,Files)}};
+files(Error,_) -> Error.
+
+file_row({I,P,N,V}) ->
+    #{<<"index">> => I,<<"path">> => utf8(iolist_to_binary(lists:join(<<"/">>,P))),
+      <<"length">> => N,<<"priority">> => atom_to_binary(V)}.
+
+file_page([],_,Acc) -> {ok,#{<<"files">> => lists:reverse(Acc),<<"more">> => false}};
+file_page([F|Rest],Budget,Acc) ->
+    Row = file_row(F),
+    case Budget-iolist_size(json:encode(Row))-1 of
+        N when N >= 0 -> file_page(Rest,N,[Row|Acc]);
+        _ when Acc =:= [] -> {error,too_large};
+        _ -> {ok,#{<<"files">> => lists:reverse(Acc),<<"more">> => true}}
+    end.
 
 snapshots() ->
     try
@@ -238,7 +284,8 @@ summary(Row) ->
               metadata_size,metadata_pieces,metadata_have,info_hash_v2,parts,parts_have,
               upload_rate,download_rate,sources,chunks,mirrors,done,
               active_requests,connection_limit,retry_attempt,retry_delay,http_issue],
-    M = maps:from_list([{atom_to_binary(K),value(V)} || {K,V} <- maps:to_list(maps:with(Fields,D)),
+    Keys = case maps:get(review_files,D,false) of true -> [review_files|Fields]; _ -> Fields end,
+    M = maps:from_list([{atom_to_binary(K),value(V)} || {K,V} <- maps:to_list(maps:with(Keys,D)),
                         V =/= undefined]),
     case maps:get(info_hash_v2,D,undefined) of
         undefined -> M;
@@ -294,6 +341,15 @@ unpack(#{<<"action">> := <<"choose_folder">>},#{<<"result">> := #{<<"path">> := 
 unpack(#{<<"action">> := <<"choose_folder">>},_) -> {error,node_unavailable};
 unpack(#{<<"action">> := <<"fs_list">>,<<"args">> := Args},#{<<"result">> := R}) ->
     edl_fleet_fs:validate_reply(maps:get(<<"path">>,Args,undefined),R);
+unpack(#{<<"action">> := A,<<"args">> := #{<<"offset">> := _}},
+       #{<<"result">> := #{<<"files">> := [_|_] = Files,<<"more">> := More} = Page})
+  when (A =:= <<"files">> orelse A =:= <<"set_files">>),is_boolean(More),map_size(Page) =:= 2 ->
+    case unpack(#{<<"action">> => A},#{<<"result">> => #{<<"files">> => Files}}) of
+        {ok,Files} when More -> {more,Files};
+        Result -> Result
+    end;
+unpack(#{<<"action">> := A,<<"args">> := #{<<"offset">> := _}},_)
+  when A =:= <<"files">>; A =:= <<"set_files">> -> {error,node_unavailable};
 unpack(#{<<"action">> := A},#{<<"result">> := #{<<"files">> := Files}})
   when (A =:= <<"files">> orelse A =:= <<"set_files">>),is_list(Files) ->
     case lists:all(fun(#{<<"index">> := I,<<"path">> := P,<<"length">> := N,<<"priority">> := V} = M) ->

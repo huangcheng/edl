@@ -2,7 +2,7 @@
 %% socket owner. The fixed deadline is never extended by a partial frame.
 -module(edl_fleet_session).
 -behaviour(ranch_protocol).
--export([start_link/4,send/3,receive_frame/2]).
+-export([start_link/4,send/3,receive_frame/2,channel/2]).
 
 start_link(Ref,_,_,Opts) ->
     {ok,spawn_link(fun() -> accept(Ref,Opts) end)}.
@@ -32,24 +32,30 @@ join(S,H,Cert,#{interval := Interval,timeout := Timeout} = Opts) ->
             {ok,{IP,_}} = ssl:peername(S),
             ok = edl_fleet_registry:call({frame,Id,address,IP}),
             Extra = edl_fleet_handoff:admission(Opts,H),
-            ok = send(S,admitted,Extra#{<<"session_id">> => binary:encode_hex(crypto:strong_rand_bytes(16)),
+            Channel = channel(S,H),
+            ok = send(S,admitted,Extra#{<<"etf">> => maps:get(<<"etf">>,H,false) =:= true,
+                                  <<"session_id">> => binary:encode_hex(crypto:strong_rand_bytes(16)),
                                   <<"local_queue">> => true,
-                                  <<"update_handoff">> => true, <<"collision">> => true, <<"http_diagnostics">> => true,<<"heartbeat_interval">> => Interval,<<"heartbeat_timeout">> => Timeout}),
-            case Drained of true -> ok = send(S,drain,empty); false -> ok end,
+                                  <<"review_files">> => true, <<"update_handoff">> => true, <<"collision">> => true, <<"http_diagnostics">> => true,<<"heartbeat_interval">> => Interval,<<"heartbeat_timeout">> => Timeout}),
+            case Drained of true -> ok = send(Channel,drain,empty); false -> ok end,
             ok = ssl:setopts(S,[{active,once}]),
             erlang:send_after(Interval*1000,self(),beat),
-            loop(S,Id,Ref,Opts,now_ms(),<<>>);
+            loop(Channel,Id,Ref,Opts,now_ms(),<<>>);
         {error,Reason} -> send(S,rejected,#{<<"reason">> => atom_to_binary(Reason)})
     end.
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
-loop(S,Id,Ref,#{interval := I,timeout := T} = Opts,Last,Buf) ->
+%% Negotiate per TLS connection. The admission and relay handshakes stay JSON.
+channel(Socket,#{<<"etf">> := true}) -> {fleet,Socket,etf};
+channel(Socket,_) -> {fleet,Socket,json}.
+
+loop({fleet,Socket,_} = S,Id,Ref,#{interval := I,timeout := T} = Opts,Last,Buf) ->
     receive
-        {ssl,S,Data} ->
+        {ssl,Socket,Data} ->
             case frames(S,Id,<<Buf/binary,Data/binary>>,Last) of
                 {ok,Rest,Seen} ->
-                    ok = ssl:setopts(S,[{active,once}]),
+                    ok = ssl:setopts(Socket,[{active,once}]),
                     loop(S,Id,Ref,Opts,Seen,Rest);
                 error -> bad_frame(S)
             end;
@@ -69,12 +75,12 @@ loop(S,Id,Ref,#{interval := I,timeout := T} = Opts,Last,Buf) ->
             loop(S,Id,Ref,Opts,Last,Buf);
         {'DOWN',Ref,process,_,_} -> ok;
         revoke -> ok;
-        {ssl_closed,S} -> ok;
-        {ssl_error,S,_} -> ok
+        {ssl_closed,Socket} -> ok;
+        {ssl_error,Socket,_} -> ok
     after max(0,T*1000-(now_ms()-Last)) -> ok end.
 
-frames(S,Id,Buf,Last) ->
-    case edl_fleet_wire:decode(Buf) of
+frames({fleet,_,Codec} = S,Id,Buf,Last) ->
+    case edl_fleet_wire:decode(Buf,Codec) of
         more -> {ok,Buf,Last};
         {ok,ping,empty,Rest} -> ok = send(S,pong,empty),frames(S,Id,Rest,Last);
         {ok,pong,empty,Rest} ->
@@ -107,11 +113,12 @@ bad_frame(S) ->
 send(S,task_start,#{parts := Data,<<"ref">> := R} = Payload) ->
     ok = send_parts(S,R,Data,0),
     send(S,task_start,maps:remove(parts,Payload));
-send(S,Type,Payload) ->
-    case edl_fleet_wire:encode(Type,Payload) of
+send({fleet,S,Codec},Type,Payload) ->
+    case edl_fleet_wire:encode(Type,Payload,Codec) of
         {ok,B} -> ssl:send(S,B);
         Error -> Error
-    end.
+    end;
+send(S,Type,Payload) -> send({fleet,S,json},Type,Payload).
 
 send_parts(_,_,Data,Offset) when Offset =:= byte_size(Data) -> ok;
 send_parts(S,R,Data,Offset) ->

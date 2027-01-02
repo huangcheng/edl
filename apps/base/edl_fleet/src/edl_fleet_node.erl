@@ -82,7 +82,7 @@ installation() ->
 handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Opts,Id) ->
     {ok,V} = application:get_key(edl_fleet,vsn),
     {Method,Platform} = installation(),
-    H = #{<<"install_method">> => Method,<<"platform">> => Platform,
+    H = #{<<"etf">> => true,<<"install_method">> => Method,<<"platform">> => Platform,
           <<"node_id">> => Id,<<"proto">> => 1,<<"token">> => Token,
           <<"name">> => Name,<<"capacity">> => Cap,<<"labels">> => Labels,
           <<"protocols">> => [<<"bittorrent">>,<<"http">>,<<"https">>,<<"ftp">>,<<"ed2k">>],
@@ -90,7 +90,7 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
           <<"choose_folder">> => edl_fleet_picker:enabled() andalso not edl_fleet_fs:host_enabled(),
           <<"local_queue">> => true,
           <<"update_handoff">> => true,
-          <<"collision">> => true, <<"paused_torrents">> => true,
+          <<"review_files">> => true, <<"collision">> => true, <<"paused_torrents">> => true,
           <<"ed2k_controls">> => true,
           <<"discovery_health">> => true, <<"peer_discovery">> => true, <<"failure_counts">> => true,
           <<"auto_update">> => edl_fleet_upgrade:enabled(),
@@ -109,7 +109,8 @@ handshake(S,#{name := Name,labels := Labels,capacity := Cap,token := Token} = Op
             Managed = maps:get(managed,Opts,false),
             case Managed of true -> register(edl_fleet_channel,self()); false -> ok end,
             self() ! {refresh,S},
-            try loop(S,#{collision => maps:get(<<"collision">>,Admission,false),
+            try loop(edl_fleet_session:channel(S,Admission),#{review_files => maps:get(<<"review_files">>,Admission,false),
+                         collision => maps:get(<<"collision">>,Admission,false),
                          local_queue => maps:get(<<"local_queue">>,Admission,false),
                          handoff => maps:get(<<"update_handoff">>,Admission,false),
                          http_diagnostics => maps:get(<<"http_diagnostics">>,Admission,false),
@@ -141,7 +142,7 @@ flush_session() ->
 
 %% The socket remains responsive to pings while a directory lookup or
 %% engine operation is running. Each job exits with its bounded reply.
-loop(S,#{timeout := T,last := Last,jobs := Jobs,buf := Buf} = State) ->
+loop({fleet,Socket,_} = S,#{timeout := T,last := Last,jobs := Jobs,buf := Buf} = State) ->
     Remaining = Last+T-now_ms(),
     case Remaining > 0 of
         false -> connected;
@@ -158,15 +159,15 @@ loop(S,#{timeout := T,last := Last,jobs := Jobs,buf := Buf} = State) ->
                     end;
                 {expire,R} ->
                     loop(S,answer(R,expired,{error,fleet_denied},State));
-                {ssl,S,Data} ->
+                {ssl,Socket,Data} ->
                     Next = frames(S,<<Buf/binary,Data/binary>>,State),
-                    ok = ssl:setopts(S,[{active,once}]),
+                    ok = ssl:setopts(Socket,[{active,once}]),
                     loop(S,Next);
-                {ssl_closed,S} -> connected;
-                {ssl_error,S,_} -> connected;
-                {refresh,S} ->
+                {ssl_closed,Socket} -> connected;
+                {ssl_error,Socket,_} -> connected;
+                {refresh,Socket} ->
                     Next = sync(S,State),
-                    erlang:send_after(500,self(),{refresh,S}),
+                    erlang:send_after(500,self(),{refresh,Socket}),
                     loop(S,Next);
                 {refresh,_} -> loop(S,State);
                 {edl_event,#{<<"id">> := _,<<"type">> := _} = E} when not is_map_key(<<"node">>,E) ->
@@ -203,8 +204,8 @@ answer(R,Type,Result,#{queries := Queries} = State) ->
         _ -> State
     end.
 
-frames(S,B,State) ->
-    case edl_fleet_wire:decode(B) of
+frames({fleet,_,Codec} = S,B,State) ->
+    case edl_fleet_wire:decode(B,Codec) of
         more -> State#{buf := B};
         {ok,Type,M,Rest} when Type =:= torrent_part; is_map_key(parts,State) ->
             case edl_fleet_wire:assemble(Type,M,maps:get(parts,State,undefined)) of
@@ -265,6 +266,8 @@ failed(S,R,E) ->
 
 %% Earlier controllers strictly reject unknown snapshot fields.
 compatible(#{<<"result">> := D} = M,State) -> M#{<<"result">> := compatible(D,State)};
+compatible(#{<<"review_files">> := _} = M,#{review_files := false} = State) ->
+    compatible(maps:remove(<<"review_files">>,M),State);
 compatible(#{<<"restartable">> := _} = M,#{handoff := false} = State) ->
     compatible(maps:remove(<<"restartable">>,M),State);
 compatible(#{<<"collision">> := _} = M,#{collision := false} = State) ->

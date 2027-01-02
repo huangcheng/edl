@@ -23,7 +23,7 @@
 %% multi-file torrent cannot exhaust the process fd limit.
 -module(edl_bt_storage).
 
--export([close/1, create_layout/1, new/2, touched/2, read_block/4, read_block_cached/4, read_block_zero_fill/4,
+-export([close/1, create_layout/1, select/4, new/2, touched/2, read_block/4, read_block_cached/4, read_block_zero_fill/4,
          read_piece/2, write_piece/3]).
 
 -define(MAX_FDS, 64).
@@ -53,7 +53,21 @@ new(MI, Dir) ->
             {error, {invalid_name, Name}}
     end.
 
-%% Create every file of the layout (empty; existing files are kept).
+%% BEP 3 treats all files as one byte stream. Keep unselected fragments of
+%% shared pieces in a private part file, never under their torrent names.
+%% Only boundary pieces need slots, even for a very large omitted file.
+select(Layout,_,all,_) -> Layout;
+select(#{files := Entries,metainfo := MI} = Layout,Priorities,Mask,PartFile) ->
+    PL = maps:get(piece_length,MI),
+    Pads = maps:get(padding,MI,#{}),
+    Skipped = maps:filter(fun(I,P) -> P =:= skip andalso not is_map_key(I,Pads) end,Priorities),
+    Pieces = lists:usort([N || {I,_,Len,Off} <- tuple_to_list(Entries), Len > 0,
+                               is_map_key(I,Skipped),N <- [Off div PL,(Off+Len-1) div PL],
+                               edl_bt_piece:get(Mask,N)]),
+    Slots = maps:from_list(lists:zip(Pieces,lists:seq(0,length(Pieces)-1))),
+    Layout#{omitted => Skipped,part_file => PartFile,slots => Slots,selected => Mask}.
+
+%% Create only selected files. Keep any existing files intact.
 -spec create_layout(map()) -> ok | {error, term()}.
 
 -spec write_piece(map(), non_neg_integer(), binary()) -> {ok, map()} | {error, term()}.
@@ -187,9 +201,16 @@ slices_from(Entries, I, Start, End, Acc) ->
             end
     end.
 
-create_layout(#{files := Entries, metainfo := MI, owner := Owner}) ->
-    Pads = maps:get(padding, MI, #{}),
-    create_layout(Owner,[E || {I,_,_,_} = E <- tuple_to_list(Entries), not maps:is_key(I, Pads)]).
+create_layout(#{files := Entries, metainfo := MI, owner := Owner} = Layout) ->
+    Excluded = maps:merge(maps:get(padding,MI,#{}),maps:get(omitted,Layout,#{})),
+    Prepared = case Layout of
+        #{slots := Slots,part_file := Path} when map_size(Slots) > 0 -> filelib:ensure_dir(Path);
+        _ -> ok
+    end,
+    case Prepared of
+        ok -> create_layout(Owner,[E || {I,_,_,_} = E <- tuple_to_list(Entries), not maps:is_key(I,Excluded)]);
+        Error -> Error
+    end.
 
 create_layout(_,[]) ->
     ok;
@@ -213,6 +234,11 @@ write_slices(State, [], _Data, _Acc) ->
 write_slices(#{metainfo := #{padding := Pads}} = S, [{I,_,_,_} | Rest], Data, Acc)
   when is_map_key(I, Pads) ->
     write_slices(S, Rest, Data, Acc);
+write_slices(#{omitted := Skip} = S,[{I,Off,Start,Len}|Rest],Data,Acc) when is_map_key(I,Skip) ->
+    case part_io(S,I,Off,{write,binary:part(Data,Start,Len)}) of
+        ok -> write_slices(S,Rest,Data,Acc);
+        Error -> Error
+    end;
 write_slices(State0, [{Idx, FileOff, DataOff, Len} | Rest], Data, Acc) ->
     case fd_rw(State0, Idx) of
         {ok, Fd, Temporary, State1} ->
@@ -229,6 +255,27 @@ write_slices(State0, [{Idx, FileOff, DataOff, Len} | Rest], Data, Acc) ->
             Err
     end.
 
+part_io(#{part_file := Path,slots := Slots,files := Entries,
+          metainfo := #{piece_length := PL}},I,Off,Op) ->
+    {_,_,_,Start} = element(I+1,Entries),
+    Pos = Start+Off,
+    case maps:find(Pos div PL,Slots) of
+        error -> {error,enoent};
+        {ok,Slot} ->
+            Modes = case Op of {write,_} -> [read,write]; _ -> [read] end,
+            case file:open(Path,[binary,raw|Modes]) of
+                {ok,Fd} ->
+                    At = Slot*PL + (Pos rem PL),
+                    try
+                        case Op of
+                            {write,Bin} -> file:pwrite(Fd,At,Bin);
+                            {read,N} -> file:pread(Fd,At,N)
+                        end
+                    after file:close(Fd) end;
+                Error -> Error
+            end
+    end.
+
 read_slices(State, Slices, Missing) ->
     read_slices(State, Slices, Missing, []).
 
@@ -240,6 +287,8 @@ read_slices_cached(State, [{Idx, FileOff, _DataOff, Len} | Rest], Missing, Acc) 
         {{error, Reason}, State1} -> {error, Reason, State1}
     end.
 
+read_file_range_cached(#{omitted := Skip} = S,I,Off,Len,Missing) when is_map_key(I,Skip) ->
+    {read_file_range(S,I,Off,Len,Missing),S};
 read_file_range_cached(#{metainfo := #{padding := Pads}} = S, I, _, Len, _) when is_map_key(I, Pads) ->
     {{ok, <<0:(8*Len)>>}, S};
 read_file_range_cached(#{files := Entries, fds := Fds, fd_order := Order, owner := Owner} = State, Idx, FileOff, Len, Missing) ->
@@ -350,6 +399,12 @@ evict(State) ->
 %% process that opened it; any other caller opens a temporary one.
 %% Missing/short data is zero-filled for hash-checking (Missing = zeros)
 %% and reported as {error, eof} when serving (Missing = error).
+read_file_range(#{omitted := Skip} = S,I,Off,Len,Missing) when is_map_key(I,Skip) ->
+    case part_io(S,I,Off,{read,Len}) of
+        {ok,Bin} -> pad(Bin,Len,Missing);
+        eof -> missing(Len,Missing);
+        {error,Reason} -> missing(Len,Missing,Reason)
+    end;
 read_file_range(#{metainfo := #{padding := Pads}}, I, _, Len, _) when is_map_key(I, Pads) ->
     {ok, <<0:(8*Len)>>};
 read_file_range(#{files := Entries, fds := Fds, owner := Owner} = _State, Idx, FileOff, Len, Missing) ->

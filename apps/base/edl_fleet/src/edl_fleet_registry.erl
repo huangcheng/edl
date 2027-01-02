@@ -235,6 +235,9 @@ handle_call({request,Id,Type,Msg,Timeout},From,#{requests := Requests} = S) ->
         [{_,N}] when is_map_key(parts,Msg),
                      not is_map_key(torrent_parts,N) orelse map_get(torrent_parts,N) =/= true ->
             {reply,{error,torrent_parts_unavailable},S};
+        [{_,N}] when map_get(<<"review_files">>,map_get(<<"args">>,Msg)) =:= true,
+                     not is_map_key(review_files,N) orelse map_get(review_files,N) =/= true ->
+            {reply,{error,review_unavailable},S};
         [{_,N}] when (is_map_key(<<"collision">>,map_get(<<"args">>,Msg)) orelse
                       map_get(<<"action">>,Msg) =:= <<"overwrite">> orelse
                       map_get(<<"action">>,Msg) =:= <<"keep_both">>),
@@ -650,7 +653,38 @@ request(Id,fs_list,Args) when not is_map_key(<<"path">>,Args) ->
             end;
         Error -> Error
     end;
+request(Id,Action,Args) when Action =:= files; Action =:= set_files ->
+    case lists:any(fun(N) -> maps:get(id,N) =:= Id andalso maps:get(review_files,N,false) end,?MODULE:nodes()) of
+        true ->
+            case edl_fleet_ops:file_request(Args) of
+                {ok,First} -> file_pages(Id,Action,First,0,[],128);
+                Error -> Error
+            end;
+        false -> send_request(Id,Action,Args)
+    end;
 request(Id,Action,Args) -> send_request(Id,Action,Args).
+
+%% Pagination runs in the requesting process. Only the initial command
+%% mutates priorities. A timeout never returns a partial list to the API.
+file_pages(_,_,_,_,_,0) -> {error,too_large};
+file_pages(Id,Action,Args,Offset,Acc,Remaining) ->
+    case send_request(Id,Action,Args#{<<"offset">> => Offset}) of
+        {Status,Rows} when Status =:= more; Status =:= ok ->
+            Next = Offset+length(Rows),
+            Prev = case Acc of [] -> -1; [#{<<"index">> := I}|_] -> I end,
+            case Next =< 10000 andalso ordered(Rows,Prev) of
+                false -> {error,node_unavailable};
+                true when Status =:= more ->
+                    file_pages(Id,files,maps:with([<<"id">>],Args),Next,
+                               lists:reverse(Rows,Acc),Remaining-1);
+                true -> {ok,lists:reverse(Acc,Rows)}
+            end;
+        Error -> Error
+    end.
+
+ordered([],_) -> true;
+ordered([#{<<"index">> := I}|Rest],Previous) when I > Previous -> ordered(Rest,I);
+ordered(_,_) -> false.
 
 send_request(Id,Action,Args) ->
     Base = #{<<"ref">> => hex(16),<<"args">> => Args},
@@ -714,7 +748,8 @@ frame(op_reply,#{<<"ref">> := R} = Reply,#{pid := Pid,id := Id} = N,#{requests :
             case Result of
                 {ok,#{<<"id">> := _} = D} ->
                     snapshot(D,N,{command,Msg,maps:get(replay_key,S)});
-                {ok,Files} when is_list(Files),map_get(<<"action">>,Msg) =:= <<"set_files">> ->
+                {Page,Files} when (Page =:= ok orelse Page =:= more),is_list(Files),
+                                  map_get(<<"action">>,Msg) =:= <<"set_files">> ->
                     K = {Id,maps:get(<<"id">>,maps:get(<<"args">>,Msg))},
                     case ets:lookup(edl_fleet_tasks,K) of
                         [{_,Row}] -> ets:insert(edl_fleet_tasks,{K,maps:remove(replay,Row)});

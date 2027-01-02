@@ -134,6 +134,17 @@ decode_base64(B64) ->
 
 
 %% Never silently execute a remotely targeted download on the local node.
+opts_from(#{<<"review_files">> := Review} = Map) ->
+    Source = maps:get(<<"url">>,Map,maps:get(<<"magnet">>,Map,undefined)),
+    case is_boolean(Review) andalso (maps:is_key(<<"torrent">>,Map) orelse
+                                     case Source of <<"magnet:",_/binary>> -> true; _ -> false end) of
+        true ->
+            case opts_from(maps:remove(<<"review_files">>,Map)) of
+                {ok,Opts} when Review -> {ok,Opts#{review_files => true}};
+                Result -> Result
+            end;
+        false -> {error,invalid_request}
+    end;
 opts_from(Map) when is_map_key(<<"node">>,Map); is_map_key(<<"node_labels">>,Map);
                     is_map_key(<<"delegate_to">>,Map); is_map_key(<<"delegate_labels">>,Map);
                     is_map_key(<<"delegate_mode">>,Map); is_map_key(<<"fetch_back">>,Map) ->

@@ -7,10 +7,14 @@
 -define(MAX_BYTES, 262144).
 -define(MAX_FILES, 4096).
 
+%% The stamp set does not include the shared-piece part file. Recheck it
+%% even if all destination paths happen to exist from a different selection.
+stamps(#{omitted := _}) -> disabled;
 stamps(#{files := Files} = Storage) when tuple_size(Files) =< ?MAX_FILES ->
     snapshot(Storage,lists:seq(0,tuple_size(Files)-1));
 stamps(_) -> disabled.
 
+written(#{omitted := _},_) -> disabled;
 written(#{files := Files} = Storage,I) when tuple_size(Files) =< ?MAX_FILES ->
     snapshot(Storage,edl_bt_storage:touched(Storage,I));
 written(_,_) -> disabled.

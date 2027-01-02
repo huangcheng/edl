@@ -48,7 +48,8 @@ collect([Id|Ids],Left,Acc) ->
         Local -> base64:encode(Local)
     end,
     Policy = case maps:get(collision,Settings) of undefined -> null; Mode -> Mode end,
-    Row = Args#{<<"output_name">> => Output,<<"collision">> => Policy,<<"id">> => Id,<<"announce">> => Announce,<<"uploaded">> => Uploaded,
+    Row = Args#{<<"review_files">> => maps:get(review_files,Settings,false),
+                 <<"output_name">> => Output,<<"collision">> => Policy,<<"id">> => Id,<<"announce">> => Announce,<<"uploaded">> => Uploaded,
                  <<"outputs">> => edl_output:claims(Pid,owned),
                  <<"priorities">> => [[N,atom_to_binary(V)] || {N,V} <- maps:to_list(P)],
                  <<"limits">> => Limits},
@@ -106,7 +107,8 @@ restore_row(#{<<"id">> := Id,<<"type">> := Kind,<<"data">> := Data,<<"dir">> := 
             Name
     end,
     Policy = case maps:get(<<"collision">>,Row,null) of null -> undefined; Mode -> Mode end,
-    Settings = #{output_name => Local,collision => Policy,limits => #{up => Up,down => Down},uploaded => Uploaded,
+    Settings = #{review_files => maps:get(<<"review_files">>,Row,false) =:= true,
+                 output_name => Local,collision => Policy,limits => #{up => Up,down => Down},uploaded => Uploaded,
                  outputs => maps:get(<<"outputs">>,Row,legacy),
                  priorities => maps:from_list([{N,priority(V)} || [N,V] <- Files])},
     Seeds = lists:map(fun([Address,Port]) ->

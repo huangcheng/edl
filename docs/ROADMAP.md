@@ -334,8 +334,14 @@ documented, and exposes bandwidth limits and BitTorrent file selection.
   the new list. Priorities: `skip | low | normal | high`.
 - A piece is skipped only if every file it overlaps is `skip`; boundary
   pieces shared with a selected file stay selected. Changes apply only to
-  blocks not yet requested; un-skipping resumes immediately. Piece↔file
-  mapping is pure logic in `edl_bt_metainfo`.
+  blocks not yet requested. Restoring a file omitted at startup first
+  rechecks the new layout. Piece↔file mapping is pure logic in `edl_bt_metainfo`.
+- The optional `review_files` flow holds a verified BEP-9 magnet or uploaded
+  torrent before opening destination files. Loopback tests check explicit
+  confirmation, empty selections, queue restart, BEP-3 shared boundaries,
+  hidden skipped output and subsequent re-selection. The dashboard opens
+  this review by default. Fleet pages large file lists with up to 10,000
+  real entries and applies the selection in one command.
 
 **SSE**
 
@@ -966,6 +972,11 @@ See [BEP-19](https://www.bittorrent.org/beps/bep_0019.html),
 ---
 
 ## M11 — Distributed fleet: control plane + nodes (Windows enrollment deferred)
+
+Control sessions negotiate Erlang External Term Format over the existing
+bidirectional mutual TLS connection. Both formats use the same command
+allowlist and frame budget. Codec vectors and TLS loopback tests exercise
+native messages and the JSON upgrade path in both directions.
 
 Workers from v0.8.3 can check and delete one fully received direct HTTP
 file from History after task loss. The release test restarts both roles

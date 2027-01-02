@@ -193,6 +193,7 @@ place(Type,Data,Opts) ->
                         false -> Opts#{target => Owner}
                     end,
                     start(Type,Data,maps:remove(delegation,TargetOpts));
+                {ok,_} when is_map_key(review_files,Opts) -> {error,invalid_delegation};
                 {ok,_} when is_map_key(recover,Opts) -> {error,task_changed};
                 {ok,_} when is_map_key(http_headers,Opts); is_map_key(remember_credentials,Opts) -> {error,invalid_delegation};
                 {ok,Plan} -> delegate(Type,Data,Opts,Plan);

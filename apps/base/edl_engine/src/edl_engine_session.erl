@@ -109,6 +109,7 @@ handle_call({add_magnet, Magnet, Opts}, _From, #{peer_id := PeerId, config := Co
                                                    metainfo => undefined,
                                                    source => {magnet, Magnet, maps:get(seed_peers, Opts, [])},
                                                    collision => maps:get(collision,Opts,undefined),
+                                                   review_files => maps:get(review_files,Opts,false),
                                                    restore_paused => maps:get(restore_paused, Opts, undefined),
                                                    info_hash => InfoHash,
                                                    topics => maps:with([info_hash_v2, hybrid, web_seeds], Topics),
@@ -516,6 +517,7 @@ child_spec(Id, MI, Dir, Opts, PeerId, Config) ->
                   [#{id => Id,
                      metainfo => MI,
                      source => maps:get(source, Opts),
+                     review_files => maps:get(review_files,Opts,false),
                      collision => maps:get(collision,Opts,undefined),
                      restore_paused => maps:get(restore_paused, Opts, undefined),
                      fleet_role => maps:get(fleet_role,Opts,undefined),
@@ -665,7 +667,8 @@ delete_state_file(Id, Protocol, #{config := Config}) when Protocol =/= bittorren
     end,
     _ = file:delete(filename:join([StateDir, <<Id/binary, ".json">>])),
     ok;
-delete_state_file(_Id, _Protocol, _S) ->
+delete_state_file(Id,bittorrent,#{config := Config}) ->
+    _ = file:delete(filename:join(maps:get(state_dir,Config),<<Id/binary,".selection">>)),
     ok.
 
 notify_added(Id, Protocol) ->

@@ -14,6 +14,43 @@ vector_test() ->
     ?assertEqual({error,invalid_hello},edl_fleet_wire:hello(#{})),
     ?assertNot(edl_fleet_wire:labels(#{<<"invalid">> => <<0>>})).
 
+native_frame_test() ->
+    Frame = <<12:16,1:16,2:32,131,106>>,
+    ?assertEqual({ok,Frame},edl_fleet_wire:encode(task_list,[],etf)),
+    ?assertEqual({error,bad_header},edl_fleet_wire:decode(Frame)),
+    ?assertEqual(more,edl_fleet_wire:decode(<<12:16,1:16,2:32,131>>,etf)),
+    ?assertEqual({ok,task_list,[],Frame},edl_fleet_wire:decode(<<Frame/binary,Frame/binary>>,etf)),
+    ?assertEqual({ok,ping,empty,<<>>},edl_fleet_wire:decode(<<4:16,0:48>>,etf)),
+    R = binary:copy(<<"b">>,32),
+    Data = #{<<"ref">> => R,<<"result">> => #{<<"items">> =>
+        [true,false,null,1.25,-31,257,1 bsl 63,-(1 bsl 45),[0,1,2],[],<<"data">>]}},
+    {ok,<<9:16,1:16,Size:32,Body:Size/binary>> = B} = edl_fleet_wire:encode(op_reply,Data,etf),
+    ?assertEqual(term_to_binary(Data,[{minor_version,2}]),Body),
+    ?assertEqual({ok,op_reply,Data,<<>>},edl_fleet_wire:decode(B,etf)),
+    Mixed = #{<<"ref">> => R,<<"result">> => #{enum => paused,items => [true,null]}},
+    {ok,Native} = edl_fleet_wire:encode(op_reply,Mixed,etf),
+    {ok,JSON} = edl_fleet_wire:encode(op_reply,Mixed),
+    ?assertEqual(edl_fleet_wire:decode(JSON),edl_fleet_wire:decode(Native,etf)),
+    Large = #{<<"ref">> => R,<<"result">> => #{items => lists:duplicate(15000,<<"a">>)}},
+    {ok,<<9:16,0:16,_/binary>> = Fallback} = edl_fleet_wire:encode(op_reply,Large,etf),
+    ?assertEqual(edl_fleet_wire:decode(Fallback),edl_fleet_wire:decode(Fallback,etf)).
+
+native_invalid_test() ->
+    Deep = lists:foldl(fun(_,A) -> [A] end,[],lists:seq(1,28)),
+    Bad = [<<131,106,106>>,<<131,80,16#FFFFFFFF:32>>,<<131,108,16#FFFFFFFF:32>>,
+           <<131,119,1,"x">>,<<131,109,1:32,255>>,<<131,108,0:32,97,0>>,
+           <<131,116,2:32,109,1:32,"a",106,109,1:32,"a",106>>],
+    %% Put disallowed terms inside a structurally valid reply as well.
+    Reject = fun(Body) ->
+        F = <<9:16,1:16,(byte_size(Body)):32,Body/binary>>,
+        ?assertEqual({error,invalid_payload},edl_fleet_wire:decode(F,etf))
+    end,
+    lists:foreach(Reject,Bad),
+    lists:foreach(fun(V) ->
+        Reject(term_to_binary(#{<<"ref">> => binary:copy(<<"b">>,32),
+                                <<"result">> => #{<<"v">> => V}},[{minor_version,2}]))
+    end,[self(),make_ref(),fun erlang:length/1,{a,b},unexpected,Deep,1 bsl 65,<<255>>]).
+
 peer_discovery_test() ->
     Id = binary:copy(<<"a">>,40),
     Base = #{<<"ref">> => binary:copy(<<"b">>,32),<<"action">> => <<"peer_details">>},
